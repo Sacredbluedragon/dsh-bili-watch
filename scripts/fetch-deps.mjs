@@ -589,7 +589,13 @@ function download(url, out, label, depId = '') {
     // 0.4.14 件2-A：退出码 35 / Schannel 是「本机 curl 这一路不可用」，不是「网络断」。
     //   作者那台 Win10 的 Schannel 故障本机复现不了，加降级通道＝写一条无法验证的路径，
     //   所以只把诊断和可操作替代写进这一句（hint 同时进 download.log 与抛出的 detail，不两处各写一遍）。
-    if (r.code === 35 || /SEC_E_NO_CREDENTIALS|schannel/i.test(r.err || '')) {
+    // 0.4.21 #18：download 走 runLogged，普通子进程正常退出时 fd 模式下 stdout/stderr 由 OS 直写
+    //   download.out.log，run() 拿回的 r.stderr 为空、所以 r.err 此时不含子进程输出，文本诊断必须读
+    //   「本次增量」r.outLog（不是 r.err、也不是整份日志——整份会把上次残留的 Schannel 文本当成
+    //   这次的错）。注意这个「恒空」只限于普通子进程退出的情形：启动失败、超时、日志打不开时
+    //   r.err 仍会有内容（run() 会补「命令启动/执行失败」「命令超时」），所以这里两路都读。
+    //   同文件 pip/模型失败路径已用 r.outLog，这里补齐同一口径；别再照 r.err 改回去。
+    if (r.code === 35 || /SEC_E_NO_CREDENTIALS|schannel/i.test(r.err || r.outLog || '')) {
       hint += '；本机 curl 这一路不可用（TLS/Schannel 握手失败，不是网络断）：换一个 curl（如 Git for Windows 自带的 curl.exe）、设 --proxy 走代理，或改用 Python 侧下载（pip / huggingface_hub 走 HTTP(S)_PROXY）'
     } else if (!PROXY) {
       hint += '；如果这台机器要走代理，试 --proxy 或检查 --no-proxy'

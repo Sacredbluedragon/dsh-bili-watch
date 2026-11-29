@@ -137,6 +137,8 @@ import {
   wbiKeys as wbiKeysApi,
   wbiSign as wbiSignApi,
 } from '../lib/bili-api.mjs'
+// 0.4.21：login --check 严格三态判断抽到公共层，CLI 与面板路由共用同一份。
+import { classifyLoginError, classifyLoginResponse } from '../lib/login-check.mjs'
 // 2026-11-02：参数表的唯一来源。KNOWN_FLAGS 与「参数值校验」都从这里来，
 //   不再在本文件手写一份 —— 原来 KNOWN_FLAGS 手写 27 项、cli-io 的 VALUE_OPTS 另手写 13 项、
 //   README 再写一份，三处各自漂移（--at 就不在 VALUE_OPTS 里，`help --at 12:30` 会把 12:30
@@ -2394,7 +2396,7 @@ async function cmdSheet(bv, opts = {}) {
   const plan = sheetPlan({ bv, grid, dur: Number(opts.dur) || null, out: '', manifestPath: null })
   const planToken = Number(plan.token) || 0
   const budgetWarn = budgetWarnLine(planToken, budget)
-  // 1003 任务 B：成图尺寸软预判。Astra 本机实测（16:9 源 scale=640:-1，103 帧）：29×29=193M 过、
+  // 成图尺寸软预判。本机实测（16:9 源 scale=640:-1，103 帧）：29×29=193M 过、
   //   33×33=250M 过、34×34=266M 失败、40×40=368M 失败；50×2 过而 30×30(4:3) 失败，
   //   说明约束是成图总像素约 2.5 亿量级、与源比例和编码器有关。这是有依据的取舍不是物理定律，
   //   故只 warn 不拒绝（29×29/maxFrames/n>files.length 都不当通用拒绝条件）。源比例在抽帧前未知，
@@ -2563,15 +2565,34 @@ async function cmdLogin(opts = {}) {
       process.exitCode = 1; console.error(`✗ 还没登录（${SHARED_CRED} 不存在），先跑 node look.mjs login`)
       return
     }
-    const j = await jget(NAV, headersFor(cred))
-    if (j?.code === 0 && j?.data?.isLogin) {
-      // E7 顺带（2026-10-30）：原来直接读 j.data.level，而 x/web-interface/nav 的等级在
-      //   data.level_info.current_level（老版本才平铺成 data.level），于是每次登录检查都打出
-      //   「Lvundefined」——用户看到的是账号信息缺一块，实际是取错字段。
+    // 0.4.21（C / 2119 收口）：login --check 严格三态——只有两类明确信号才下结论。
+    //   ① 明确已登录：code===0 && data.isLogin === true（严格 === true）
+    //   ② 明确未登录：code===-101 或 code===0 && data.isLogin === false（严格 === false）
+    //   ③ 其余（isLogin 缺失 / 非布尔 / 任何不认识的形状 / 网络 / 受限）一律「暂时无法确认」，
+    //      文案不写「这不是凭证失效」这类反向断言，因为状态本身不能排除凭证失效。
+    //   jget 内部已对 5xx / 网络抖动重试一次，这里**不再套一层重试**。
+    let j
+    try {
+      j = await jget(NAV, headersFor(cred))
+    } catch (e) {
+      process.exitCode = 1
+      // 0.4.21：异常分类走公共函数，文案逐字不变。
+      const { why, msg } = classifyLoginError(e)
+      console.error(`? 暂时无法确认登录状态：${why}（${msg.slice(0, 160)}）。请稍后重试；不要据此重新扫码`)
+      return
+    }
+    // 0.4.21：三态判断走公共函数，账号详情仍由 CLI 自己从 j 取并原样打印。
+    const verdict = classifyLoginResponse(j)
+    if (verdict.state === 'ok') {
+      // E7 顺带（2026-10-30）：等级在 data.level_info.current_level（老版本才平铺成 data.level）。
       const lv = j.data?.level_info?.current_level ?? j.data?.level ?? null
       console.log(`✓ 凭证有效：${j.data.uname}（mid=${j.data.mid}${lv === null ? '' : `，Lv${lv}`}）`)
-    } else {
+    } else if (verdict.state === 'expired') {
       process.exitCode = 1; console.error(`✗ 凭证已失效：code=${j?.code} ${j?.message ?? ''}（重新跑 node look.mjs login）`)
+    } else if (j?.code === -352) {
+      process.exitCode = 1; console.error(`? 暂时无法确认登录状态：收到受限响应（code=-352）；请稍后重试，不要据此重新扫码`)
+    } else {
+      process.exitCode = 1; console.error(`? 暂时无法确认登录状态：未取得预期的接口数据或响应形状不认识（code=${j?.code ?? '无'} ${j?.message ?? ''}）；请稍后重试，不要据此重新扫码`)
     }
     return
   }

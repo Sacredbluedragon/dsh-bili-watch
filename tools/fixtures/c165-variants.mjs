@@ -1,4 +1,4 @@
-// C270 / C165 真跑夹具：8 个协作变体在「文案面齐全」的假仓库上逐个送两道文本闸。
+// C270 / C165 真跑夹具：9 个协作变体在「文案面齐全」的假仓库上逐个送两道文本闸。
 //
 // 为什么不沿用 C165 原来那棵最小树：缺 tools/look.mjs、缺 description/keywords 时
 // check-public-text.mjs 会以「对外文案面未扫全」对**任何**输入 exit 1 —— 干净行也红。
@@ -18,7 +18,7 @@ const ROOT = join(HERE, '..', '..')
 
 export const CLEAN_LINE = '// 缓存目录默认值见配置项'
 export const VARIANTS = Object.freeze(['WB-CN', 'wbcn', 'ＷＢＣＮ', 'Work Buddy', 'Hy-4',
-  '20261105-2308-dsh', 'DSH　2308', '派 单'])
+  '20261105-2308-dsh', 'DSH　2308', '派 单', 'Astra'])
 
 /** 对照树：C165 修前用的最小形态（无 tools/look.mjs、无 description/keywords）。 */
 export function makeBareRepo() {

@@ -107,12 +107,16 @@ closeSync(mfd)
 linkReport.push(`model.bin:sparse@${MODEL_MIN_BYTES}`)
 
 const SYNTH_FIELDS = { sessdata: 'SYNTH_SESSDATA_NOT_A_REAL_COOKIE', bili_jct: 'SYNTH_BILI_JCT', buvid3: 'SYNTH_BUVID3', buvid4: 'SYNTH_BUVID4' }
-/** credState: 'valid'=updatedAt 当下；'stale'=推到 40 天前（>30 天口径）。只写合成字段。 */
+/** 0.4.21：credState 三态，只写合成字段。
+ *  'valid' = 当下四字段齐；'stale' = 40 天前四字段齐（年龄不再进 ok，应为绿）；
+ *  'incomplete' = 当下但缺 bili_jct/buvid3/buvid4（残缺仍红，证明不是「老就绿」）。 */
 function writeSynthCred(credState) {
-  const c = {
-    ...SYNTH_FIELDS,
-    updatedAt: credState === 'stale' ? new Date(Date.now() - 40 * 86400000).toISOString() : new Date().toISOString(),
-  }
+  const c = credState === 'incomplete'
+    ? { sessdata: 'SYNTH_SESSDATA_NOT_A_REAL_COOKIE', updatedAt: new Date().toISOString() }
+    : {
+        ...SYNTH_FIELDS,
+        updatedAt: credState === 'stale' ? new Date(Date.now() - 40 * 86400000).toISOString() : new Date().toISOString(),
+      }
   writeFileSync(join(ctrlHome, 'bili-watch', 'credential.json'), JSON.stringify(c, null, 2), 'utf8')
 }
 
@@ -200,9 +204,10 @@ try {
     noRunLog: !after.some((x) => x.includes('runs.jsonl') || x.includes('.write-test-')),
   }
 
-  // ④ 受控现场：7/7 与 6/7，各走真入口 ---------------------------------------
+  // ④ 受控现场：valid/stale 都 7/7（年龄不进 ok），incomplete 才 6/7（残缺仍红）----
   const valid = cliControlled(['--format', 'json'], 'valid')
   const stale = cliControlled(['--format', 'json'], 'stale')
+  const incomplete = cliControlled(['--format', 'json'], 'incomplete')
   const summarize = (r) => ({
     rc: r.status,
     available: r.j?.available ?? null,
@@ -214,6 +219,7 @@ try {
   result.controlled = {
     valid: summarize(valid),
     stale: summarize(stale),
+    incomplete: summarize(incomplete),
     linkReport,
     // 合成凭证隔离证据：受控现场两处凭证路径都在 tmp 下，不指向真实共享/legacy
     credPathsIsolated: controlledEnv().DSH_HOME === ctrlHome && controlledEnv().BILI_WATCH_DEPS === ctrlDeps,

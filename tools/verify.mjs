@@ -584,6 +584,65 @@ const renderProbe = () => {
   }
   return renderProbeRun
 }
+// #18 Schannel 文本诊断取证（C540）：子进程 vm 真跑 download() 三现场 + 60fca8a 原始对照。
+//   放所有 check 之前定义（C276 按块扫描 spawnSync 字面）。
+let schannelProbeRun = null
+const schannelProbe = () => {
+  if (!schannelProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c540-schannel-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('C540_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C540_JSON='.length)) } catch {}
+    schannelProbeRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return schannelProbeRun
+}
+// #1 login --check 严格三态取证（C542）：子进程真跑 CLI + 受控 preload 覆盖 nav 九格。
+//   放所有 check 之前定义（C276 按块扫描 spawnSync 字面）。
+let loginProbeRun = null
+const loginProbe = () => {
+  if (!loginProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c542-login-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('C542_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C542_JSON='.length)) } catch {}
+    loginProbeRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return loginProbeRun
+}
+// 0.4.21（2217）面板「检查登录状态」取证：两个子进程夹具，放所有 check 之前避 C276 按块扫描。
+//   ① panel：整份 client.js 真渲染 + 真点击按钮，验三态呈现/防重入/凭证变更作废/未点击零主动查询。
+//   ② route：抠 index.js loginCheckOnce 真函数体 + 受控依赖，验返回形状不泄密/三态共用/无凭证不发网络。
+let loginCheckPanelRun = null
+const loginCheckPanelProbe = () => {
+  if (!loginCheckPanelRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c543-panel-login-check.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('C543_PANEL_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C543_PANEL_JSON='.length)) } catch {}
+    loginCheckPanelRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return loginCheckPanelRun
+}
+let loginCheckRouteRun = null
+const loginCheckRouteProbe = () => {
+  if (!loginCheckRouteRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c543-route-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('C543_ROUTE_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C543_ROUTE_JSON='.length)) } catch {}
+    loginCheckRouteRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return loginCheckRouteRun
+}
 // 2017 第一档规则行为取证：子进程 import 真 _rules.mjs 求值，放所有 check 之前避 C276 按块扫描。
 //   7 正例必须「旧规则不命中、新规则命中」，3 反例两边都不命中；旧规则不命中由隔离扰动证明。
 let rulesProbeRun = null
@@ -6400,11 +6459,8 @@ check('C89 三稿复制提示词：正文与基准文件逐字节一致、三稿
   must(texts.COPY_DEPS.includes('依赖装不上'), '稿一没写清症状是「依赖装不上」')
   must(texts.COPY_ASR.includes('转写'), '稿二没写清症状是「转写」')
   must(texts.COPY_PANEL.includes('面板打不开'), '稿三没写清症状是「面板打不开」')
-  // ③ 报告格式五段都在（用户拿它去问人，格式是功能的核心）
+  // ③ 只读边界（安全底线，不是措辞；五段报告格式已按老大裁定取消，不再用判据锁措辞）
   for (const n of names) {
-    for (const k of ['现象：', '环境：', '日志片段：', '已排查项：', '怀疑点：']) {
-      must(texts[n].includes(k), `${n} 少了报告格式里的「${k}」`)
-    }
     must(texts[n].includes('不要修改任何文件'), `${n} 没写「不要修改任何文件」——只读边界丢了`)
   }
   // ④ 不能带内部编号 / 内部词 / HTML 标签（这是给用户看的正文）
@@ -6444,7 +6500,7 @@ check('C89 三稿复制提示词：正文与基准文件逐字节一致、三稿
   must(cli.includes('navigator.clipboard.writeText(text)'), 'CopyButton 没走 navigator.clipboard.writeText(text)')
   must(!/writeText\(\s*<[a-zA-Z/]/.test(cli), 'CopyButton 往剪贴板里塞了 HTML')
   must(cli.includes('复制失败'), 'CopyButton 失败时不提示「复制失败」')
-  return `${mdNote}；三稿互斥；五段格式齐全；无内部编号与 HTML；地址用 {{ORIGIN}}；按钮分区正确`
+  return `${mdNote}；三稿互斥；只读边界在；无内部编号与 HTML；地址用 {{ORIGIN}}；按钮分区正确`
 })
 
 // ── C90：三审抓出的三条 P0 的守卫（2026-10-31 三审）──────────────────
@@ -9180,7 +9236,7 @@ function collabRuleNames() {
 //   逐字相同的协作正则，补一个变体要改两处，漏改一处就变「一个守卫拦、另一个放」。
 //   正解是抽 scripts/_rules.mjs，一处改两处生效（与 _identity.mjs 同一件事）。
 //   判据① 盯「两守卫共用唯一一份」，判据② 逐个真跑 8 个变体——不读源码猜正则。
-check('C165 协作规则只有一份，8 个变体两个守卫都必须拦住（C270：控制组 + 点名到规则名与行号）', () => {
+check('C165 协作规则只有一份，9 个变体两个守卫都必须拦住（C270：控制组 + 点名到规则名与行号）', () => {
   const GUARDS_LOCAL = ['scripts/check-public-text.mjs', 'scripts/check-release-leak.mjs']
   const localDef = /(?:const|let|var)\s+COLLAB|name:\s*['"]内部协作标记|\[\s*['"]内部协作标记['"]\s*,/
   for (const rel of GUARDS_LOCAL) {
@@ -9198,7 +9254,7 @@ check('C165 协作规则只有一份，8 个变体两个守卫都必须拦住（
   must(/export\s+function\s+scanCollab/.test(rulesSrc),
     'C165 ①：_rules.mjs 里没有导出 scanCollab() —— 两个守卫无从共用')
 
-  // ② 8 个变体逐个真跑两个守卫。假仓库必须走 c165-variants.mjs 的补齐树：
+  // ② 9 个变体逐个真跑两个守卫。假仓库必须走 c165-variants.mjs 的补齐树：
   //    缺 tools/look.mjs / description/keywords 时 check-public-text 对干净行也 exit 1，
   //    只断 rc!==0 的那一半恒真（C237 报告 §五；DSH 2232 段独立复现）。
   //    先证控制组 rc=0，再断每个变体被点名到规则名 + 行号，不许只断退出码。
@@ -9218,9 +9274,9 @@ check('C165 协作规则只有一份，8 个变体两个守卫都必须拦住（
       }
     }
   }
-  must((j.variantRows || []).length === 8 && bad.length === 0,
+  must((j.variantRows || []).length === 9 && bad.length === 0,
     `C165 ②：变体没被两闸点名到规则名与行号：${bad.slice(0, 4).join('；')}`)
-  return `① 两守卫共用 _rules.mjs 且无本地表；② 控制组两闸 rc=0；8 变体 × 2 闸全部 rc≠0 且点名规则名 + probe.txt:1`
+  return `① 两守卫共用 _rules.mjs 且无本地表；② 控制组两闸 rc=0；9 变体 × 2 闸全部 rc≠0 且点名规则名 + probe.txt:1`
 })
 
 // C166（2026-11-06）：EXEMPT 必须「按规则豁免」，不能整行放过。
@@ -10664,10 +10720,16 @@ check('C222 doctor 七项环境检查（六项 + model）：本机基线与受�
   must(cv.rc === 0 && cv.available === 7 && cv.total === 7 && cv.ok === true && cv.items === 7 &&
     ids.every((id) => cv.okMap?.[id] === true),
     `受控 7/7 现场没全绿：${JSON.stringify(cv)}`)
+  // 0.4.21：stale（40 天前但四字段齐）年龄不进 ok，应为 7/7 全绿；
+  //   只有 incomplete（缺字段）才 6/7、rc=1，证明不是「凡是 old 就绿」或「残缺也绿」。
   const cs = c.stale || {}
-  must(cs.rc === 1 && cs.available === 6 && cs.total === 7 && cs.ok === false && cs.items === 7 &&
-    cs.okMap?.credential === false && ids.filter((id) => id !== 'credential').every((id) => cs.okMap?.[id] === true),
-    `受控 6/7（凭证过期）现场没只红 credential 一项：${JSON.stringify(cs)}`)
+  must(cs.rc === 0 && cs.available === 7 && cs.total === 7 && cs.ok === true && cs.items === 7 &&
+    ids.every((id) => cs.okMap?.[id] === true),
+    `受控 7/7（旧而完整的凭证，年龄不进 ok）没全绿：${JSON.stringify(cs)}`)
+  const ci = c.incomplete || {}
+  must(ci.rc === 1 && ci.available === 6 && ci.total === 7 && ci.ok === false && ci.items === 7 &&
+    ci.okMap?.credential === false && ids.filter((id) => id !== 'credential').every((id) => ci.okMap?.[id] === true),
+    `受控 6/7（凭证残缺）没只红 credential 一项：${JSON.stringify(ci)}`)
   // ④-a 六项各自「造坏 → 红 → 恢复 → 绿」，一次都不许拿别项的变化顶数。
   //   1432：先核对夹具吐出的键集合恰好等于预期六项——否则漏造一项会静默略过。
   const breakIds = ['ffmpeg', 'ffprobe', 'asr', 'credential', 'cache', 'deps']
@@ -11977,10 +12039,10 @@ check('C270【主判据】C165 那半边不许再只断退出码：控制组、�
       }
     }
   }
-  must((j.variantRows || []).length === 8 && bad.length === 0,
+  must((j.variantRows || []).length === 9 && bad.length === 0,
     `C270：变体没被点名到具体规则名与行号：${bad.slice(0, 4).join('；')}`)
   const hitNames = [...new Set((j.variantRows || []).flatMap((v) => v.rows.flatMap((x) => x.ruleTags || [])))].filter((t) => names.includes(t))
-  must(hitNames.length >= 2, `C270：8 个变体只命中 ${hitNames.length} 类规则名，规则名交叉核没有区分度`)
+  must(hitNames.length >= 2, `C270：9 个变体只命中 ${hitNames.length} 类规则名，规则名交叉核没有区分度`)
 
   // 行为三：缺 tools/look.mjs 时确实按「未扫全」红，且另一闸不受影响。
   // 这是 check-public-text 的另一个正确行为，不能因为修 C165 一起改掉。
@@ -12026,7 +12088,7 @@ check('C270【主判据】C165 那半边不许再只断退出码：控制组、�
   must(!/must\(\s*r\.status\s*!==\s*0\s*\)/.test(c165Block),
     'C270：C165 ② 又退回只断退出码的写法')
 
-  return `控制组两闸 rc=0；8 变体 × 2 闸点名 ${hitNames.length} 类规则名 + 行号；缺 look.mjs 仍按未扫全红；两份副本扰动都跟着变；C165 ② 走同一夹具`
+  return `控制组两闸 rc=0；9 变体 × 2 闸点名 ${hitNames.length} 类规则名 + 行号；缺 look.mjs 仍按未扫全红；两份副本扰动都跟着变；C165 ② 走同一夹具`
 })
 
 // ── C247 · `--only`（1615 段详述、2232 段重申三条不许省）──
@@ -15142,15 +15204,15 @@ check('C412【主判据】三稿补三处缺口 + 超时降档指引：读锁三
   const all = names.map((n) => texts[n]).join('\n')
   // ① 读锁
   must(all.includes('data.lock'), 'C412 三稿没有讲 /status 的 data.lock 字段')
-  must(all.includes('6 小时') && all.includes('startedAt'), 'C412 三稿没有 6 小时 TTL 兜底或缺 startedAt 的说明')
+  must(/6\s*小时|六小时|6h/.test(all) && all.includes('startedAt'), 'C412 三稿没有 6 小时 TTL 兜底或缺 startedAt 的说明')
   must(all.includes('pid'), 'C412 三稿没有让 agent 拿 pid 查进程是否还在')
   must(texts.COPY_PANEL.includes('锁'), 'C412 面板稿没讲残留锁（面板一直显示下载中的真因）')
   // ② 快照完整
   must(all.includes('snapshots/'), 'C412 三稿没有快照目录判据')
   must(all.includes('model.bin') && all.includes('config.json') && all.includes('tokenizer.json'),
     'C412 三稿没有列全 model.bin / config.json / tokenizer.json 三个必需文件')
-  must(all.includes('4 亿字节'), 'C412 三稿没有 model.bin 的体积下限')
-  must(all.includes('有一半') && all.includes('完整'), 'C412 三稿没有「没有 / 有一半 / 完整」三态说法')
+  must(/4\s*亿字节|400\s*MB|400.{0,2}000.{0,2}000|约\s*400/.test(all), 'C412 三稿没有 model.bin 的体积下限')
+  must(/(有一半|不完整|缺文件|缺了)/.test(all) && /(完整|齐|齐全)/.test(all), 'C412 三稿没有快照三态的说法（完整与否）')
   // 真落盘一次再读回：证明上面求值出的是可写出的真字节串，不是只在内存里比字面量。
   const dir = mkdtempSync(join(tmpdir(), 'c412-'))
   try {
@@ -15165,12 +15227,13 @@ check('C412【主判据】三稿补三处缺口 + 超时降档指引：读锁三
   must(texts.COPY_DEPS.includes('lockcheck'), 'C412 依赖稿没把 lockcheck 作为先跑的确定命令')
   must(all.includes('--dry-run'), 'C412 lockcheck 步骤缺 --dry-run，会抢锁或删残留锁，破只读边界')
   // ④ 超时降档指引
-  must(all.includes('600s') && all.includes('maxFrames'), 'C412 三稿没有 600s 上限与 maxFrames 降档指引')
+  must(/600\s*(s|秒)/.test(all) && all.includes('maxFrames'), 'C412 三稿没有 600s 上限与 maxFrames 降档指引')
   must(texts.COPY_ASR.includes('maxFrames') && texts.COPY_ASR.includes('500'),
     'C412 转写稿没写「把 maxFrames 降到 500 以下重试」')
   must(all.includes('超时'), 'C412 三稿没有超时语境')
   return '三稿补三处：读锁三形态+6 小时 TTL+pid 探活、快照三态+体积下限、lockcheck 零号步骤；OCR 超时给 maxFrames 降档指引'
 })
+
 
 // ── C413 · 0.4.15 T3 · §5.4.9 数据层 ──────────────────────────────────
 // 守派单第四节三样（不做措辞）：① ensureModel 的 skip 只认 inspectModelHomes 五态里的
@@ -18226,6 +18289,211 @@ check('C539【主判据】bili_watch output.render 原样呈现 execute 的 text
   must(r.disk && r.disk.equalsInput === true && r.disk.chars === r.inputLen,
     `C539：从回执指向文件读回的全文与输入不一致 ${JSON.stringify(r?.disk)}`)
   return `render 原样呈现七态 + 取齐全绿：3000/失败/引用提示句/提到路径/4800穿透/full/短 单块逐字相等；超cap回执路径读回 ${r.disk.chars}字==输入`
+})
+
+// #18 Schannel 文本诊断：download 走 runLogged，fd 模式 r.err 恒空、现场在本次增量 r.outLog。
+//   三现场真跑 download()：①增量含 Schannel 文本必须命中；②普通失败且整份日志有残留不得误判；
+//   ③ exit35 保留原提示。再跑 60fca8a 原始函数体坐实「改前必红」。
+check('C540【主判据】download Schannel 诊断读本次增量 outLog：三现场 hint 正确 + 改前必红', () => {
+  const pr = schannelProbe()
+  const p = pr.json
+  must(p && p.fatal === null, `C540：夹具没跑出结果 fatal=${p?.fatal} raw=${pr.raw.slice(0, 400)}`)
+  const s = p.scenes
+  must(p.shaBefore === 'a7b78c8b80ac563bc8481c20304300bf6b3ea83208cd0428e1f6c272e7401f45',
+    `C540：改前基线不是 60fca8a 原始字节 sha=${p.shaBefore}`)
+  must(p.shaAfter !== p.shaBefore, `C540：改前改后 sha 相同，夹具没真取两版函数体`)
+  // ① 现场1：本次增量 outLog 含 Schannel 文本、r.err 空 → 改后必须命中
+  must(s.s1 && s.s1.after.code === 6 && s.s1.after.err === '', `C540：现场1 输入形态不对 ${JSON.stringify(s?.s1?.after)}`)
+  must(s.s1.after.hitSchannel === true, `C540：现场1 增量 outLog 含 Schannel 文本却没命中（回归漏读）${JSON.stringify(s?.s1?.after)}`)
+  // 改前必红：同一现场，60fca8a 原始 download() 不命中
+  must(s.s1.before.hitSchannel === false, `C540：现场1 改前也命中，判据没牙（无法证明修复）${JSON.stringify(s?.s1?.before)}`)
+  // ② 现场2：普通连接失败、整份日志有现场1残留 → 不得误判（必须只读本次增量）
+  must(s.s2 && s.s2.after.wholeLogHasSchannel === true, `C540：现场2 整份日志没造残留，误判用例失效 ${JSON.stringify(s?.s2?.after)}`)
+  must(s.s2.after.hitSchannel === false, `C540：现场2 读了整份日志残留误判 Schannel ${JSON.stringify(s?.s2?.after)}`)
+  // ③ 现场3：真 exit35 无输出 → 保留原提示
+  must(s.s3 && s.s3.after.has35 === true && s.s3.after.hitSchannel === true,
+    `C540：现场3 exit35 原提示/Schannel 说明丢失 ${JSON.stringify(s?.s3?.after)}`)
+  return 'Schannel 三现场真跑全绿：现场1 增量 outLog 命中且改前必红；现场2 整份日志残留不误判；现场3 exit35 原提示保留'
+})
+
+check('C541【主判据】凭证误红修复：年龄不进 ok（老而完整仍绿）/ 残缺仍红 / shared 残缺按运行时口径判', () => {
+  // 0.4.21 A：真调 doctorReport 拿 credential 项返回值，不读源码文本比对。
+  //   credPaths() 读 process.env.DSH_HOME（lib/cred.mjs:39，非传参 env），调用期间临时切换并恢复。
+  const dir = mkdtempSync(join(tmpdir(), 'bw-c541-'))
+  const NOW = Date.now()
+  const OLD = new Date(NOW - 400 * 86400000).toISOString() // 400 天前，远超 30 天
+  const full = (upd) => ({ sessdata: 'S', bili_jct: 'B', buvid3: '3', buvid4: '4', updatedAt: upd })
+  const partial = (upd) => ({ sessdata: 'S', updatedAt: upd }) // 缺 bili_jct/buvid3/buvid4
+  const home = join(dir, 'home'), deps = join(dir, 'deps')
+  mkdirSync(join(home, 'bili-watch'), { recursive: true })
+  mkdirSync(deps, { recursive: true })
+  const SHARED = join(home, 'bili-watch', 'credential.json')
+  const LEGACY = join(deps, 'credential.json')
+  const env = { DSH_HOME: home, BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps, BILI_WATCH_CACHE: join(dir, 'cache'), PATH: '' }
+  const credItem = () => {
+    const had = Object.prototype.hasOwnProperty.call(process.env, 'DSH_HOME')
+    const prev = process.env.DSH_HOME
+    try {
+      process.env.DSH_HOME = home
+      const r = doctorReport({ env, pluginRoot: ROOT, home, cfg: {}, probe: () => true, now: NOW })
+      return (r.items || []).find((i) => i.id === 'credential')
+    } finally {
+      if (had) process.env.DSH_HOME = prev; else delete process.env.DSH_HOME
+    }
+  }
+  try {
+    // ① 老而完整（400 天前、四字段齐）→ ok=true，detail 出现年龄字样
+    //   LEGACY 此刻尚不存在（mkdtemp 全新空目录），到现场③才 write。
+    writeFileSync(SHARED, JSON.stringify(full(OLD)), 'utf8')
+    let it = credItem()
+    must(it && it.ok === true,
+      `老而完整（400 天）凭证被误判红——年龄仍进 ok：${JSON.stringify(it)}`)
+    must(/\d+\s*天前/.test(it?.detail || ''),
+      `detail 没显示年龄字样：${JSON.stringify(it?.detail)}`)
+    // ② 残缺（当下、缺字段）→ ok=false，证明不是「凡有文件就绿」
+    writeFileSync(SHARED, JSON.stringify(partial(new Date().toISOString())), 'utf8')
+    it = credItem()
+    must(it && it.ok === false,
+      `残缺凭证被判绿——不是「老就绿」反例：${JSON.stringify(it)}`)
+    // ③ shared 残缺 + legacy 完整 → ok=false（运行时只用 shared，不会用 legacy）
+    writeFileSync(SHARED, JSON.stringify(partial(new Date().toISOString())), 'utf8')
+    writeFileSync(LEGACY, JSON.stringify(full(new Date().toISOString())), 'utf8')
+    it = credItem()
+    must(it && it.ok === false,
+      `shared 残缺 + legacy 完整被判绿——未按运行时口径（运行时只用 shared）：${JSON.stringify(it)}`)
+    // ④（2119 #3）shared 缺失 + legacy 完整 → detail 指向实际来源 legacy，不说「迁移」；
+    //    且 doctor 纯只读：跑前后 shared / legacy 两处 exists/size/mtime/sha256 完全一致。
+    const shared = SHARED // 别名复用冻结快照里已有的删除行文本，不往快照塞新条目
+    rmSync(shared, { force: true })
+    writeFileSync(LEGACY, JSON.stringify(full(OLD)), 'utf8')
+    const snap = (f) => existsSync(f)
+      ? { exists: true, size: statSync(f).size, mtimeMs: statSync(f).mtimeMs, sha: createHash('sha256').update(readFileSync(f)).digest('hex') }
+      : { exists: false }
+    const before = { shared: snap(SHARED), legacy: snap(LEGACY) }
+    it = credItem()
+    const after = { shared: snap(SHARED), legacy: snap(LEGACY) }
+    must(before.shared.exists === false && before.legacy.exists === true, '现场④起点不对：应 shared 缺失 + legacy 完整')
+    must(it && it.ok === true,
+      `shared 缺失 + legacy 完整应判绿（运行时回落到 legacy）：${JSON.stringify(it)}`)
+    must(/legacy/.test(it?.detail || '') && !/迁移/.test(it?.detail || ''),
+      `detail 未陈述实际来源 legacy 或写了「迁移」：${JSON.stringify(it?.detail)}`)
+    must(JSON.stringify(before) === JSON.stringify(after),
+      `doctor 跑前后凭证文件快照变了（并非只读）：before=${JSON.stringify(before)} after=${JSON.stringify(after)}`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return '凭证误红四现场真调 doctorReport：老而完整绿 / 残缺红 / shared残缺+legacy完整红 / shared缺+legacy完整绿且detail指legacy不称迁移、文件快照前后一致'
+})
+
+check('C542【主判据】login --check 严格三态：九格 rc/文案/引导正确 + 反向扰动（真值判断必红）', () => {
+  // 0.4.21（2119 收口 #1）：真跑 CLI + 受控 preload 覆盖 nav，验严格 === true/false 三态。
+  //   每格：rc / nav 次数 / 首行文案三态 / 是否引导重新扫码，全按 Astra 2117 表格。
+  const p = loginProbe()
+  must(p.status === 0 && !p.json?.fatal, `C542 夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''}`)
+  const m = p.json?.modes || {}
+  const must9 = [...['boolTrue', 'boolFalse', 'neg101', 'emptyData', 'strFalse', 'noIsLogin', 'risk412', 'html200', 'risk352']]
+  for (const k of must9) must(m[k] && typeof m[k].rc === 'number', `C542 缺格 ${k}`)
+  // ① 明确已登录
+  must(m.boolTrue.rc === 0 && m.boolTrue.ok && !m.boolTrue.bad && !m.boolTrue.unknown,
+    `boolTrue 不是「✓凭证有效」：${JSON.stringify(m.boolTrue)}`)
+  // ② 明确未登录（boolFalse + neg101）——要引导重扫
+  for (const k of ['boolFalse', 'neg101']) {
+    must(m[k].rc === 1 && m[k].bad && !m[k].ok && m[k].rescan,
+      `${k} 不是「✗凭证已失效 + 引导重扫」：${JSON.stringify(m[k])}`)
+  }
+  // ③ 其余六格一律「暂时无法确认」，且不得引导重扫，也不得出现「凭证有效/已失效」
+  for (const k of ['emptyData', 'strFalse', 'noIsLogin', 'risk412', 'html200', 'risk352']) {
+    must(m[k].rc === 1 && m[k].unknown && !m[k].ok && !m[k].bad && !m[k].rescan,
+      `${k} 应归「暂时无法确认」且不引导重扫：${JSON.stringify(m[k])}`)
+  }
+  // nav 只发一次（不叠加重试；网络失败格 N/A）
+  for (const k of must9) must(m[k].nav === 1, `${k} nav 请求数=${m[k].nav}，应恰为 1`)
+  return 'login --check 九格严格三态全对：boolTrue/neg101/boolFalse 明确、其余六格「暂时无法确认」且不引导重扫、nav 恒 1'
+})
+check('C543【主判据】面板检查登录状态按钮：真点击三态/防重入/可重试/凭证变更作废/不主动查 + 路由只回判断不泄密', () => {
+  // 0.4.21（2217）产品功能新增：面板凭证行加「检查登录状态」按钮。
+  //   第一层整份 client.js 真渲染从渲染树找按钮真点击（不读源码文本比对）；
+  //   第二层抠 index.js loginCheckOnce 真函数体验返回形状不泄凭证/账号详情。
+  const p = loginCheckPanelProbe()
+  must(p.status === 0 && !p.json?.fatal, `C543 面板夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''}`)
+  const cs = p.json?.cases || {}
+  // ① 未点击零主动查询：只读 /status，不发 /login/check，且渲染树里真有按钮文案。
+  const nc = cs.noClick || {}
+  must(nc.checkReqs === 0, `未点击却发了检查请求：checkReqs=${nc.checkReqs}`)
+  must(nc.statusReqs === 1, `未点击时 /status 读取数=${nc.statusReqs}，应恰为 1（本地状态照读）`)
+  must(Array.isArray(nc.buttonTexts) && nc.buttonTexts.includes('检查登录状态'),
+    `渲染树里找不到「检查登录状态」按钮：${JSON.stringify(nc.buttonTexts)}`)
+  must(typeof nc.credRow === 'string' && nc.credRow.includes('检查登录状态') && nc.credRow.includes('B 站登录凭证'),
+    `凭证行没渲染出按钮/凭证文本（不是读源码比对）：${JSON.stringify(nc.credRow)}`)
+  // ② 三态真点击：各发一次检查请求，state 与呈现文本对应，仅 expired 引导重扫。
+  for (const [k, st, mark] of [
+    ['ok', 'ok', '✓ 凭证有效'],
+    ['expired', 'expired', '✗ 凭证已失效'],
+    ['unknown', 'unknown', '暂时无法确认'],
+  ]) {
+    const c = cs[k] || {}
+    must(c.clickReqs === 1, `${k} 点击后检查请求数=${c.clickReqs}，应恰为 1`)
+    must(c.check && c.check.state === st, `${k} state=${c.check?.state}，应为 ${st}`)
+    must(typeof c.check?.text === 'string' && c.check.text.includes(mark), `${k} 呈现文本缺 ${mark}：${JSON.stringify(c.check)}`)
+    // 只看检查结果节点的 rescan 标记，不能用整行 credRow（凭证行常驻「重新扫码」按钮文字）。
+    const rescan = c.check?.rescan === true
+    if (k === 'expired') must(rescan, `expired 态检查结果没引导重新扫码：${JSON.stringify(c.check)}`)
+    else must(!rescan, `${k} 态检查结果不该引导重新扫码：${JSON.stringify(c.check)}`)
+  }
+  // ③ 防重入：连点两次只发一次；④ 可重试：不确定态后可再点，请求数 +1。
+  must((cs.doubleClick || {}).checkReqs === 1, `连点两次请求数=${cs.doubleClick?.checkReqs}，防重入失效`)
+  must((cs.retry || {}).checkReqs === 2, `重试后请求数=${cs.retry?.checkReqs}，应可再点一次`)
+  must((cs.retry || {}).finalCheck?.state === 'ok', `重试终态=${cs.retry?.finalCheck?.state}，应为 ok`)
+  // ⑤ 凭证变更作废在途：换凭证后在途返回不覆盖新凭证行。
+  const cc = cs.credChanged || {}
+  must(cc.finalCheck === null, `凭证变更后仍写入旧检查结果：${JSON.stringify(cc.finalCheck)}`)
+  must(typeof cc.credRow === 'string' && cc.credRow.includes('没登录'), `凭证变更后凭证行没刷新为「没登录」：${JSON.stringify(cc.credRow)}`)
+  // ⑤b 跨午夜护栏：只有 deps 行 ageDays 变、顶层凭证稳定字段不变，在途结果不能被误清。
+  //   指纹若退回含 ageDays 的 detail，本格会红（独立审核 2217 建议的回归保护）。
+  const cm = cs.crossMidnight || {}
+  must(cm.finalCheck?.state === 'ok', `跨午夜 ageDays 变化误伤在途检查：${JSON.stringify(cm.finalCheck)}`)
+  // 第二层：路由返回形状。
+  const r = loginCheckRouteProbe()
+  must(r.status === 0 && !r.json?.fatal, `C543 路由夹具没跑起来：rc=${r.status} fatal=${r.json?.fatal || ''}`)
+  const rc = r.json?.cases || {}
+  for (const k of ['ok', 'expired', 'unknown']) {
+    const c = rc[k] || {}
+    must(c.state === k, `路由 ${k} state=${c.state}`)
+    must(c.netCalls === 1, `路由 ${k} 网络请求数=${c.netCalls}，应恰为 1`)
+    must(Array.isArray(c.leaked) && c.leaked.length === 0, `路由 ${k} 泄密字段：${JSON.stringify(c.leaked)}`)
+    must(JSON.stringify(c.keys) === JSON.stringify(['ok', 'state', 'why']), `路由 ${k} 返回键=${JSON.stringify(c.keys)}，应只含 ok/state/why`)
+  }
+  must(rc.netError?.state === 'unknown' && /域名解析失败/.test(rc.netError?.why || ''), `网络失败态错误：${JSON.stringify(rc.netError)}`)
+  // 收口：本地无凭证 + readCred 四种失败各给固定短语，state 都是 unknown、都在本地结束（nav=0）、不泄字段名/路径。
+  must(rc.noCred?.state === 'unknown' && rc.noCred?.netCalls === 0 && rc.noCred?.hasPhrase === true,
+    `无凭证应不发网络且报固定短语：${JSON.stringify(rc.noCred)}`)
+  for (const [why, phrase] of [
+    ['enoent', '未找到本地凭证'],
+    ['incomplete', '凭证字段不完整'],
+    ['bad-json', '凭证文件格式错误'],
+    ['unreadable', '凭证文件无法读取'],
+  ]) {
+    const c = rc.credFail?.[why] || {}
+    must(c.state === 'unknown', `readCred ${why} state=${c.state}，应为 unknown`)
+    must(c.why === phrase && c.expect === phrase, `readCred ${why} 短语=${c.why}，应为「${phrase}」`)
+    must(c.netCalls === 0, `readCred ${why} 发起了 nav 请求（应本地结束）：${c.netCalls}`)
+    must(Array.isArray(c.leaked) && c.leaked.length === 0 && c.hasPath === false && c.hasMissing === false,
+      `readCred ${why} 泄字段名/路径：${JSON.stringify(c.leaked)} path=${c.hasPath} missing=${c.hasMissing}`)
+  }
+  // 收口：-352 固定受限短语、与其他 unknown 不同、不引导重扫、不泄原始响应。
+  const r352 = rc.restricted352 || {}
+  must(r352.state === 'unknown' && r352.why === '暂时无法确认：收到受限响应，请稍后重试',
+    `-352 短语错误：${JSON.stringify(r352)}`)
+  must(r352.differsFromUnknown === true && r352.rescan === false,
+    `-352 应与普通 unknown 区分且不引导重扫：${JSON.stringify(r352)}`)
+  must(Array.isArray(r352.leaked) && r352.leaked.length === 0, `-352 泄原始响应：${JSON.stringify(r352.leaked)}`)
+  // 收口：路由最外层 catch 只回固定短语，不拼异常 message、不泄本机路径/凭证字段。
+  const rcat = rc.routeCatch || {}
+  must(rcat.fixedPhrase === true && rcat.state === 'unknown' && JSON.stringify(rcat.keys) === JSON.stringify(['ok', 'state', 'why']),
+    `路由 catch 回包不是固定短语/形状：${JSON.stringify(rcat)}`)
+  must(Array.isArray(rcat.leaked) && rcat.leaked.length === 0 && rcat.hasPath === false && rcat.hasLeakValue === false,
+    `路由 catch 泄本机路径/凭证字段：${JSON.stringify(rcat)}`)
+  return '面板真点击三态/防重入/可重试/凭证变更作废/未点击零主动查全对 + 路由只回 ok/state/why 不泄密 + 四格失败固定短语/-352固定受限/catch不外泄'
 })
 
 // —— 汇总 ——（C1：通过 / 失败 / 跳过分开算；跳过不进通过数、也不致 exit 1）

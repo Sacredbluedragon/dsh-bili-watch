@@ -279,6 +279,72 @@ node scripts/fetch-deps.mjs where                  # 只回答「装到哪」，
 > 从旧版升级时，首次启动会自动把包内 `deps/` 搬过去（复制完成后才切换，中途失败继续用包内那份，面板会给出提示）。**搬完当场生效，不用重启宿主**——之前要等下次启动，中途点「下载依赖」会出现「装到新目录、查旧目录」而误报失败。包内旧的 `deps/` 不再使用，确认新位置正常后可以手动删除。
 > 想放到别的盘：设环境变量 `BILI_WATCH_DEPS` 指向目标目录即可（CLI、面板、一键脚本三处同源）。
 
+### 依赖装不上时：手工恢复
+
+一键 `fetch-deps` 偶尔会卡在下载中途（venv 建好但包没装完、模型下了一半）。这时候不用删目录重装，按下面顺序定位到具体一项、逐项补。先看依赖到底装在哪、哪一项红：
+
+```bash
+node scripts/fetch-deps.mjs where          # stdout 只有 deps 绝对路径，说明文字走 stderr
+node tools/look.mjs doctor --format json   # available/total + 每项 ok/detail/fix
+```
+
+`doctor` 里本地转写相关的两项要看细一点：`asr` 要 python + `_bili-asr.py` + 模型三件齐，`model` 单独判模型完整性（`≥ 381 MB` 下限）。detail 会直接说缺哪件。
+
+> **注意：doctor 各项通过不代表能转写。** `asr` 这一项只查「python 能跑 + `_bili-asr.py` 在 + 模型齐」，**不查 venv 里装没装 `faster_whisper`**。所以 venv 建好了但包没装完时，doctor 里 `asr` 是绿的，真跑转写却会失败。遇到「doctor 各项都通过但转写出不来」，定位方法是：**真跑一次 `node tools/look.mjs asr <某个短 BV>`，如果 stderr 出现 `[asr] 导入 faster_whisper 失败`，就是下面 ① 这一类**——即使 doctor 里 `asr` 显示为通过。（消息正文里会出现 `（exit 3）`，那是 Python 子进程的退出码；`asr` 命令本身的 CLI 退出码是 1，下面的判断按消息文本认，不按数字认。）
+
+下面命令里的 `<DEPS>` 换成上一步 `where` 打出的路径（设过 `BILI_WATCH_DEPS` 或改过 `DSH_HOME` 时不是默认值）。
+
+**① venv 建好但包没装完**（venv 目录在、python 能跑，但转写报 `导入 faster_whisper 失败`；此时 doctor 的 `asr` 项可能是绿的）：重建 ASR 环境，国内网络加 `--mirror cn` 走清华 PyPI，避免直连 pypi.org 卡住：
+
+```bash
+node scripts/fetch-deps.mjs asr --force --mirror cn --gpu no
+```
+
+**② 只剩 `_bili-asr.py` 不在**（`asr` 显示「python 能跑 / _bili-asr.py 不在」）：这个文件随插件包发布，一键脚本不会单独补它。从插件包目录拷到 deps 根：
+
+```bash
+cp <插件包目录>/deps/_bili-asr.py <DEPS>/_bili-asr.py
+```
+
+**③ 只剩模型缺件/体积不足**（`model` 显示 `missing` / `partial`，或 `asr` 显示「模型不完整」）：单独重下模型，走 hf-mirror：
+
+```bash
+node scripts/fetch-deps.mjs model --mirror cn
+```
+
+**④ 上面都不想用脚本、纯手工兜底**（例如 uv/pip 完全跑不起来）：先确认 venv 里的 `python -m pip` 本身能用（一键脚本建的 venv 通常带 pip；若 venv 是别的工具建的、或者只装了 Python 没带 pip，这一步会报 `No module named pip`，先跑 `"<DEPS>/.venv-asr/Scripts/python.exe" -m ensurepip` 补上）。然后 venv 里的 python 直接 pip 装三个固定版本，再手工把模型快照放到 `<DEPS>/.hf-home/hub/models--Systran--faster-whisper-small/snapshots/<任一 rev>/`，三件为 `model.bin` + `config.json` + `tokenizer.json`，缺一不可：
+
+> 下面的路径是 **Windows** 形态（`.venv-asr\Scripts\python.exe`）；Linux/macOS 下换成 `.venv-asr/bin/python`，其余参数相同。
+
+```bash
+"<DEPS>/.venv-asr/Scripts/python.exe" -m pip install \
+  faster-whisper==1.2.1 av==15.1.0 ctranslate2==4.8.3 \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple
+# 模型快照：用 huggingface_hub 下到指定 HF_HOME
+HF_HOME="<DEPS>/.hf-home" HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1 \
+  "<DEPS>/.venv-asr/Scripts/python.exe" -c \
+  "from huggingface_hub import snapshot_download; print(snapshot_download('Systran/faster-whisper-small'))"
+```
+
+**怎么确认好了**：每补一项就再跑一次 `node tools/look.mjs doctor --format json`，看那一项从红转绿。但 **`available` 不增长也可能是成功了**——`asr` 这项本来就不查 `faster_whisper`，缺包时它也可以是绿的，所以别拿「数字变大」当验收。doctor 转绿能不能当终点，分两种情况：
+
+- 走了 **①**（`asr --force`，真把包重建进 venv）→ doctor 的 `asr` 转绿可信；
+- 只做了 **②**（补 `_bili-asr.py`）或 **③**（下模型）→ doctor 转绿**只是必要条件，不代表能转写**，因为这两步没碰 venv 里的 `faster_whisper`。
+
+所以统一的收尾标准是：**真跑一次 `node tools/look.mjs asr <BV号>`（不带 `--force`，`asr` 命令没有这个参数）出正文、rc=0，才算成；doctor 各项转绿只是必要条件，不是充分条件。** 凭证项要登录才通过（见「故障排查 → 凭证」），不属于依赖安装，别拿它判断手工恢复成没成。
+
+**挑验证用的视频要注意缓存**：`asr` 命中已有完整缓存时会直接把旧正文返回、根本不调解释器（`tools/look.mjs:1237–1249` 是缓存命中，`:1268` 才真正起转写），所以**拿一个以前转过的 BV 去试，会看到旧正文 + `rc=0`，证明不了这次修好了**。两种做法都行，选一个：
+
+```bash
+# 做法一：挑一个此前没转过、短、且确实有声音的 BV
+node tools/look.mjs asr <没转过的短 BV>
+
+# 做法二：保留你的原缓存不动，只给这一次命令指一个新的空缓存目录
+BILI_WATCH_CACHE="<某个空目录>" node tools/look.mjs asr <BV>
+```
+
+看输出里有没有 `[asr] 开始转写…` / `完成：N 段` 这几行——有它们才说明真跑了转写；只有正文没有这几行就是缓存命中。
+
 ## GPU 加速（可选）
 
 只有**本地 ASR 转写**用得上 GPU，OCR 走 onnxruntime 的 CPU 推理，与显卡无关。

@@ -39,7 +39,7 @@ import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from './lib/keys.mjs'
 // UA 搬进 lib/consts.mjs —— 原来本文件与 tools/look.mjs 各写一份、
 //   逐字相同，而 lib/bili-api.mjs 的 jget 默认头也要它，lib 不能反向 import 入口。
 //   本文件里只用于扫码登录那三处（QR_GEN / QR_POLL / fillBuvids）。
-import { UA, NEXT_STEP_PREFIX } from './lib/consts.mjs'
+import { UA, REF, NEXT_STEP_PREFIX } from './lib/consts.mjs'
 // 2026-10-31：调优表与钳制/换算搬进 lib/tuning.mjs。
 //   原来本文件与 tools/look.mjs 各写一份 TUNING_DEFS，靠 C17 逐键比对绑在一起；
 //   现在物理上只有一份，两个入口只负责「把配置读出来」（depsCfg / readDepsCfg）。
@@ -60,7 +60,10 @@ import { archiveStatusSummary, cacheAdoptNotice, cacheDir, defaultLogsRoot, init
 // 2026-10-31：凭证的位置 / 完整性判据 / 旧路径迁移搬进 lib/cred.mjs。
 //   本文件与 tools/look.mjs 原来各有一份迁移逻辑，四字段清单更是散在三处；
 //   现在只有一份，两个入口各自把结构化结果翻译成自己的文案（面板静默 → /status，CLI 打 stderr）。
-import { adoptLegacyCred, credPaths, fillBuvids, missingCredFields, pickLoginCookies } from './lib/cred.mjs'
+import { adoptLegacyCred, credPaths, fillBuvids, missingCredFields, pickLoginCookies, readCred } from './lib/cred.mjs'
+// 0.4.21：面板「检查登录状态」与 CLI login --check 共用同一份严格三态判断与请求头。
+import { jget as biliJget, headersFor as biliHeadersFor } from './lib/bili-api.mjs'
+import { classifyLoginError, classifyLoginResponse } from './lib/login-check.mjs'
 // 2026-10-31：路由守卫搬进 lib/route-claim.mjs（原样不改，只是从私有变导出，
 //   好让 C74 直接断言「同路径被拒 / 不同路径不冲突 / release 后可重登记」）。
 import { claimRoute, releaseRoute } from './lib/route-claim.mjs'
@@ -1018,6 +1021,44 @@ function runLook(args, { timeoutMs = 0, signal = null } = {}) {
 // pickLoginCookies / fillBuvids 已搬到 lib/cred.mjs（2026-10-31）——两个入口逐字相同，
 //   只有 fillBuvids 的超时值不同，那属于各侧的节奏（面板侧与 QR_GEN / QR_POLL 对齐 8 秒）。
 
+// 面板「检查登录状态」——与 CLI login --check 共用同一份严格三态判断
+//   （classifyLoginResponse/classifyLoginError，落 lib/login-check.mjs）。
+//   本函数是路由的可测点：jgetImpl / headersImpl 可注入（第二层单测喂受控响应），
+//   返回**只含判断 + 简短原因**——绝不带账号详情（uname/mid/lv）、凭证字段或原始响应。
+//   给浏览器的 why 一律是固定短语：不拼异常 message、不拼原始响应片段、不拼本地路径。
+const LOGIN_NAV = 'https://api.bilibili.com/x/web-interface/nav'
+const LOGIN_ANON_HEADERS = { 'User-Agent': UA, Referer: REF }
+// readCred 的四种失败各给一个固定短语；四种都 state:'unknown'、都在本地结束（不发 nav）。
+const CRED_FAIL_WHY = {
+  enoent: '未找到本地凭证',
+  incomplete: '凭证字段不完整',
+  'bad-json': '凭证文件格式错误',
+  unreadable: '凭证文件无法读取',
+}
+async function loginCheckOnce({ jgetImpl = biliJget, headersImpl = biliHeadersFor } = {}) {
+  const r = readCred(resolveCredPath())
+  if (!r.ok) {
+    return { ok: false, state: 'unknown', why: CRED_FAIL_WHY[r.why] || '凭证文件无法读取' }
+  }
+  const headers = headersImpl(r.value, { ua: UA, ref: REF, anon: LOGIN_ANON_HEADERS })
+  let j
+  try {
+    j = await jgetImpl(LOGIN_NAV, { headers })
+  } catch (e) {
+    const v = classifyLoginError(e)
+    return { ok: false, state: 'unknown', why: `暂时无法确认：${v.why}` }
+  }
+  const v = classifyLoginResponse(j)
+  if (v.state === 'ok') return { ok: true, state: 'ok', why: '凭证有效' }
+  if (v.state === 'expired') return { ok: false, state: 'expired', why: '凭证已失效' }
+  // 已知受限（-352）与其余 unknown 分开呈现，都是固定短语、都不引导重扫。
+  //   与 CLI 同口径直接判 j.code（classifyLoginResponse 的 unknown 不携带 code），
+  //   只用来选短语，不把 j.code / j.message 回给浏览器。
+  if (j?.code === -352) return { ok: false, state: 'unknown', why: '暂时无法确认：收到受限响应，请稍后重试' }
+  // 其余 unknown：只回固定短语，不回 v.why 里拼的 code/message（那是原始响应片段）。
+  return { ok: false, state: 'unknown', why: '暂时无法确认：未取得预期的接口数据' }
+}
+
 /** 生成扫码登录二维码：返回 qrcode_key 与可直接插进页面的 SVG。 */
 async function loginQr() {
   // B-01（2026-10-29）：以前没 signal，DNS 黑洞/TCP 挂死时这个请求永久 pending，
@@ -1110,7 +1151,10 @@ function credState() {
     //   而实际所有请求都在匿名态：用户以为登录了，拿到的却是匿名结果，且看不出哪里不对。
     const missing = missingCredFields(j)
     if (missing.length) return { exists: true, state: 'incomplete', missing, updatedAt: t, ageDays }
-    return { exists: true, state: ageDays > 30 ? 'expired' : 'ok', updatedAt: t, ageDays }
+    // 0.4.21（B / 2119 收口）：年龄不进 ok——四字段齐就是可读可用（state 一律 'ok'），
+    //   更新时间只由 ageDays 表达，不再造 old-but-complete 新枚举（那会坑按 state==='ok' 判定的消费者）。
+    //   残缺（incomplete）与不存在（missing）、读失败（unknown）仍是真红态。
+    return { exists: true, state: 'ok', updatedAt: t, ageDays }
   } catch {
     return { exists: true, state: 'unknown', updatedAt: null, ageDays: null }
   }
@@ -1949,7 +1993,9 @@ async function depRows(gpuVal, opts = {}) {
       ? '没登录，AI 字幕与部分接口不可用'
       : cred.state === 'incomplete'
         ? `凭证残缺（缺 ${cred.missing.join('/')}），实际走匿名；点登录重新扫码`
-        : `更新于 ${cred.updatedAt ?? '未知时间'}（${cred.ageDays ?? '?'} 天前）`,
+        : cred.state === 'unknown'
+          ? '凭证读取失败，点登录重新扫码'
+          : `本地凭证字段齐全，上次更新于 ${cred.updatedAt ?? '未知时间'}（${cred.ageDays ?? '?'} 天前）；点「检查登录状态」确认是否仍有效`,
     path: maskAbs(resolveCredPath()),
     removable: true,
     size: 0,
@@ -3209,6 +3255,22 @@ function registerPanelRoute(ctx) {
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/qr') {
                 const r = await loginQr()
                 return sendJson(res, r.ok ? 200 : 502, r)
+              }
+              // 面板「检查登录状态」按钮——只回 state + 简短 why，
+              //   不向浏览器传凭证字段/原始响应/账号详情（uname/mid/lv 都不回）。
+              if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/check') {
+                let r
+                try {
+                  r = await loginCheckOnce()
+                } catch (e) {
+                  // 兜底异常只回固定短语；原始异常留宿主日志。日志只记异常类型与简短消息，
+                  //   且剥掉可能的凭证字段名——常驻进程日志也不写凭证内容。
+                  const em = String(e?.message || e)
+                  const safe = em.replace(/sessdata|bili_jct|buvid3|buvid4|cookie/gi, '[redacted]').slice(0, 160)
+                  try { ctx.logger?.warn?.(`[dsh-bili-watch] 检查登录状态失败（${e?.name || 'Error'}）：${safe}`) } catch {}
+                  r = { ok: false, state: 'unknown', why: '暂时无法确认：本地检查过程出错' }
+                }
+                return sendJson(res, 200, r)
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/poll') {
                 const body = await readJsonBody(req)
