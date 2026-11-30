@@ -684,6 +684,38 @@ const rulesProbe = () => {
   return rulesProbeRun
 }
 
+// C544（B1）：面板模型行与运行时 HF_HOME 同口径。夹具真造四现场，import 产品函数，
+//   候选顺序/选份都从 lib 取，不另写第二份推理；子进程调用放顶层，判据块里不出现 spawnSync 字面（C276）。
+let c544ProbeRun = null
+const c544Probe = () => {
+  if (!c544ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c544-model-home-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    const out = `${r.stdout || ''}`
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C544_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C544_JSON='.length)) } catch {}
+    c544ProbeRun = { status: r.status, json, raw: `${out}${r.stderr || ''}` }
+  }
+  return c544ProbeRun
+}
+
+// C545（P1 入口贯通）：正式 GET /status 的模型行 与 产品自己拼命令启动的 ASR 子进程
+//   实收 HF_HOME，同一隔离配置下四组合对照。子进程调用放顶层，判据块里不出现 spawnSync 字面（C276）。
+let c545ProbeRun = null
+const c545Probe = () => {
+  if (!c545ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c545-entry-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    const out = `${r.stdout || ''}`
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C545_ENTRY_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C545_ENTRY_JSON='.length)) } catch {}
+    c545ProbeRun = { status: r.status, json, raw: `${out}${r.stderr || ''}` }
+  }
+  return c545ProbeRun
+}
+
 
 // B 块（N-F2 确认边界）：三现场共用一次子进程取证（真起 index.js 路由，走两次真实请求 + 中间插文件）。
 //   夹具 c477-confirm-boundary-probe.mjs 自己 import index.js、起 route handler、造临时缓存根。
@@ -9401,7 +9433,7 @@ const c176Must = () => {
 check('C176 C3 模型残片：目录存在不等于完整 / 体积不足要判残 / --force 先清半截', () => {
   const j = c176Must()
   return `完整判 ok=${j.defect.C176_completeOk}、半截判残=${j.defect.C176_partialNotOk}、空快照判残=${j.defect.C176_emptyNotOk}、`
-    + `读不出来有原因=${j.defect.C176_unreadableSaysWhy}、两个落点都扫=${j.defect.C176_twoHomesScanned}、`
+    + `读不出来有原因=${j.defect.C176_unreadableSaysWhy}、两落点按运行时选份=${j.defect.C176_twoHomesScanned}、`
     + `--force 清半截=${j.defect.C176_forceRemovesPartial}、干跑不删=${j.defect.C176_dryRunNoDelete}、`
     + `下限单点=${j.defect.C176_singleSourceConstant}、面板接线=${j.defect.C176_indexWired}`
 })
@@ -18494,6 +18526,64 @@ check('C543【主判据】面板检查登录状态按钮：真点击三态/防�
   must(Array.isArray(rcat.leaked) && rcat.leaked.length === 0 && rcat.hasPath === false && rcat.hasLeakValue === false,
     `路由 catch 泄本机路径/凭证字段：${JSON.stringify(rcat)}`)
   return '面板真点击三态/防重入/可重试/凭证变更作废/未点击零主动查全对 + 路由只回 ok/state/why 不泄密 + 四格失败固定短语/-352固定受限/catch不外泄'
+})
+
+check('C544【主判据】面板模型行按运行时实际会选目录判：四现场 path/ok 一致 + 另份完整只提示不翻绿 + 单落点回归', () => {
+  // B1（Astra 2338 C4 乙）：面板原来按完整度取最优，可能与运行时 pick（存在性取第一个）
+  //   不一致——deps 残缺 + 项目完整时面板报绿、运行时用残缺 → 转写失败。改后四现场都对齐。
+  const p = c544Probe()
+  must(p.status === 0 && p.json && !p.json.notes?.fatal,
+    `C544 夹具没跑起来：rc=${p.status} fatal=${p.json?.notes?.fatal || ''} ${(p.raw || '').slice(0, 200)}`)
+  const d = p.json.defect || {}
+  // 现场① 首处残缺 + 次处完整：path 必须指运行时选中的首处，ok=false，另份完整只提示不翻绿。
+  for (const k of ['C544_s1_pathIsRuntime', 'C544_s1_notOk', 'C544_s1_pathFirst', 'C544_s1_otherHintNoFlip']) {
+    must(d[k] === true, `C544 现场①失败：${k}=${d[k]}`)
+  }
+  // 现场② 首处不在 + 次处完整：报完整，path 指项目那处，且等于运行时选中目录。
+  for (const k of ['C544_s2_pathIsRuntime', 'C544_s2_ok', 'C544_s2_pathProj']) {
+    must(d[k] === true, `C544 现场②失败：${k}=${d[k]}`)
+  }
+  // 现场③ 两处完整：报完整，path 指首处 deps（存在性第一个，不是随便哪份）。
+  for (const k of ['C544_s3_ok', 'C544_s3_pathDeps']) {
+    must(d[k] === true, `C544 现场③失败：${k}=${d[k]}`)
+  }
+  // 现场④ 两处皆不可用：报不可用，path 指实际会用的那个。
+  for (const k of ['C544_s4_notOk', 'C544_s4_pathIsRuntime']) {
+    must(d[k] === true, `C544 现场④失败：${k}=${d[k]}`)
+  }
+  // 单落点回归：C176 原来的完整/空目录判定不能被新逻辑弄坏。
+  must(p.json.capability?.C544_singleStillWorks === true, 'C544 单落点回归失效（原 C176 完整/空判定被弄坏）')
+  return '四现场：残缺首处报残缺+path指首处+另份完整只提示 / 首处不在指项目 / 两处完整指deps / 皆不可用指实际那份；path 全与运行时 pickModelHome 一致；单落点回归在'
+})
+
+check('C545【主判据】入口贯通：正式 GET /status 模型行 与 产品实启 ASR 子进程 HF_HOME 四组合同目录（真路由+真子进程，不读源码文本）', () => {
+  // 0111/0117 P1（A-4）：钉住面板报告路径与运行时实际 env 同源。夹具走真注册 GET /status，
+  //   ASR 子进程由产品 CLI 自己拼 argv/env 启动，替身只读 HF_HOME。两者四组合必须同目录，
+  //   且残缺组合「另份完整只提示不翻绿」。不读源码文本断言（C544 是上游依据，不替代本条）。
+  const p = c545Probe()
+  must(p.status === 0 && p.json && !p.json.fatal,
+    `C545 夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''} ${(p.raw || '').slice(0, 200)}`)
+  const combos = Array.isArray(p.json.combos) ? p.json.combos : []
+  must(combos.length === 4, `C545 四组合不全：combos=${combos.length}`)
+  const byTag = {}
+  for (const c of combos) byTag[c.tag] = c
+  for (const tag of ['s1', 's2', 's3', 's4']) {
+    const c = byTag[tag]
+    must(c && c.statusRow && c.statusRow.code === 200, `C545 ${tag} 真路由没回 200：${JSON.stringify(c?.statusRow)}`)
+    must(typeof c.statusRow.path === 'string' && c.statusRow.path.length > 0 && ('ok' in c.statusRow) && typeof c.statusRow.detail === 'string' && ('size' in c.statusRow),
+      `C545 ${tag} 模型行四字段不全：${JSON.stringify(c.statusRow)}`)
+    must(c.child && c.child.rc === 0 && typeof c.child.recordedHfHome === 'string' && c.child.recordedHfHome.length > 0,
+      `C545 ${tag} 产品实启 ASR 子进程没成或没记到 HF_HOME：${JSON.stringify(c.child)}`)
+    must(c.sameDir === true,
+      `C545 ${tag} 模型行 path 与子进程 HF_HOME 不同目录：path=${c.statusRow.path} hf=${c.child.recordedHfHome}`)
+  }
+  // 选份方向对照（四组合 statusRow.path 与子进程 HF_HOME 都指向产品实际会用的那份）
+  must(byTag.s1.statusRow.ok === false && /另有一份完整/.test(byTag.s1.statusRow.detail), 'C545 s1 deps残缺+项目完整：应报不可用且提示另份完整')
+  must(byTag.s1.statusRow.path === byTag.s1.depsHome, 'C545 s1 模型行应指实际会用的 deps 残缺份')
+  must(byTag.s2.statusRow.ok === true && byTag.s2.statusRow.path === byTag.s2.projHome, 'C545 s2 deps不在+项目完整：应报完整且指项目份')
+  must(byTag.s3.statusRow.ok === true && byTag.s3.statusRow.path === byTag.s3.depsHome, 'C545 s3 两完整：应报完整且指 deps 首份')
+  must(byTag.s4.statusRow.ok === false, 'C545 s4 两不可用：应报不可用')
+  return '四组合真路由模型行 path 与产品实启 ASR 子进程 HF_HOME 全同目录；残缺只提示不翻绿；选份方向逐组合对上'
 })
 
 // —— 汇总 ——（C1：通过 / 失败 / 跳过分开算；跳过不进通过数、也不致 exit 1）

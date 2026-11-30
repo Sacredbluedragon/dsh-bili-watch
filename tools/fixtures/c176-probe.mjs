@@ -107,7 +107,12 @@ try {
     && /没有可用的快照/.test(rows.empty.detail) && rows.empty.detail.includes(MODEL_FORCE_CMD)
   defect.C176_unreadableSaysWhy = rows.unreadable.ok === false && rows.unreadable.state === 'unreadable'
     && /读不出来/.test(rows.unreadable.detail) && /[A-Z]{3,}/.test(rows.unreadable.detail)
-  defect.C176_twoHomesScanned = rows.twoHomes.ok === true && rows.twoHomes.state === 'complete'
+  // B1（0.4.21 / Astra 2338 C4 乙）：两落点从「按完整度取最优」改为「按运行时实际会选的目录
+  //   （存在性取第一个）判断」。sandbox 里 empty 目录先建、存在，运行时会用 empty 那份 →
+  //   面板必须报不完整并提示另一份完整，绝不能拿 complete 那份把 ok 翻绿。新语义由 C544 全覆盖，
+  //   这里只守「不再按完整度取最优」这一条（旧断言 ok:true 是已被裁定废弃的口径）。
+  defect.C176_twoHomesScanned = rows.twoHomes.ok === false && rows.twoHomes.state === 'empty'
+    && /另有一份完整模型在/.test(rows.twoHomes.detail) && rows.twoHomes.path === empty
   capability.C176_missingStillNotOk = rows.missing.ok === false
     && /没找到模型目录/.test(rows.missing.detail)
   capability.C176_blobsEmptyIsFine = notes.blobsEmpty === true

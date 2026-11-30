@@ -34,7 +34,7 @@ import { lockState } from './lib/locks.mjs'
 import { dirStat, isOwnedEntry, isOurCacheRoot, removeOwned, removeAllOwned, cachePreview } from './lib/cache-own.mjs'
 // C236b：三档 deleteMode 的唯一实现；手动 / 自动 / --all 三条路径都从这里取策略。
 import { normalizeDeleteMode, deletePaths, DELETE_MODES, invalidDeleteModeOf } from './lib/recycle.mjs'
-import { modelRow, MODEL_EXPECTED_MB } from './lib/model-integrity.mjs'
+import { modelRow, modelHomeCands, MODEL_EXPECTED_MB } from './lib/model-integrity.mjs'
 import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from './lib/keys.mjs'
 // UA 搬进 lib/consts.mjs —— 原来本文件与 tools/look.mjs 各写一份、
 //   逐字相同，而 lib/bili-api.mjs 的 jget 默认头也要它，lib 不能反向 import 入口。
@@ -799,7 +799,8 @@ async function resolveFfmpeg() {
   _ffmpegProbePromise = p
   return p
 }
-function hfHomes() { const p = projDir(); return [join(DEPS, '.hf-home'), join(p, '.hf-home')] }
+// B1（0.4.21）：候选顺序与选份口径都走 lib 的唯一来源，与 CLI 的 HF_HOME_DIR 同源。
+function hfHomes() { return modelHomeCands(DEPS, projDir()) }
 const SCRIPTS = join(HERE, 'scripts')
 let CACHE_CFG = join(DEPS, 'cache-config.json')
 let UI_CFG = join(DEPS, 'ui-config.json')

@@ -58,6 +58,9 @@ import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from '../lib/keys.mjs'
 // deps 路径判据与版本号读取搬进 lib/plugin-paths.mjs
 //   （与 index.js 同一份；原来这里那份判据差一截，见下面 DEPS 处的注释）。
 import { readPluginVersion, resolveDepsDir } from '../lib/plugin-paths.mjs'
+// B1（0.4.21）：模型根目录候选顺序与「实际会选哪个」与宿主面板共用 lib 的同一份函数，
+// 避免 CLI 与 /status 各写出一份顺序表导致面板绿、运行时用残缺。
+import { modelHomeCands, pickModelHome } from '../lib/model-integrity.mjs'
 // UA / Referer 搬进 lib/consts.mjs。lib/bili-api.mjs 的 jget
 //   默认请求头要用同一份，而 lib 不能反向 import 入口。原来本文件与 index.js 各写一份、
 //   逐字相同；REF_VIDEO 与 REF 的值也一直完全一样（都是站点根），合并成一个 REF。
@@ -188,7 +191,7 @@ const PY_EXE = isWin() ? 'python.exe' : 'python'
 const ASR_PY = pick(join(DEPS, '.venv-asr', PY_DIR, PY_EXE), join(PROJ, '.venv-asr', PY_DIR, PY_EXE))
 const ASR_SCRIPT = pick(join(DEPS, '_bili-asr.py'), join(PROJ, '_bili-asr.py'))
 const OCR_PY = pick(join(DEPS, '.venv-ocr', PY_DIR, PY_EXE), join(PROJ, '.venv-ocr', PY_DIR, PY_EXE))
-const HF_HOME_DIR = pick(join(DEPS, '.hf-home'), join(PROJ, '.hf-home'))
+const HF_HOME_DIR = pickModelHome(modelHomeCands(DEPS, PROJ))
 const OCR_SCRIPT = join(HERE, 'ocr.py')
 const FFMPEG_CAND = process.env.BILI_WATCH_FFMPEG || depsCfgSnapshot.ffmpeg || ''
 // 缺 ffmpeg 时的统一指路（一键脚本 / 环境变量 / --ffmpeg 三条出路）

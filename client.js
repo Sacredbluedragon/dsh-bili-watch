@@ -511,7 +511,7 @@ MODULE_LOADER.load({
 
 这件事通常坏在这几层（只是可能的位置，没有先后顺序，也没有哪一层更常见）：
 
-- Python 环境没装好：转写与 OCR 各用一个独立的 Python。Windows 上是 .venv-asr\Scripts\python.exe 和 .venv-ocr\Scripts\python.exe，macOS/Linux 上是 .venv-asr/bin/python 和 .venv-ocr/bin/python。这些文件在不在、能不能跑，是这一层要看的；找不到解释器就明说不存在，不要跳过。DSH 主目录看环境变量 DSH_HOME，没有就用 Windows 的 %USERPROFILE%\.dsh 或 macOS/Linux 的 ~/.dsh；依赖目录默认在 <DSH 主目录>/bili-watch/deps/，插件实际在用的目录以状态接口 {{ORIGIN}}/api/bili-watch/status 返回的 deps[].path 为准（面板地址用浏览器地址栏那个，端口可能被改过）。
+- Python 环境没装好：转写与 OCR 各用一个独立的 Python。Windows 上是 .venv-asr\Scripts\python.exe 和 .venv-ocr\Scripts\python.exe，macOS/Linux 上是 .venv-asr/bin/python 和 .venv-ocr/bin/python。这些文件在不在、能不能跑，是这一层要看的；找不到解释器就明说不存在，不要跳过。DSH 主目录看环境变量 DSH_HOME，没有就用 Windows 的 %USERPROFILE%\.dsh 或 macOS/Linux 的 ~/.dsh；依赖目录默认在 <DSH 主目录>/bili-watch/deps/。状态接口 {{ORIGIN}}/api/bili-watch/status 返回的 deps[].path 是宿主面板当前配置下实际会用的目录（面板地址用浏览器地址栏那个，端口可能被改过）；独立命令行工具可能在另一套环境里运行，用的目录未必和面板这一行相同，不要把两者当成同一个。
 
 - 模型没下全：看依赖目录（或插件安装目录）下的 .hf-home，按 snapshots/<sha>/ 判。快照完整 = model.bin、config.json、tokenizer.json 三个文件齐，且 model.bin 不小于 4 亿字节；三个齐但体积不足、或缺文件 = 有一半；目录不在、或 hub 下没有 models-- 开头的目录 = 没有。读不出来就写读不出来和错误码，不要当成没有。缺或不足时重跑命令是 fetch-deps model --force，但不要自己跑，列出来问。
 
