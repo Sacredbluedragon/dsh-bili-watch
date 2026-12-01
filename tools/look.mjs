@@ -116,7 +116,9 @@ import { tokenBudgetOf, budgetWarnLine, tokenEstimateLine } from '../lib/sheet-t
 // C220/A·B6：四条画面命令的 --format json 新出口（散文照打，只加一份结构化）。
 import { runCommandJson } from '../lib/command-json.mjs'
 // C221/A·B7：printText 散文落盘旁另落一份 json（散文内容一字不动）。
-import { writeTextJson, textJsonPayload, textJsonLine } from '../lib/text-json.mjs'
+import { writeTextJson, textJsonPath, textJsonPayload, textJsonLine } from '../lib/text-json.mjs'
+// E04-02（二次返修）：分 P 后缀单一来源，printText 与 cmdOcr 共用。
+import { partSuffix } from '../lib/text-naming.mjs'
 // C219：格位索引写盘与 stdout 提示，纯函数可真跑。
 import { manifestPathOf, writeSheetManifest, manifestLine } from '../lib/sheet-manifest.mjs'
 // C222：六项环境自检。lib 只读、不自带执行器；二进制探测由这里的 probeBin 注入。
@@ -554,7 +556,8 @@ const framesCacheHit = framesCacheHitIn
 //   「等别人做完」那段 for 循环也搬成 waitManifest——原来三处各抄一遍，只有次数不同。
 import {
   ensureDir, frameFilesToKeep, framesDir, framesDirName, framesRoot, listJpgs, readManifest, shotsDirName, waitManifest, writeManifest,
-  mergeLedger, appendLedger, makeMetaFields,
+  mergeLedger, appendLedger, makeMetaFields, recordWrittenArtifacts, ledgerFilesOf,
+  ownsWrite, recordWrites, fileIdentity,
 } from '../lib/frames.mjs'
 
 // 2026-10-31 第一步：ffExec / findFfmpeg 搬进 lib/media.mjs。
@@ -1753,9 +1756,9 @@ async function cmdSub(bv, credPath, p = 1, opts = {}) {
   const _noTime = !!(opts && opts.noTime)
   if (!_noTime && Array.isArray(s.cues) && s.cues.length) {
     const r = cuesToTxt(s.cues, { withTime: true })
-    printText(r.text, opts, bv, 'sub')
+    printText(r.text, opts, bv, 'sub', p)
   } else {
-    printText(s.text, opts, bv, 'sub')
+    printText(s.text, opts, bv, 'sub', p)
   }
 }
 
@@ -2177,7 +2180,7 @@ async function cmdAsr(bv, p = 1, ffmpeg = '') {
   }
   const vf = r.verify
   const tag = vf ? (vf.suspect ? '⚠ 疑似幻觉' : '✓ 可信') : ''
-  printText(r.text, { head: opt('head'), full: flag('full') }, bv, 'asr')
+  printText(r.text, { head: opt('head'), full: flag('full') }, bv, 'asr', p)
   if (vf?.suspect) {
     console.log(`\n⚠ 转写可信度存疑：${vf.reasons.join('；')}`)
     console.log('  可能是 ASR 在没人声时填的模板句，别当台词用；要确认先抽帧看画面或跑 OCR。')
@@ -2244,7 +2247,7 @@ async function cmdFrames(bv, opts = {}) {
     // 6-14：OCR 崩溃返回 ok:false，不把错误串当识别结果打印落盘
     if (!rOcr.ok) { console.error(`✗ OCR 失败：${rOcr.why}`); process.exitCode = 1; return }
     if (opts.result) opts.result.ocr = rOcr.text || ''
-    printText(rOcr.text || '（画面里没识别到文字）', opts, bv, 'ocr-frames')
+    printText(rOcr.text || '（画面里没识别到文字）', opts, bv, 'ocr-frames', opts?.p)
   }
 }
 
@@ -2265,8 +2268,12 @@ async function cmdOcr(bv, opts = {}) {
   opts.result = { dir: r.dir, text: rOcr.text || '', chars: (rOcr.text || '').length, cost: ocrCost }
   console.log(costProse(ocrCost))
   // C231：ocr 的文本产物也跟默认输出目录；显式 --out 优先，没配时 textOutPath 返回空串 → 走原路径。
+  // E04-02（二次返修）：默认输出目录分支要让 P1/P2 各写各的；显式 --out 由 textOutPath 的
+  //   explicitOut 分支天然优先、不参与改名；单 P 时 partSuffix 返回空串，文件名逐字节不变。
+  // 二轮返修：标记 textOut 是不是从 defaultOut 派生的（没传显式 --out 即派生）。
+  //   派生落点的同名碰撞要触发改道；显式 --out 是用户点名目标，按该入口既有契约直写。
   printText(rOcr.text || '（画面里没识别到文字）',
-    { ...opts, textOut: textArtifactOut(`${bv}-ocr.txt`, opts.out) }, bv, 'ocr')
+    { ...opts, textOut: textArtifactOut(`${bv}-ocr${partSuffix(opts?.p)}.txt`, opts.out), textOutDerived: !opts.out }, bv, 'ocr', opts?.p)
 }
 
 // ── 拼图：N 帧拼一张，比逐帧读省好几倍 ──
@@ -2928,7 +2935,7 @@ let TMP_SEQ = 0 // W-33：同一进程内多次落盘的 tmp 名要唯一（进�
  * 注（2026-10-31）：这段 JSDoc 原来挂在 cleanKey 头上（搬 cleanKey 时发现它挂错了位置），
  *   现在放回它真正描述的函数。
  */
-function printText(text, opts, bv, kind = 'text') {
+function printText(text, opts, bv, kind = 'text', part = 1) {
   const full = String(text || '').trim()
   // B20：空结果不再静默 return——明确打印一行说明（rc 仍为 0），与「出错 rc≠0」区分开
   if (!full) {
@@ -2966,18 +2973,55 @@ function printText(text, opts, bv, kind = 'text') {
   //   没有它，target 逐字节不变，C221 的三处结构化落盘也照旧。刻意不复用 opts.out ——
   //   那个键在 cmdText 里已有别的含义，拿它当落点会把既有行为悄悄改掉。
   const customTextOut = String(opts?.textOut || '').trim()
+  // E04-02（2026-11-30）：同一 BV 的多 P 默认产物互相覆盖——videoDir(bv) 只按 BV 分目录，
+  //   P1/P2 都写 <kind>.txt。本次实际分 P 由调用链以第五形参 part 传进来（单一来源），
+  //   P1/缺省沿用旧名逐字节不变，P2 起用 <kind>-pN.txt。显式 --out/textOut 不参与改名。
+  const partTag = partSuffix(part)
+  const baseName = `${kind}${partTag}`
+  // 写入凭证存在视频缓存目录自己那本账里（credDir），键用每个落点的完整路径。
+  //   同一视频的 txt / json / wrapped 逐份独立判定，互不授权——派生件不再顺正文的授权覆盖用户文件。
+  //   凭证只服务「这次重跑能不能覆盖原落点」，不进 files/boundFiles，不授予任何清理权限。
+  const credDir = videoDir(bv)
+  const safeDir = join(credDir, 'safe-output')
+  // 逐落点独立判定：目标已被本产品上次成功写下的同一份内容占据 → 原位覆盖（稳定更新凭证）；
+  //   否则（含凭证缺失、内容被换过）→ 未证实归属的用户文件，保留原件、改写安全落点。
+  //   typeof 守卫：抠函数体的夹具 sandbox 不注入这些，判定/改道逻辑自然跳过、逐字节零回归。
+  const hasCred = (p) => typeof ownsWrite === 'function' && typeof existsSync === 'function' &&
+    typeof basename === 'function' && existsSync(p) && ownsWrite(credDir, p)
+  const divertTo = (p) => join(safeDir, basename(p))
+  // 解析一个落点：返回真正要写的路径 + 是否已改道；保全失败抛错（不吞、不写用户原件）。
+  //   allowDivert=false 用于显式 --out：用户点名目标按既有契约直写，不改道。
+  //   content 传进来是为了在写盘前就把凭证记好（写成功才算数），避免半途失败留下假凭证。
+  const resolveTarget = (p, allowDivert) => {
+    if (!allowDivert || !existsSync(p) || hasCred(p)) return { path: p, diverted: false }
+    const safe = divertTo(p)
+    try { mkdirSync(dirname(safe), { recursive: true }) } catch (e) {
+      throw new Error(`原位置已有未证实归属的同名文件，且安全落点无法创建，已保留原件、未写入本次结果：${p}（${e.message}）`)
+    }
+    return { path: safe, diverted: true, kept: p }
+  }
+  const writes = []
   try {
-    const target = customTextOut || join(videoDir(bv), `${kind}.txt`)
+    let target = customTextOut || join(credDir, `${baseName}.txt`)
     if (customTextOut) { try { mkdirSync(dirname(target), { recursive: true }) } catch {} }
-    // W-33（2026-10-28 阶段B-③）：tmp 名原来是固定的 `${target}.tmp`，两个进程同时要同一个视频的文本时
-    //   共用同一个 tmp：A 写完还没 rename，B 就开始往里写 → A rename 出去的是被 B 改过的半截内容；
-    //   或者两边先后 rename 到同一个 target，谁后谁赢、前者白跑。加 pid + 进程内自增让写入者各用各的 tmp，
+    // 默认命名或从默认目录派生的落点才触发改道；显式 --out 直写。
+    const mayDivert = (!customTextOut || opts?.textOutDerived) &&
+      typeof existsSync === 'function' && typeof basename === 'function'
+    const r1 = resolveTarget(target, mayDivert)
+    target = r1.path
+    // W-33（2026-10-28 阶段B-③）：tmp 名带 pid + 进程内自增，两个进程同时写同一视频也不互踩；
     //   rename 在 Windows/POSIX 上都是原子替换，落到 target 的永远是一份完整的。
     const tmp = `${target}.${process.pid}-${++TMP_SEQ}.tmp`
     writeFileSync(tmp, full, 'utf8')
     renameSync(tmp, target)
     file = target
-  } catch { file = '' }
+    writes.push({ path: target })
+    if (r1.diverted) console.error(`⚠ 原位置已有未证实归属的同名文件，已保留原件，本次结果改写到安全落点：${target}`)
+  } catch (e) {
+    console.error(`✗ 正文落盘失败，已保留原件：${e.message}`)
+    process.exitCode = 1
+    file = ''
+  }
   // 2026-11-02（护栏加固 ③ 走 A）：原文件保持纯正文（下游 read+解析的行为一点不变），
   //   同目录多落一份带 source tag + 围栏的 `<kind>.wrapped.txt`，推荐路径指向那一份。
   //   为什么不再「保持纯正文 + 只改提示词」：OWASP 把「依赖一句礼貌说明当安全边界」列为
@@ -2985,7 +3029,12 @@ function printText(text, opts, bv, kind = 'text') {
   let wrapped = ''
   if (file) {
     try {
-      const wp = join(videoDir(bv), `${kind}.wrapped.txt`)
+      const rawWp = join(credDir, `${baseName}.wrapped.txt`)
+      // 边界副本逐落点独立判定：与正文同一套凭证规则，互不授权。
+      const mayDivert = (!customTextOut || opts?.textOutDerived) &&
+        typeof existsSync === 'function' && typeof basename === 'function'
+      const rw = resolveTarget(rawWp, mayDivert)
+      const wp = rw.path
       const wt = `${wp}.${process.pid}-${++TMP_SEQ}.tmp`
       const tag = sourceTagFor(kind, bv)
       writeFileSync(wt, `${tag}\n${FENCE}\n${full}\n${FENCE}\n`, 'utf8')
@@ -2993,8 +3042,11 @@ function printText(text, opts, bv, kind = 'text') {
       // 自校验（护栏加固 ② 的第二件形态检查）：既然推荐 read 的就该带边界，
       //   那读回来不含标记就是异常 —— 防的是「约定归约定，围栏被谁改掉半截没人知道」。
       const back = readFileSync(wp, 'utf8')
-      if (back.startsWith(tag) && back.includes(FENCE) && back.trimEnd().endsWith(FENCE)) wrapped = wp
-      else console.error(`⚠ 边界标记自校验失败：${wp} 里没有完整的 source tag / 围栏，别把它当「已标记」的内容`)
+      if (back.startsWith(tag) && back.includes(FENCE) && back.trimEnd().endsWith(FENCE)) {
+        wrapped = wp
+        writes.push({ path: wp })
+        if (rw.diverted) console.error(`⚠ 边界副本原位置已有未证实归属的同名文件，已保留原件、改写安全落点：${wp}`)
+      } else console.error(`⚠ 边界标记自校验失败：${wp} 里没有完整的 source tag / 围栏，别把它当「已标记」的内容`)
     } catch { wrapped = '' }
   }
   // C221/A·B7：散文照写，另落一份 `<kind>.json` 并在 stdout 说出路径。
@@ -3003,19 +3055,41 @@ function printText(text, opts, bv, kind = 'text') {
   let jsonPath = ''
   if (file) {
     try {
-      jsonPath = writeTextJson(file, textJsonPayload({ bv, kind, text: full, cues: opts?.cues || null }))
+      // 结构化副本同样逐落点独立判定：默认落点若已有未证实归属的同名 JSON，
+      //   保留原件并改写安全落点，绝不顺正文的授权去覆盖它。显式 --out 直写。
+      const mayDivert = (!customTextOut || opts?.textOutDerived) &&
+        typeof existsSync === 'function' && typeof basename === 'function' &&
+        typeof textJsonPath === 'function' && typeof ownsWrite === 'function'
+      // VM 夹具 sandbox 没注入 textJsonPath/ownsWrite → mayDivert=false → 不传 finalPath，
+      //   writeTextJson 自己按既有规则派生，逐字节回归不变。
+      const rj = mayDivert ? resolveTarget(textJsonPath(file), true) : { path: undefined, diverted: false }
+      jsonPath = writeTextJson(file, textJsonPayload({ bv, kind, text: full, cues: opts?.cues || null }), rj.path)
+      writes.push({ path: jsonPath })
       console.log(textJsonLine(jsonPath))
+      if (rj.diverted) console.error(`⚠ 结构化副本原位置已有未证实归属的同名文件，已保留原件、改写安全落点：${jsonPath}`)
     } catch (e) {
       console.error(`⚠ 结构化副本落盘失败：${e.message}（散文已正常落盘）`)
     }
   }
-  // 仍是逐写盘点：只登记本函数刚写成功的文件（写入失败的那份不登记），合并成一次写盘是为了不跟自己抢 meta 锁。
+  // 0.4.23 紧急返修：按产物**实际所在目录**分账记字节+sha256。
+  //   旧写法 writeMeta(bv,{kindChars},'',artifacts) 把三份产物的 basename 全塞进 videoDir 账本，
+  //   但 txt/json 可能落在外部 defaultOut（target 跟随 customTextOut），只有 wrapped 恒在 videoDir——
+  //   于是 videoDir 的 meta 里登记了根本不在本目录的文件名，往该目录手工放一个同名用户文件
+  //   就会被「账本登记过」误判为可删。改为按 dirname 分组、各记各的目录。
+  //   同时仍写 kindChars 到 videoDir（既有统计口径不变），只是不再把产物名塞进它的 files。
   if (file) {
+    try { writeMeta(bv, { [`${kind}Chars`]: full.length }) } catch {}
+    try { recordWrittenArtifacts([file, wrapped, jsonPath]) } catch {}
+  }
+  // 凭证写回缓存内这本账：只在 writeMeta / recordWrittenArtifacts 之后写，否则会被它们的
+  //   读-改-写覆盖掉。只对这次真写成功的落点按盘上实际内容身份登记，写失败不影响主流程。
+  if (writes.length && typeof recordWrites === 'function') {
     try {
-      const artifacts = [{ name: basename(file), bytes: statSync(file).size }]
-      if (wrapped) artifacts.push({ name: basename(wrapped), bytes: statSync(wrapped).size })
-      if (jsonPath) artifacts.push({ name: basename(jsonPath), bytes: statSync(jsonPath).size })
-      writeMeta(bv, { [`${kind}Chars`]: full.length }, '', artifacts)
+      const ids = writes.map((w) => {
+        const id = typeof fileIdentity === 'function' ? fileIdentity(w.path) : null
+        return { path: w.path, bytes: id?.bytes, sha256: id?.sha256 }
+      }).filter((w) => typeof w.bytes === 'number' && typeof w.sha256 === 'string')
+      recordWrites(credDir, ids)
     } catch {}
   }
   // T37-P0：展示层包 source tag + code fence（文件仍是纯正文，read 拿到的干净全文不受影响）
@@ -3213,9 +3287,9 @@ async function cmdText(bv, credPath, opts = {}) {
     const _noTime = !!(opts && opts.noTime)
     if (!_noTime && Array.isArray(s.cues) && s.cues.length) {
       const r = cuesToTxt(s.cues, { withTime: true })
-      printText(r.text, { ...opts, _noFrameCheck: !bait.suspect }, bv)
+      printText(r.text, { ...opts, _noFrameCheck: !bait.suspect }, bv, 'text', v.p)
     } else {
-      printText(s.text, { ...opts, _noFrameCheck: !bait.suspect }, bv)
+      printText(s.text, { ...opts, _noFrameCheck: !bait.suspect }, bv, 'text', v.p)
     }
     done()
     return
@@ -3278,9 +3352,9 @@ async function cmdText(bv, credPath, opts = {}) {
         const _noTime = !!(opts && opts.noTime)
         if (!_noTime && Array.isArray(a.cues) && a.cues.length) {
           const r = cuesToTxt(a.cues, { withTime: true })
-          printText(r.text, { ...opts, _noFrameCheck: true }, bv, 'asr')
+          printText(r.text, { ...opts, _noFrameCheck: true }, bv, 'asr', v.p)
         } else {
-          printText(a.text, { ...opts, _noFrameCheck: true }, bv, 'asr')
+          printText(a.text, { ...opts, _noFrameCheck: true }, bv, 'asr', v.p)
         }
         done()
         return
@@ -3322,7 +3396,7 @@ async function cmdText(bv, credPath, opts = {}) {
         return
       }
       track(`[track] 画面 OCR: ok（${r.dir}；这是画面上的字，不是口播内容）`)
-      printText(rOcr.text, opts, bv, 'ocr')
+      printText(rOcr.text, opts, bv, 'ocr', v.p)
       done()
       return
     }
@@ -4048,7 +4122,7 @@ async function runGeneric(cmd, src, opts = {}) {
     }
     if (emitText(opts, genPayload)) { releaseSource(outDir); return }
     console.log(`\n转写 ${r.chars} 字：${r.cached ? '（缓存命中）' : ''}`)
-    printText(r.text, { ...opts, _noFrameCheck: true }, tag, kind)
+    printText(r.text, { ...opts, _noFrameCheck: true }, tag, kind, opts?.p)
     releaseSource(outDir)
     return
   }

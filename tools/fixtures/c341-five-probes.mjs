@@ -127,7 +127,8 @@ try {
     // CLI 的 doctor 有自己一份 JSON 输出，不经过 printText；数据模式短路必须直接真跑那个函数体。
     // 沿用既有夹具的桩法：原样函数体放进 vm，桩掉写盘，把 stdout 收集起来看是不是纯数据。
     const lsrc = readFileSync(LOOK, 'utf8')
-    const st = lsrc.indexOf("function printText(text, opts, bv, kind = 'text') {")
+    // E04-02：printText 新增第五形参 part=1，mark 只匹配函数头前缀，不钉死整行
+    const st = lsrc.indexOf("function printText(text, opts, bv, kind = 'text'")
     const en = st >= 0 ? lsrc.indexOf('\n}\n', st) : -1
     if (st < 0 || en <= st) throw new Error('抠不到 printText 原样函数体')
     const body = lsrc.slice(st, en + 2)

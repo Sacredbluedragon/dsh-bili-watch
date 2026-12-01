@@ -8,6 +8,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { textJsonPath, textJsonPayload, writeTextJson, textJsonLine } from '../../lib/text-json.mjs'
+// E04-02 二次返修：printText 函数体新增 partSuffix 调用，注入产品真函数。
+import { partSuffix } from '../../lib/text-naming.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const src = readFileSync(join(root, 'tools', 'look.mjs'), 'utf8')
@@ -37,7 +39,9 @@ const lib = {
 }
 
 // ── ② printText 真源码在 vm 里跑三遍 ─────────────────────────────────────────
-const mark = "function printText(text, opts, bv, kind = 'text') {"
+// E04-02：printText 新增第五形参 part=1（多 P 命名），mark 用函数头前缀匹配，
+//   不再钉死整个签名——否则加形参就把夹具打断（这就是这次连带发现的坑）。
+const mark = "function printText(text, opts, bv, kind = 'text'"
 const st = src.indexOf(mark)
 const en = st >= 0 ? src.indexOf('\n}\n', st) : -1
 const body = st >= 0 && en > st ? src.slice(st, en + 2) : ''
@@ -51,7 +55,7 @@ for (const kind of ['text', 'sub', 'asr']) {
       error: (...a) => store.errors.push(a.map(String).join(' ')),
     },
     process: { pid: 4242, exitCode: 0, stdout: { write: (s) => store.logs.push(String(s)) } },
-    text: FULL, opts: {}, bv: BV, kind, store,
+    text: FULL, opts: {}, bv: BV, kind, store, partSuffix,
     videoDir: () => '<TMP>/vid',
     join: (...a) => a.join('/'),
     writeFileSync: (p, s) => { store.files[p] = String(s) },

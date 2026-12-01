@@ -105,11 +105,13 @@ try {
 
   // <kind>.json 的同源证据：白名单里 .txt / .json 共用同一个 kind 常量。
   //   源码是 new RegExp 的字符串拼装，`\\.` 在文件里是两个反斜杠，所以这里不数反斜杠个数，
-  //   只看「同一个 PRINT_TEXT_KINDS 常量后面 24 字符内出现 txt / json」。
+  //   只看「同一个 PRINT_TEXT_KINDS 常量后面 60 字符内出现 txt / json」。
+  //   E04-02：json 那条新增可选 -p[2-9]\d*（约 18 字符），旧的 14 字符窗口会假红，放宽到 60。
+  //   仍要求同一常量 + 紧跟 .json，不放宽成通吃（noWildcardJson 继续守着）。
   out.kinds = {
-    sharedConst: /PRINT_TEXT_KINDS\}[^,\n]{0,26}txt/.test(ownSrc)
-      && /PRINT_TEXT_KINDS\}[^,\n]{0,14}json/.test(ownSrc),
-    hasJsonBranch: /PRINT_TEXT_KINDS\}[^,\n]{0,14}json/.test(ownSrc),
+    sharedConst: /PRINT_TEXT_KINDS\}[^,\n]{0,60}txt/.test(ownSrc)
+      && /PRINT_TEXT_KINDS\}[^,\n]{0,60}json/.test(ownSrc),
+    hasJsonBranch: /PRINT_TEXT_KINDS\}[^,\n]{0,60}json/.test(ownSrc),
     // 反向：不许 .*\.json 通吃（那会把用户放的任意 .json 当成我们的）
     noWildcardJson: !/\.\*[^,\n]{0,3}\.json/.test(ownSrc),
   }

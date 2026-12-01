@@ -716,6 +716,23 @@ const c545Probe = () => {
   return c545ProbeRun
 }
 
+// C546（删除面 E02-05+E09-2）：整份 client.js 进受控宿主真渲染真点击，代价数据取 /status
+//   deps[].size，现场 1/3/4 真跑 index.js 的 deleteDeps 对隔离目录真删。子进程调用放顶层，
+//   判据块里不出现 spawnSync 字面（C276）。
+let c546ProbeRun = null
+const c546Probe = () => {
+  if (!c546ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c546-delete-face-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    const out = `${r.stdout || ''}`
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C546_DELETE_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C546_DELETE_JSON='.length)) } catch {}
+    c546ProbeRun = { status: r.status, json, raw: `${out}${r.stderr || ''}` }
+  }
+  return c546ProbeRun
+}
+
 
 // B 块（N-F2 确认边界）：三现场共用一次子进程取证（真起 index.js 路由，走两次真实请求 + 中间插文件）。
 //   夹具 c477-confirm-boundary-probe.mjs 自己 import index.js、起 route handler、造临时缓存根。
@@ -10703,6 +10720,7 @@ check('C221 A·B7 三处落盘另落 json：散文逐字节不变 / json 键齐 
   return `text/sub/asr 三份 json 键齐（${keys}），散文与围栏逐字节不变，stdout 各点名一次路径`
 })
 
+
 // ── C222 / doctor：六项只读环境检查 ──────────────────────────────────
 // 行为断言在前（真 CLI / 真 lib / 目录快照 / 六项造坏），静态守卫放最后。
 // 特别防「一进来就 return」：那样零写盘也成立，所以只读那层必须同时拿到六项结果。
@@ -18586,6 +18604,264 @@ check('C545【主判据】入口贯通：正式 GET /status 模型行 与 产品
   return '四组合真路由模型行 path 与产品实启 ASR 子进程 HF_HOME 全同目录；残缺只提示不翻绿；选份方向逐组合对上'
 })
 
+check('C546【主判据】删除面 E02-05+E09-2：单条/批量代价提示与二次确认真取消 + 真删只动勾选 + 401/403/500/非JSON 分类说不泄密', () => {
+  const p = c546Probe()
+  must(p.status === 0 && p.json && !p.json.fatal,
+    `C546 夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''} ${(p.raw || '').slice(0, 200)}`)
+  const c = (k) => p.json.cases[k] || {}
+  for (const k of ['s1', 's2', 's3', 's4', 's5', 's6', 's7a', 's7b', 's8']) {
+    must(Array.isArray(c(k).throws) && c(k).throws.length === 0, `C546 ${k} 渲染抛错：${JSON.stringify(c(k).throws)}`)
+  }
+  // 现场 1：单条删模型——代价含体积+恢复，取消后文件字节不变、未发 delete。
+  const s1 = c('s1')
+  must(s1.clicked === true && s1.confirmMsgs?.length === 1, `C546 s1 没弹出确认：${JSON.stringify(s1)}`)
+  must(s1.costHasSize === true && s1.costHasRecover === true, `C546 s1 代价提示不含体积或恢复方式：${JSON.stringify(s1.confirmMsgs)}`)
+  must(s1.deleteReqs === 0, `C546 s1 取消后仍发了删除请求：${s1.deleteReqs}`)
+  must(JSON.stringify(s1.before) === JSON.stringify(s1.after), `C546 s1 取消后文件变了：before=${JSON.stringify(s1.before)} after=${JSON.stringify(s1.after)}`)
+  // 现场 2：单条删凭证——提示重新扫码，取消后两份凭证都在。
+  const s2 = c('s2')
+  must(s2.clicked === true && s2.costHasRescan === true, `C546 s2 凭证提示没说重新扫码：${JSON.stringify(s2.confirmMsgs)}`)
+  must(s2.deleteReqs === 0 && JSON.stringify(s2.before) === JSON.stringify(s2.after), `C546 s2 取消后凭证或文件变了：${JSON.stringify(s2)}`)
+  // 现场 3：批量删 3 项——二次确认列出 3 项，取消后全部仍在、未发 delete。
+  const s3 = c('s3')
+  must(s3.clicked === true && s3.confirmCount === 1 && s3.confirmHasCount3 === true, `C546 s3 批量二次确认没出现或没列 3 项：${JSON.stringify(s3.confirmMsgs)}`)
+  must(s3.deleteReqs === 0 && JSON.stringify(s3.before) === JSON.stringify(s3.after), `C546 s3 取消后文件变了：${JSON.stringify(s3)}`)
+  // 现场 4：批量删 3 项并确认——真删只动勾选 3 项，keep.txt 字节不变。
+  const s4 = c('s4')
+  must(JSON.stringify(s4.targets) === JSON.stringify(['ytdlp', 'model', 'credential']), `C546 s4 勾选目标不对：${JSON.stringify(s4.targets)}`)
+  must(s4.delResult && JSON.stringify(s4.delResult.deleted) === JSON.stringify(['ytdlp', 'model', 'credential']), `C546 s4 真删结果不对：${JSON.stringify(s4.delResult)}`)
+  must(s4.after && s4.after.model === -1 && s4.after.ytdlp === -1 && s4.after.shared === -1 && s4.after.legacy === -1 && s4.after.keep === 64,
+    `C546 s4 删了不该删的或没删勾选的：${JSON.stringify(s4.after)}`)
+  // 现场 5/6/7：401/403/500/非JSON——真走 request()，文案可懂、不含 token、不弹 HTML。
+  const SECRET = 'SECRET_TOKEN_XYZ_DO_NOT_LEAK'
+  for (const [k, code] of [['s5', '401'], ['s6', '403'], ['s7a', '500'], ['s7b', '502']]) {
+    const x = c(k)
+    must(x.deleteReqs === 1, `C546 ${k} 没真发删除请求：${x.deleteReqs}`)
+    must(typeof x.msg === 'string' && x.msg.length > 0 && !/未知原因/.test(x.msg), `C546 ${k} 文案是未知原因或空：${x.msg}`)
+    must(x.hasSecret === false, `C546 ${k} 把 token 值泄给用户：${x.msg}`)
+    must(x.hasHtml === false, `C546 ${k} 把 HTML 错误页原文弹给用户：${x.msg}`)
+    must(x.msg.includes(code), `C546 ${k} 文案没区分状态码 ${code}：${x.msg}`)
+  }
+  // 现场 8：ok:true 但 deleted 空、skipped 非空——说清跳过项，不报已删除。
+  const s8 = c('s8')
+  must(s8.saysSkipped === true && s8.saysDeleted === false, `C546 s8 报了已删除或没说清跳过项：${JSON.stringify(s8)}`)
+  // 1529/A-1：七条 403 why 真跑产品 sameOriginBlocked 产出（清单不写在判据里），逐条都有可行动提示。
+  const a1 = c('a1')
+  must(a1.allBlocked === true && a1.distinct === 7, `C546 a1 没拿到产品七条互异的 403 原因：${JSON.stringify({ allBlocked: a1.allBlocked, distinct: a1.distinct, whys: a1.whys })}`)
+  must(a1.allHinted === true, `C546 a1 有 403 原因没配可行动提示：${JSON.stringify({ whys: a1.whys, hinted: a1.hinted })}`)
+  must(a1.noPermClaim === true, `C546 a1 把准入/格式原因误说成没有删除权限：${JSON.stringify(a1.hinted)}`)
+  // 1529/A-2：why 里的合成标记不许泄进用户文案，401 不叫扫码，仍带状态码、文案短。
+  const a2 = c('a2')
+  must(a2.leaked === false, `C546 a2 把 why 原文/合成标记泄给用户：${JSON.stringify(a2.msgs)}`)
+  must(a2.allActionable === true && JSON.stringify(a2.hasCode) === JSON.stringify([true, true, true]), `C546 a2 文案不可行动或丢了状态码：${JSON.stringify(a2)}`)
+  must(a2.noScanHint === true, `C546 a2 把 401 误叫用户扫 B 站码：${JSON.stringify(a2.msgs)}`)
+  // 1529/A-3：window.confirm 不可用时零删除请求、文案说清未执行。
+  const a3 = c('a3')
+  must(a3.deleteReqs === 0 && a3.confirmCalls === 0, `C546 a3 confirm 缺失竟发了删除请求或弹了确认：${JSON.stringify(a3)}`)
+  must(a3.saysNotExecuted === true, `C546 a3 没说清这次删除没执行：${a3.msg}`)
+  return '11 现场：单条/批量代价提示真取消零删 / 真删只动勾选3项 / 401·403·500·非JSON分类无token无HTML / 七条403原因真跑产品逐条可行动且不误称权限 / why标记零泄露401不叫扫码 / confirm缺失零提交'
+})
+
+// C547（E04-02）：多 P 默认产物按分 P 命名——同一 BV 的 P1/P2 三种产物并存不覆盖。
+//   命名规则从产品 printText 真源码真跑得出（夹具不另写 -pN 正则），keys 归属用真 lib 函数验。
+check('C547 E04-02 多P默认产物按分P命名：P1旧名/P2带-p2三件套并存不覆盖 + 显式out不被改名 + keys不再靠-pN名字认领(0.4.23乙案改由账本)', () => {
+  const r = runFixture('c547-multip-part-probe.mjs', 30000)
+  must(r.status === 0 && r.json, `C547 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(j.bodyFound === true, 'C547 没抠到产品 printText 函数体（夹具失效）')
+  const need1 = ['sub.txt', 'sub.wrapped.txt', 'sub.json']
+  const need2 = ['sub-p2.txt', 'sub-p2.wrapped.txt', 'sub-p2.json']
+  must(j.r1.error === '' && need1.every((n) => j.r1.names.includes(n)), `C547 P1 没落旧名三件套：${JSON.stringify(j.r1)}`)
+  must(j.r2.error === '' && need2.every((n) => j.r2.names.includes(n)), `C547 P2 没落 -p2 三件套：${JSON.stringify(j.r2)}`)
+  // P1/P2 正文内容可区分：P2 的 txt 含 BBB、P1 的 txt 含 AAA（内容区分不是靠文件名糊过去）
+  must(/AAA/.test(j.r1.files['sub.txt'] || '') && /BBB/.test(j.r2.files['sub-p2.txt'] || ''),
+    `C547 P1/P2 正文没有区分度：P1=${j.r1.files['sub.txt']} P2=${j.r2.files['sub-p2.txt']}`)
+  // 显式 textOut 不被改名：custom 文件名逐字保留，没有塞 -p2
+  must(j.r2b.error === '' && j.r2b.hasCustom === true && !(j.r2b.names || []).some((n) => /my-out-p/.test(n)),
+    `C547 显式 --out 被改名逻辑污染：${JSON.stringify(j.r2b)}`)
+  // 0.4.23 乙案：keys.mjs 撤回 -pN 名字认领扩张，新产物改由写入账本支持清理。
+  //   P1 旧名仍认领（既存行为不动），P2+/P10+ 的 -pN 名字一律不再认；用户自命名与 -p0/-p1/-p02 也不误认。
+  const ck = j.claim || {}
+  must(ck.p1txt === true, `C547 P1 旧名没被认领（既存行为不该改）：${JSON.stringify(ck)}`)
+  must(ck.p2txt === false && ck.p2wrap === false && ck.p2json === false,
+    `C547 keys 仍在靠 -pN 名字认领 P2 产物（本单已撤回该扩张）：${JSON.stringify(ck)}`)
+  // 单列一条断言：P10+ 名字也不得靠 -pN 认领；扰动把 keys 正则退回认领写法时红在这里。
+  must(ck.p10txt === false && ck.p10wrap === false && ck.p10json === false &&
+    ck.p19txt === false && ck.p100txt === false && ck.p1000txt === false,
+    `C547 keys 仍在认领 P10+ 的 -pN 名字（本单已撤回该扩张）：${JSON.stringify(ck)}`)
+  must(ck.notes === false && ck.subnotes === false && ck.p1dash === false && ck.p2notes === false &&
+    ck.p0dash === false && ck.p02dash === false,
+    `C547 keys 误认了用户文件或 P0/P1/P02：${JSON.stringify(ck)}`)
+  return 'P1旧名/P2带-p2三件套并存且正文AAA·BBB可区分 / 显式textOut逐字不改 / keys只认P1旧名、撤回-pN及P10+名字认领改由账本、不误认notes与-p0/p1/p02'
+})
+
+// C548（E04-02 二次返修）：默认输出目录下 ocr 产物 P1/P2 并存不覆盖——真 CLI 取证。
+//   与 C547（VM 抠 printText、textOut 空串）互补：这里 spawn 真 `node tools/look.mjs ocr --p N`，
+//   printText / cmdOcr / textOutPath / textJsonPayload 都是产品真代码，测试侧只拦 exec.mjs 的
+//   子进程与假 B 站接口。专打 cmdOcr 默认输出目录分支——旧写法 `${bv}-ocr.txt` 会让 P2 覆盖 P1。
+check('C548 E04-02 默认输出目录 OCR 产物 P1/P2 并存：真CLI两分P各写各的txt/json + P1不被覆盖 + source还原不带分P + 显式out不加-pN', () => {
+  const r = runFixture('c548-ocr-multip-realcli.mjs', 120000)
+  must(r.status === 0 && r.json, `C548 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(j.run1.status === 0 && j.run2.status === 0,
+    `C548 真 CLI 没跑成功：P1=${j.run1.status}/${j.run1.stderr} P2=${j.run2.status}/${j.run2.stderr}`)
+  const p1 = j.afterP1 || {}, p2 = j.afterP2 || {}
+  const bv = j.bv
+  // P1 落旧名 txt/json，P2 落 -p2 名 txt/json；P2 跑完后 P1 的两份原样还在。
+  must(p1[`${bv}-ocr.txt`] === '第一分P画面文字AAA' && j.run1.status === 0,
+    `C548 P1 没落旧名 ocr.txt：${JSON.stringify(p1)}`)
+  must(p2[`${bv}-ocr-p2.txt`] === '第二分P画面文字BBB',
+    `C548 P2 没落 -p2 ocr.txt：${JSON.stringify(p2)}`)
+  must(p2[`${bv}-ocr.txt`] === '第一分P画面文字AAA',
+    `C548 P2 覆盖了 P1 的 ocr.txt（默认输出目录串味）：${JSON.stringify(p2)}`)
+  // JSON 的 source 还原成来源种类 ocr，不带分 P 后缀（路径仍带 -p2）。
+  let j1, j2
+  try { j1 = JSON.parse(p1[`${bv}-ocr.json`] || ''); j2 = JSON.parse(p2[`${bv}-ocr-p2.json`] || '') } catch {}
+  must(j1 && j2 && j1.source === 'ocr' && j2.source === 'ocr',
+    `C548 JSON source 没还原成 ocr（旧 kind:baseName 会带 -p2 或 ocr-frames）：j1=${p1[`${bv}-ocr.json`]} j2=${p2[`${bv}-ocr-p2.json`]}`)
+  must(j2 && j2.text === '第二分P画面文字BBB' && p2[`${bv}-ocr.txt`] === '第一分P画面文字AAA',
+    `C548 P2 的 JSON 正文分 P 串了：${JSON.stringify(j2)}`)
+  // 显式 --out 回归：两 P 写同一个 out 路径是既有行为（后写覆盖前写），关键是不塞 -pN 到文件名。
+  must(j.runOut1.status === 0 && j.runOut2.status === 0,
+    `C548 显式 out 真 CLI 没跑成功：${JSON.stringify([j.runOut1, j.runOut2])}`)
+  const outNames = Object.keys(j.afterOut || {})
+  must(outNames.includes('same-name.txt') && outNames.includes('same-name.json') &&
+    !outNames.some((n) => /same-name-p\d/.test(n)),
+    `C548 显式 out 被改名逻辑污染：${JSON.stringify(outNames)}`)
+  return '真CLI两分P各落 ocr.txt/-p2.txt 与 json 且P1不被覆盖 / source还原成ocr不带分P / 显式out不塞-pN'
+})
+
+// C549（0.4.23 紧急返修）：撤回 -pN 名字认领后，新产物靠「写入记录目录绑定 + 内容身份」清理。
+//   真 CLI 写 P2/P10 → 真 lib/cache-own 四入口对四现场一致取舍 → 用户文件 sha256 前后不变，
+//   产品新写产物仍能清掉；判定与记账全用产品真实现，测试侧只造受控 B 站与子进程接缝。
+check('C549 0.4.23账本目录绑定：撤回名字认领后真CLI写P2/P10仍可清 + 四现场四径一致+用户文件sha不变+产品产物可清', () => {
+  const r = runFixture('c549-own-binding.mjs', 180000)
+  must(r.status === 0 && r.json, `C549 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(j.ok === true, `C549 夹具内部报错：${j.error || ''}`)
+  // D1：真 CLI 写 P2 / P10（不是夹具桩），产物正文按分 P 不同。
+  must(j.write && j.write.p2 && j.write.p2.status === 0 && j.write.p10 && j.write.p10.status === 0,
+    `C549 真CLI写P2/P10没成功：${JSON.stringify(j.write)}`)
+  must(/BBB/.test(j.write.p2txt || '') && /JJJ/.test(j.write.p10txt || ''),
+    `C549 P2/P10 产物正文没按分P区分：p2=${j.write.p2txt} p10=${j.write.p10txt}`)
+  // text 命令（与 ocr 不同的产品路径）也要真写 P2 并落 text-p2.txt。
+  must(j.write.textP2 && j.write.textP2.status === 0 && /BBB/.test(j.write.textP2txt || ''),
+    `C549 text 命令没真写 P2（text-p2.txt 缺失或正文不对）：${JSON.stringify({ st: j.write.textP2, names: j.write.textNames, txt: j.write.textP2txt })}`)
+  const on = (n) => (j.write.outNames || []).includes(n)
+  must(on(`${j.bv}-ocr-p2.txt`) && on(`${j.bv}-ocr-p10.txt`),
+    `C549 真CLI没落 -p2/-p10 产物名：${JSON.stringify(j.write.outNames)}`)
+  // A1：撤回后 -pN 名字不再构成凭证，P1 旧名仍认（既存行为不动）。
+  const ck = j.claims || {}
+  must(ck.p1name === true && ck.p2name === false && ck.p10name === false && ck.upperp2 === false,
+    `C549 keys 对 -pN 名字的认领没撤回（或误动了P1旧名）：${JSON.stringify(ck)}`)
+  // D2/D3/D4：四现场四径一致 + 用户文件清理前后 sha256 逐字节一致。
+  const sc = j.scenes || {}
+  const fourConsistent = (o) => {
+    const f = o && o.four || {}
+    return [f.previewHas, f.manualHas, f.auto, f.allHas].every((v) => v === f.previewHas)
+  }
+  for (const k of ['s1', 's2', 's3', 's4']) {
+    const o = sc[k] || {}
+    must(fourConsistent(o), `C549 ${k} 四入口（预览/手动/自动/--all）对同一归属不一致：${JSON.stringify(o.four)}`)
+    must(o.four && o.four.previewHas === false,
+      `C549 ${k} 用户文件被判为可删（应 foreign 保留）：${JSON.stringify(o.four)}`)
+    must(o.after && o.after.userKept === true && (o.after.removed || 0) === 0,
+      `C549 ${k} 用户文件被删或 sha 变了：${JSON.stringify(o.after)}`)
+  }
+  // D5：产品新写产物（bound dir/bytes/sha 全符）四径一致判 own 且真删得掉。
+  const s5 = sc.s5 || {}
+  must(fourConsistent(s5) && s5.four && s5.four.previewHas === true,
+    `C549 s5 产品产物没被四入口一致判 own：${JSON.stringify(s5.four)}`)
+  must(s5.after && s5.after.artifactGone === true && (s5.after.removed || 0) > 0,
+    `C549 s5 产品产物没真删掉：${JSON.stringify(s5.after)}`)
+  // --all 真删路径同样清得掉产品产物。
+  must(j.all && (j.all.removed || 0) > 0 && (j.all.after || []).length === 0,
+    `C549 --all 没清掉产品产物：${JSON.stringify(j.all)}`)
+  return '真CLI(ocr+text两路)写P2/P10可清 / keys撤回-pN名字认领且P1旧名不动 / 四现场四径一致+用户文件sha不变 / 产品产物手动与--all都删得掉'
+})
+// C550：默认命名与派生落点遇到未证实归属的同名文件时，用户原字节必须保全。
+//   四类碰撞（外部 txt / 外部 json / BV 目录 wrapped / 外部普通 meta.json）只看真实字节；
+//   另验改道不可写时原件不覆盖且有明确提示、同一分 P 重跑不堆积、外部 meta 不被记账接管。
+check('C550 同名文件碰撞保护：四类碰撞用户原字节保全 + 外部meta不接管 + 改道失败原件不覆盖 + 重跑不堆积', () => {
+  const r = runFixture('c550-collision-probe.mjs', 180000)
+  // 夹具把结果放在 C550_JSON= 前缀后（stdout 可能带其它诊断），runFixture 不会自动解析这个前缀。
+  if (!r.json && r.raw) {
+    const m = /(?:^|\n)C550_JSON=(\{.*\})/.exec(r.raw)
+    if (m) { try { r.json = JSON.parse(m[1]) } catch {} }
+  }
+  must(r.status === 0 && r.json, `C550 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  // 夹具抛异常才在这里红；单条现场不达标要落到下面的具体断言上，别被这条吞掉点位。
+  must(!j.err, `C550 夹具内部报错：${j.err || ''}`)
+  // 四类碰撞：用户原字节在整棵目录树里仍能逐字节找回，不看日志/返回值。
+  const c = j.collisions || {}
+  must(c.txt === true && c.json === true && c.wrapped === true,
+    `C550 同名碰撞时用户原字节没保全（txt/json/wrapped）：${JSON.stringify(c)}`)
+  must(c.metaKept === true,
+    `C550 外部 meta.json 原字节被改写：${JSON.stringify(c)}`)
+  // 外部普通 meta.json 不被记账接管：没有 boundFiles / ledgerVersion / files 被塞进去。
+  must(j.meta && j.meta.untouched === true && Array.isArray(c.metaKeys) &&
+      !c.metaKeys.includes('boundFiles') && !c.metaKeys.includes('ledgerVersion') && !c.metaKeys.includes('files'),
+    `C550 外部 meta.json 被记账接管：${JSON.stringify(j.meta)} keys=${JSON.stringify(c.metaKeys)}`)
+  // 第五类：显式 --out 点名目录里产品真写了产物，用户 meta.json 仍须原样保留、不被记账接管。
+  const em = j.explicitMeta || {}
+  must(em.wroteProduct === true,
+    `C550 显式 --out 现场没真写产物，这条覆盖是空的：${JSON.stringify(em)}`)
+  must(em.rawKept === true && em.hijacked === false,
+    `C550 显式 --out 目录里用户 meta.json 被改写/接管：${JSON.stringify(em)}`)
+  // 改道不可写：原件保住 + 明确提示 + 非正常退出。
+  const f = j.failPath || {}
+  must(f.status === 1 && f.kept === true && f.hinted === true,
+    `C550 改道不可写时原件被覆盖或提示不清：${JSON.stringify(f)}`)
+  // 重跑不堆积：同一分 P 连跑后安全落点/备份件增量不超过 1。
+  const rp = j.repeat || {}
+  must((rp.delta || 0) <= 1,
+    `C550 同一分P重跑堆积了多个副本（delta=${rp.delta}）：${JSON.stringify(rp)}`)
+  return '四类碰撞用户原字节逐字节保全 / 外部meta未被记账接管 / 改道不可写原件保住且有明确提示 / 重跑副本增量≤1'
+})
+// C551（0.4.23 三轮返修·收缩后两场景）：写入凭证让 defaultOut 有用户 meta.json 时连跑两轮
+//   稳定更新原落点、且只有派生 JSON 时旁件原位保全。真 CLI 真落盘，三轮喂不同文字排除读到旧结果。
+//   夹具只造受控 B 站 / OCR 替身接缝，判定与产物全走产品真实现。
+check('C551 三轮返修两场景：连续两轮更新原落点且各轮文字不同 + 用户meta原字节不变 + 只有派生JSON时旁件原位保全', () => {
+  const r = runFixture('c552-round-probe.mjs', 180000)
+  must(r.status === 0 && r.json, `C551 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C551 夹具内部报错：${j.err || ''}`)
+  // 要求1：三轮各写各的新文字、都不含旧文字，产物都在配置目录、safe-output 空、用户 meta 原字节不变。
+  const r1 = j.requirement1 || {}
+  must(r1.eachRoundFreshText === true,
+    `C551 连续跑没每轮更新成新文字（或读到了旧结果）：${JSON.stringify(r1.rounds)}`)
+  must(r1.jsonFresh === true, `C551 第二轮 JSON 没跟着更新：${JSON.stringify(r1.rounds)}`)
+  must(r1.allInOutDir === true, `C551 产物没都落在配置目录：${JSON.stringify(r1.rounds)}`)
+  must(r1.safeEmpty === true, `C551 正常重跑却改道到 safe-output：${JSON.stringify(r1.rounds)}`)
+  must(r1.metaByteStable === true && r1.metaStillUser === true,
+    `C551 用户 meta.json 被改写或被记账接管：byteStable=${r1.metaByteStable} stillUser=${r1.metaStillUser}`)
+  // 要求2：只有派生 JSON、正文不存在时，JSON 原位保全、改道且有明确提示。
+  const r2 = j.requirement2 || {}
+  must(r2.jsonKept === true && r2.jsonShaStable === true,
+    `C551 派生 JSON 旁件原字节没保全：${JSON.stringify(r2)}`)
+  must(r2.hinted === true, `C551 旁件保全没有明确提示：${JSON.stringify(r2)}`)
+  return '三轮各写各的新文字且都不含旧结果 / 产物都在配置目录 safe-output 空 / 用户meta原字节不变 / 只有派生JSON时旁件原位保全且有提示'
+})
+// C552（Astra 1104 裁定）：外部导出目录不再落 meta.json，只交付 txt+json 约定产物；
+//   缓存内仍登记实际产物（wrapped/meta），外部写入凭证仍记缓存账（C551 守着），清理读侧不碰外部。
+check('C552 外部导出目录不落账本：空目录跑 ocr 后 outDir 只有 txt+json 无 meta.json + 缓存内仍登记 wrapped', () => {
+  const r = runFixture('c553-no-external-ledger.mjs', 180000)
+  if (!r.json && r.raw) {
+    const m = /(?:^|\n)C553_JSON=(\{.*\})/.exec(r.raw)
+    if (m) { try { r.json = JSON.parse(m[1]) } catch {} }
+  }
+  must(r.status === 0 && r.json, `C552 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C552 夹具内部报错：${j.err || ''}`)
+  must(j.rc === 0, `C552 产品 ocr 退出码非 0：rc=${j.rc}`)
+  must(j.hasMeta === false, `C552 外部 outDir 出现了 meta.json（外部不该落账本）：${JSON.stringify(j)}`)
+  must(j.productsExactly === true,
+    `C552 外部产物清单不恰是 txt+json：got=${JSON.stringify(j.outNames)} want=${JSON.stringify(j.want)}`)
+  must(j.cacheMetaExists === true && Array.isArray(j.wrappedInCache) && j.wrappedInCache.length > 0,
+    `C552 缓存内没继续登记实际产物（meta/wrapped）：${JSON.stringify(j)}`)
+  return '空目录跑 ocr 后外部只有 txt+json 无 meta.json / 缓存内 meta 与 wrapped 照常登记'
+})
 // —— 汇总 ——（C1：通过 / 失败 / 跳过分开算；跳过不进通过数、也不致 exit 1）
 // C247：这一整块只在 --only 时存在。未跑提示走 stdout、每次都在（包括一条都没匹配到时）；
 //   半年后有人拿这份结果当发版依据，这行是「那 N 条没跑」的唯一凭证。

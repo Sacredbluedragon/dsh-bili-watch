@@ -29,14 +29,68 @@ const MODULE_LOADER =
 //   两份凭证文件可能一份删掉、一份 rm 失败——deleted 与 skipped 同时非空，
 //   于是界面只报「已删除 credential」，skipped 里的原因被整条丢掉，用户以为退出干净了。
 //   批量删除那条早就是对的（deleted 与 skipped 都报），这里统一成同一口径，别让两条路各说各话。
-function fmtDelMsg(d) {
+// 1529/A-1（2026-11-30）：403 的全部来源是 index.js sameOriginBlocked 的七条准入/格式原因，
+//   与目录权限无关。按 why 里实际说的那条给可行动提示，不一律断言「没有删除权限」。
+//   这份分类关键字是唯一一份清单——判据真跑 sameOriginBlocked 产七条 why 再喂进来，
+//   不在夹具里另抄一份（检查面与被检查面各维护一份就是假绿的口子）。认不出返回 null 走兜底。
+function del403Hint(why) {
+  const s = String(why || '')
+  if (/对端地址|Host 必须/.test(s)) return '只能在本机浏览器打开面板再试（这次请求不是从本机回环地址发来的）'
+  if (/Content-Type/.test(s)) return '面板与宿主版本对不上，刷新页面重试；仍不行请用宿主自带的面板入口'
+  if (/Origin|sec-fetch-site|跨源/.test(s)) return '这次请求被当成跨站，刷新页面重试；仍不行说明面板不在宿主的同源页面里'
+  return null
+}
+
+function fmtDelMsg(d, j) {
+  // E09-2（2026-11-30）：request() 把非 2xx 的原因备在 j.why（形如「HTTP 401：…」），
+  //   但两处删除调用点原来只看 j.data，把这个 why 丢了，落到「未删除：未知原因」。
+  //   宿主准入层拒绝（401/403）、服务端错（500）、非 JSON 错误页都要给用户能据以行动的说法。
+  //   这里只读 j.ok / j.why，绝不把 j.why 里的 token/cookie 值、对端地址、Host、Origin 或 HTML 原文透传——
+  //   只按状态码与关键字归类成人话，具体状态码从 why 里抠数字（不含任何响应体内容）。
+  if (j && j.ok === false) {
+    const why = String(j.why || '')
+    const code = (why.match(/HTTP\s+(\d{3})/) || [])[1] || ''
+    // 1529/A-1：插件自身从来不产生 401（全 index.js sendJson 无 401）；删除是删本机文件，
+    //   跟 B 站凭证无关。不叫用户去扫 B 站码，只说清可能是宿主会话、且与凭证无关。
+    if (code === '401') return '删除失败：宿主拒绝了这次请求（401），可能需要在宿主里重新登录；这与 B 站登录凭证无关'
+    if (code === '403') {
+      const hint = del403Hint(why)
+      return hint ? `删除失败：${hint}（403）` : '删除失败：宿主拒绝了这次删除，请刷新页面重试（HTTP 403）'
+    }
+    if (code === '500') return '删除失败：服务端出错，请稍后重试；仍不行就看插件日志（500）'
+    // 1529/A-2：why 里可能带对端地址 / Host / Origin / HTML 原文 / 陌生结构化内容，
+    //   绝不原样拼给用户。只保留抠出来的三位状态码 + 固定摘要，判据用合成标记验不泄露。
+    if (/非 JSON/.test(why)) return `删除失败：服务端返回的不是 JSON（HTTP ${code || '未知'}），请刷新页面重试`
+    if (code) return `删除失败：服务端返回 HTTP ${code}，请稍后重试`
+    return '删除失败：宿主拒绝了这次请求，请稍后重试'
+  }
   const deleted = ((d && d.deleted) || []).join('、')
   const skipped = ((d && d.skipped) || [])
     .map((s) => (s && s.id && s.why ? `${s.id}（${s.why}）` : (s && s.why) || String(s)))
     .join('、')
   if (deleted && skipped) return `已删除：${deleted}；跳过：${skipped}`
   if (deleted) return `已删除：${deleted}`
-  return `未删除：${skipped || '未知原因'}`
+  // E02-05（2026-11-30）：ok:true 但 deleted 为空也不能糊成「未知原因」——
+  //   有 skipped 就点名，真正什么都没有就说明「没有可删的项」，不再用「未知」吓人。
+  if (skipped) return `未删除：${skipped}`
+  return j && j.ok === true ? '未删除：服务端没有删掉任何项目' : '未删除：未知原因'
+}
+
+// E02-05（2026-11-30）：删除代价提示。体积与恢复方式都从产品侧取——
+//   size 取 /status 的 deps[].size（字节），恢复 estimate 取同一行的 estimate 字符串（如「约 460 MB」），
+//   绝不在夹具里另写一份「代价表」副本（C543 的假绿口子）。找不到行时退回保守说法，不编数字。
+function fmtDelCost(rows, targets, fmtBytes) {
+  const names = { ytdlp: '下载器', model: '转写模型', credential: '登录凭证', cuda: 'GPU 运行库', ffmpeg: '转写/抽帧程序', asr: 'ASR 环境', ocr: 'OCR 环境' }
+  const items = (targets || []).map((t) => {
+    const row = (rows || []).find((r) => r && r.id === t)
+    const name = row?.name || names[t] || t
+    if (t === 'credential') return `${name}（删除后需重新扫码）`
+    const size = row && Number.isFinite(Number(row.size)) && Number(row.size) > 0 ? fmtBytes(row.size) : ''
+    const est = row && typeof row.estimate === 'string' && row.estimate.trim() ? row.estimate.trim() : ''
+    const cost = size ? `约 ${size}` : (est ? est.replace(/^约\s*/, '约 ') : '体积未知')
+    return `${name}（${cost}；删后需重新下载恢复）`
+  })
+  return `即将删除 ${items.length} 项：${items.join('、')}。删除后不可撤销，取消则一项都不动。`
 }
 
 // E4-10（2026-11-01 第 6 条）：/cache/clear 的 skipped —— 后端一直返回，前端一直没读。
@@ -1214,10 +1268,22 @@ MODULE_LOADER.load({
           setMsg('没有勾选可清理的项。')
           return
         }
+        // E02-05：批量删除原来一次确认都没有（弹层点确定直接发 /delete）。
+        //   二次确认时机选在「弹层内点确定之后、发 /delete 之前」——此刻 picked 已定稿、
+        //   用户看到最终清单与体积，正是会后悔的那一步；取消就直接 return，一个文件都不发。
+        //   为什么不在勾选阶段拦：勾选时清单还在变，弹确认会打断逐项选择；为什么不在后端返回后再问：
+        //   那时已删，问了也没用。故唯一合时机的点就是这里。
+        const cost = fmtDelCost(rows, picked, fmtBytes)
+        // 1529/A-3：confirm 不可用时绝不裸发 /delete——宁可这次不删，也不能没有确认就删文件。
+        if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
+          setMsg('当前环境无法弹出确认框，这次删除没有执行；请在宿主面板里重试。')
+          return
+        }
+        if (!window.confirm(cost)) return
         try {
           const j = await jpost('/delete', { targets: picked })
           const d = j.data || {}
-          setMsg(fmtDelMsg(d))
+          setMsg(fmtDelMsg(d, j))
           await load()
         } catch (e) {
           setMsg('删除失败：' + String(e?.message || e))
@@ -1225,16 +1291,20 @@ MODULE_LOADER.load({
       }
 
       const delOne = async (target) => {
-        const row = rows.find((d) => d.id === target)
-        const label = target === 'credential' ? '登录凭证（删除后需重新扫码）' : (row?.name || target)
-        if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-          if (!window.confirm(`确定删除 ${label}？`)) return
+        // E02-05：confirm 带上体积与恢复方式，数据从 rows（即 /status deps[].size）取，不另写副本表。
+        const cost = fmtDelCost(rows, [target], fmtBytes)
+        // 1529/A-3：confirm 不可用时绝不裸发 /delete——宁可这次不删，也不能没有确认就删文件。
+        if (typeof window === 'undefined' || typeof window.confirm !== 'function') {
+          setMsg('当前环境无法弹出确认框，这次删除没有执行；请在宿主面板里重试。')
+          return
         }
+        if (!window.confirm(cost)) return
         try {
           const j = await jpost('/delete', { targets: [target] })
           const d = j.data || {}
           // E4-02：不能只看 deleted 非空就报成功——credential 会同时出现在 deleted 与 skipped 里
-          setMsg(fmtDelMsg(d))
+          // E09-2：把 j 一起传进去，宿主拒绝时说出原因而不是「未知原因」
+          setMsg(fmtDelMsg(d, j))
           await load()
         } catch (e) {
           setMsg('删除失败：' + String(e?.message || e))

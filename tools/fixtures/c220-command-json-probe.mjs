@@ -19,6 +19,8 @@ import { pictureOutPath, textOutPath } from '../../lib/default-out.mjs'
 import { costOf, costProse } from '../../lib/cost-line.mjs'
 // C233：cmdSheet 新增的 token 预算 helper，同样补真 lib 实现。
 import { budgetWarnLine, tokenEstimateLine } from '../../lib/sheet-token.mjs'
+// E04-02 二次返修：cmdOcr 函数体新增 partSuffix 调用，注入产品真函数。
+import { partSuffix } from '../../lib/text-naming.mjs'
 // 0844：cmdSheet 函数体新增 parseGrid(grid) 依赖，vm 切片跑不到定义，补真 lib 实现（与 sheetPlan 同源）。
 import { parseGrid } from '../../lib/sheet-plan.mjs'
 const norm = (p) => String(p).replace(/\\/g, '/')
@@ -86,7 +88,7 @@ const extractFn = (name) => {
 const makeSandbox = (opts, logs) => ({
   console: { log: (...a) => logs.push(a.map(String).join(' ')), error: () => {} },
   process: { exitCode: 0 },
-  opts, bv: BV,
+  opts, bv: BV, partSuffix,
   join: (...a) => a.join('/'),
   basename: (p) => String(p).split('/').pop(),
   dirname: (p) => String(p).split('/').slice(0, -1).join('/'),
