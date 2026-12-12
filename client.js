@@ -1281,7 +1281,7 @@ MODULE_LOADER.load({
         }
         if (!window.confirm(cost)) return
         try {
-          const j = await jpost('/delete', { targets: picked })
+          const j = await jpost('/delete', { targets: picked, confirmed: picked.includes('credential') })
           const d = j.data || {}
           setMsg(fmtDelMsg(d, j))
           await load()
@@ -1300,7 +1300,7 @@ MODULE_LOADER.load({
         }
         if (!window.confirm(cost)) return
         try {
-          const j = await jpost('/delete', { targets: [target] })
+          const j = await jpost('/delete', { targets: [target], confirmed: target === 'credential' })
           const d = j.data || {}
           // E4-02：不能只看 deleted 非空就报成功——credential 会同时出现在 deleted 与 skipped 里
           // E09-2：把 j 一起传进去，宿主拒绝时说出原因而不是「未知原因」

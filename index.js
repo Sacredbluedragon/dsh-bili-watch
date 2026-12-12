@@ -3250,7 +3250,20 @@ function registerPanelRoute(ctx) {
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/delete') {
                 const body = await readJsonBody(req)
                 const targets = Array.isArray(body?.targets) ? body.targets.map(String) : [String(body?.target ?? '')]
-                const r = deleteDeps(targets)
+                // 2107/A-4：删登录凭证多一道服务端确认门。UI 里的 window.confirm 只挡得住同源页面；
+                //   同源被注入、或任何直接打这个本地端口的客户端，都能绕过它下发 {"targets":["credential"]}。
+                //   口径与 /cache/clear 的两步确认一致（confirmed=1）；没带就跳过凭证、其余目标照常删，
+                //   并把跳过原因写进 skipped，不让用户以为删掉了。
+                const confirmed = body?.confirmed === true || Number(body?.confirmed) === 1
+                const blocked = !confirmed && targets.includes('credential')
+                const eff = blocked ? targets.filter((t) => t !== 'credential') : targets
+                const r = deleteDeps(eff)
+                if (blocked) {
+                  r.skipped = (Array.isArray(r.skipped) ? r.skipped : []).concat({
+                    id: 'credential',
+                    why: '删除登录凭证需要显式确认（confirmed:true），本次已跳过',
+                  })
+                }
                 return sendJson(res, 200, { ok: true, data: r })
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/qr') {
