@@ -6,8 +6,9 @@ C89 把 `client.js` 里 `const COPY_XXX = String.raw`...`` 求值出来，与下
 **为什么基准要单独存一份**：断言的价值在于「期望值独立于被测代码」。如果基准从
 `client.js` 自己生成，那实现改错、基准跟着错，断言永远绿——那就是纸老虎。
 
-**改文案的正确流程**：先改这里，再改 `client.js`，然后跑 `node tools/verify.mjs`。
-只改一边会红，红就是提醒；两边都改对了才绿。
+**改文案的正确流程**：先改这里，再改 `client.js`，然后跑 `node tools/verify.mjs --only C89`。
+只改一边会红，红就是提醒；两边都改对了才绿。（这条判据只动文案，跑 `--full` 是浪费；
+交卷或发版候选时才跑全量 `--full`。）
 
 **为什么不进 npm 包**：`tools/` 不在 `package.json` 的 `files` 里，这里只进 Git 仓库，
 供本机与 CI 跑断言用。发布出去的是 `client.js` 里那份正身。
@@ -31,7 +32,7 @@ C89 把 `client.js` 里 `const COPY_XXX = String.raw`...`` 求值出来，与下
 
 - 下下来了但跑不起来：文件在、大小异常，或解释器/二进制版本不对。查依赖状态时读状态接口的 data.deps，它有七行——六项运行依赖（id 是 ffmpeg / ytdlp / asr / ocr / model / cuda）加一行 B 站登录凭证（id 是 credential），每行有 ok、detail、path。cuda 那行的 path 不是路径，是一个库文件名（Windows 下是 cublas64_12.dll，macOS/Linux 下是 libcublas.so.12），别按路径去它的父目录里找东西。credential 那行的 detail 有四种形态：没有本地凭证、凭证残缺、凭证读取失败、凭证四字段齐全（只记上次更新时间）。这里要分清本地和远端：本地检查只能确认凭据文件存在、四个字段齐、读取没出错；它证明不了这次登录在 B 站那边是否仍然有效。四字段齐全的凭证不管多久没更新都算本地可用，更新的天数只出现在说明文字里，不参与本地判断；不要把「凭证过期要重新扫码」当成结论写出来。真要确认这次登录状态，可以由使用者自己点面板上的「检查登录状态」按钮（这会真发一次请求）；即使点了，受限响应（风控）或网络失败时仍可能给出「暂时无法确认」，这时既不要推导成「已失效」，也不要推导成「仍有效」。
 
-- 模型快照不完整：看依赖目录（或插件安装目录）下的 .hf-home，按 snapshots/<sha>/ 判。快照完整 = model.bin、config.json、tokenizer.json 三个文件齐，且 model.bin 不小于 4 亿字节；三个齐但体积不足、或缺文件 = 有一半；目录不在、或 hub 下没有 models-- 开头的目录 = 没有。读不出来就写读不出来和错误码，不要当成没有。缺或不足时重跑命令是 fetch-deps model --force，但不要自己跑，列出来问。
+- 模型快照不完整：看依赖目录（或插件安装目录）下的 .hf-home，按 snapshots/<sha>/ 判。快照完整 = model.bin、config.json、tokenizer.json、vocabulary.txt 四个文件齐，且 model.bin 不小于 4 亿字节；四个齐但体积不足、或缺文件 = 有一半；目录不在、或 hub 下没有 models-- 开头的目录 = 没有。读不出来就写读不出来和错误码，不要当成没有。缺或不足时重跑命令是 fetch-deps model --force，但不要自己跑，列出来问。
 
 上面这些只是可能的位置，不一定覆盖这次的情况。你需要自己看实际现象判断，不要把这段文字复述一遍当结论；对不上就照实说没查到，别硬套。
 
@@ -52,7 +53,7 @@ C89 把 `client.js` 里 `const COPY_XXX = String.raw`...`` 求值出来，与下
 
 - Python 环境没装好：转写与 OCR 各用一个独立的 Python。Windows 上是 .venv-asr\Scripts\python.exe 和 .venv-ocr\Scripts\python.exe，macOS/Linux 上是 .venv-asr/bin/python 和 .venv-ocr/bin/python。这些文件在不在、能不能跑，是这一层要看的；找不到解释器就明说不存在，不要跳过。DSH 主目录看环境变量 DSH_HOME，没有就用 Windows 的 %USERPROFILE%\.dsh 或 macOS/Linux 的 ~/.dsh；依赖目录默认在 <DSH 主目录>/bili-watch/deps/。状态接口 {{ORIGIN}}/api/bili-watch/status 返回的 deps[].path 是宿主面板当前配置下实际会用的目录（面板地址用浏览器地址栏那个，端口可能被改过）；独立命令行工具可能在另一套环境里运行，用的目录未必和面板这一行相同，不要把两者当成同一个。
 
-- 模型没下全：看依赖目录（或插件安装目录）下的 .hf-home，按 snapshots/<sha>/ 判。快照完整 = model.bin、config.json、tokenizer.json 三个文件齐，且 model.bin 不小于 4 亿字节；三个齐但体积不足、或缺文件 = 有一半；目录不在、或 hub 下没有 models-- 开头的目录 = 没有。读不出来就写读不出来和错误码，不要当成没有。缺或不足时重跑命令是 fetch-deps model --force，但不要自己跑，列出来问。
+- 模型没下全：看依赖目录（或插件安装目录）下的 .hf-home，按 snapshots/<sha>/ 判。快照完整 = model.bin、config.json、tokenizer.json、vocabulary.txt 四个文件齐，且 model.bin 不小于 4 亿字节；四个齐但体积不足、或缺文件 = 有一半；目录不在、或 hub 下没有 models-- 开头的目录 = 没有。读不出来就写读不出来和错误码，不要当成没有。缺或不足时重跑命令是 fetch-deps model --force，但不要自己跑，列出来问。
 
 - 环境都在但跑不动：看内存够不够、GPU 探测的结果、有没有超时、上次失败留下的原因。这些记录先在自己这边看，只有与这次故障相符的那一条才需要写进对话；写的时候只给必要字段（命令名、退出状态、错误类别、一小段错误文本），不要把整行参数、别的视频的记录、无关的视频编号一起带进来。
   · 上一次转写的记录：<DSH 主目录>/bili-watch/logs/runs.jsonl 的最后 10 行（0.4.18 起日志从 cache/_logs 搬到 bili-watch/logs/；旧的 cache/_logs 目录会在自动升级后保留原字节作历史副本，不是没迁完）。本地看，只挑与这次故障相符的那一条，说清读到了什么，不要整行贴出来。
@@ -79,7 +80,7 @@ C89 把 `client.js` 里 `const COPY_XXX = String.raw`...`` 求值出来，与下
 
 - 宿主没起：看 DSH 宿主进程是否在运行（Windows 用任务管理器或 Get-Process 找 dsh，macOS/Linux 用 ps aux | grep -i dsh），以及它占多少内存。面板地址用浏览器地址栏里那个，记作 {{ORIGIN}}，端口可能被改过，不要假设默认端口。
 
-- 插件没加载：看 DSH 的插件列表里 dsh-bili-watch 是否显示为启用。如果面板已经渲染出来且有「运行依赖」区，把那七行的名字与状态原样贴出来（其中一行是 B 站登录凭证，它在面板上和别的不太一样）。model 行是红的时候，按 .hf-home 下 snapshots/<sha>/ 判模型快照完整不完整：model.bin、config.json、tokenizer.json 三个文件齐且 model.bin 不小于 4 亿字节才算完整；缺文件或体积不足报「有一半：缺什么或只有 X MB」，目录不在报「没有」。
+- 插件没加载：看 DSH 的插件列表里 dsh-bili-watch 是否显示为启用。如果面板已经渲染出来且有「运行依赖」区，把那七行的名字与状态原样贴出来（其中一行是 B 站登录凭证，它在面板上和别的不太一样）。model 行是红的时候，按 .hf-home 下 snapshots/<sha>/ 判模型快照完整不完整：model.bin、config.json、tokenizer.json、vocabulary.txt 四个文件齐且 model.bin 不小于 4 亿字节才算完整；缺文件或体积不足报「有一半：缺什么或只有 X MB」，目录不在报「没有」。
 
 - 接口报错：看状态接口 {{ORIGIN}}/api/bili-watch/status 的 HTTP 状态码、响应头 content-type 和返回内容。这些先在自己这边看，不要贴整份响应体；只把与这次故障相符的部分写成对话内容，只给必要字段——阶段、状态码、错误类别，加一小段经检查的短摘录（比如某一行报错原文，不超过一两句）。不要把完整请求 URL 里的查询参数贴出来，也不要贴任何看起来像凭据的字符串。浏览器这一侧能操作就看 Console 里以 [dsh-bili-watch] 开头的行和其它红色报错，以及 Network 里 /api/bili-watch/ 开头的请求（方法、状态码、耗时）；同样只挑与这次故障相符的几条，做不了就说明做不了，不要猜。同一返回里的 data.lock 按三种形态说清：值为 null = 面板没读到活锁，磁盘上仍可能有残留锁文件；有值 = 列出 pid、target、startedAt，startedAt 距现在超过 6 小时按过期算（pid 即使还在），缺 startedAt 或为 0 的老锁没有过期时间，pid 活着就一直算占用。
 

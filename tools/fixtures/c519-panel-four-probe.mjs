@@ -9,7 +9,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'c519-cache-'))
 const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'c519-logs-'))
 const W = (d, f, s) => { fs.mkdirSync(path.join(d, path.dirname(f)), { recursive: true }); fs.writeFileSync(path.join(d, f), s) }
 try {
-  W(root, '.bili-watch-root', '{}')
+  W(root, '.bili-watch-root', JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   W(root, 'httpsb23.tvB2000001/a.mwxyz123.tool.txt', 'x'.repeat(100))
   W(root, 'user-file.txt', 'u'.repeat(50))
   W(root, '_logs/runs.jsonl', 'L'.repeat(200)) // 旧残留日志在缓存根内

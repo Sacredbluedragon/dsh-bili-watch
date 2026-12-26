@@ -26,7 +26,7 @@ const ISO_CACHE = join(TMP, 'cache')
 const ISO_HOME = join(TMP, 'home')
 mkdirSync(ISO_CACHE, { recursive: true })
 mkdirSync(ISO_HOME, { recursive: true })
-writeFileSync(join(ISO_CACHE, '.bili-watch-root'), 'c530-fixture\n', 'utf8')
+writeFileSync(join(ISO_CACHE, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }), 'utf8')
 // 对照文件放缓存根：溢出诊断写在 BV 子目录（cache/BV1xx.../last-error.json），不碰根，
 //   两处路径分离，既能核对照文件未被改写，又能确认溢出诊断真实产生在临时目录内。
 const CONTROL_PATH = join(ISO_CACHE, 'last-error.json')

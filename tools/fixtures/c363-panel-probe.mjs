@@ -115,13 +115,18 @@ try {
   }
 
   // ③ sechead 区块：从含「抽帧缓存」标题的那一个 h('div', { 'data-bl-sechead': '' }, 起切。
-  const titleAt = src.indexOf("'抽帧缓存'")
-  const headAt = src.lastIndexOf("h('div', { 'data-bl-sechead': '' },", titleAt)
-  const head = headAt >= 0 ? balancedCall(src, headAt) : ''
-  out.secheadLength = head.length
-  out.secheadHasTitle = head.includes("'抽帧缓存'")
-  out.btnCleanInHead = head.split(CLEAN_ATTR).length - 1
-  out.btnAllInHead = head.split(ALL_ATTR).length - 1
+  const managementAt = src.indexOf("h('div', { 'data-bl-sec': '', 'data-bl-cache-management': '' },")
+  const management = managementAt >= 0 ? balancedCall(src, managementAt) : ''
+  const detailsAt = management.indexOf("h('details', { 'data-bl-cache-more': ''")
+  const summary = detailsAt >= 0 ? management.slice(0, detailsAt) : ''
+  const details = detailsAt >= 0 ? balancedCall(management, detailsAt) : ''
+  out.hasManagement = summary.includes("'缓存管理'")
+  out.hasDetails = details.includes("'更多清理方式与缓存详情'")
+  out.summaryLabelHits = summary.split(LABEL).length - 1
+  out.detailLabelHits = details.split(LABEL).length - 1
+  out.detailHidesOccupied = /cacheFactsNode\(h, \{[^}]*showOccupied: false\s*\}\)/.test(details)
+  out.btnCleanInSummary = summary.split(CLEAN_ATTR).length - 1
+  out.btnAllInDetails = details.split(ALL_ATTR).length - 1
   out.btnCleanTotal = src.split(CLEAN_ATTR).length - 1
   out.btnAllTotal = src.split(ALL_ATTR).length - 1
 } catch (e) {

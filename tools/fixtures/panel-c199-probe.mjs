@@ -64,6 +64,9 @@ console.log(JSON.stringify({
     const at = idx.indexOf('function downloadLockBusy()')
     if (at < 0) return false
     const seg = idx.slice(at, at + 700)
-    return seg.includes('depsLockVerdict(cur)') && seg.includes("v.state === 'live'")
+    const shared = readFileSync(new URL('../../lib/deps-lock.mjs', import.meta.url), 'utf8')
+    const inspect = shared.split('export function inspectDepsLockFile(')[1] || ''
+    return seg.includes('inspectDepsLockFile(DEPS_LOCK_FILE)') && seg.includes("info.state === 'live'") &&
+      inspect.includes('depsLockVerdict(cur,') && inspect.includes("v.state === 'live'")
   })(),
 }))

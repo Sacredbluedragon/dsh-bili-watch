@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import vm from 'node:vm'
 import { runCommandJson } from '../../lib/command-json.mjs'
+import { successFormatsOf } from '../../lib/output-contract.mjs'
 // C231：cmd 函数体里新增的两个落点 helper 是模块级自由变量，vm 切片跑不到定义，
 //   补的是**真 lib 实现**（无配置时与旧路径逐字节相同），不是恒值假桩、也不放宽任何断言。
 import { pictureOutPath, textOutPath } from '../../lib/default-out.mjs'
@@ -27,8 +28,8 @@ const norm = (p) => String(p).replace(/\\/g, '/')
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const look = join(root, 'tools', 'look.mjs')
-const src = readFileSync(look, 'utf8')
-const paramsSrc = readFileSync(join(root, 'lib', 'params.mjs'), 'utf8')
+const src = readFileSync(look, 'utf8').replace(/\r\n/g, '\n')
+const paramsSrc = readFileSync(join(root, 'lib', 'params.mjs'), 'utf8').replace(/\r\n/g, '\n')
 const BV = 'BV19dJQ6sE9F'
 const SOURCES = ['frames', 'ocr', 'sheet', 'substrip']
 const V = { title: '测试标题', owner: '测试UP', dur: 123, p: 1, pages: 2 }
@@ -97,6 +98,12 @@ const makeSandbox = (opts, logs) => ({
   budgetWarnLine: (t, b) => budgetWarnLine(t, b), tokenEstimateLine: (t) => tokenEstimateLine(t),
   artifactOut: (filename, explicitOut) => norm(pictureOutPath({ cfg: {}, env: {}, cacheDir: '<TMP>', filename, explicitOut })),
   textArtifactOut: (filename, explicitOut) => norm(textOutPath({ cfg: {}, env: {}, filename, explicitOut })),
+  // 1712 批次C：cmdSheet/cmdSubstrip 函数体新增的四个纯落点桩（C220 只验 json 出口，不验落点值）。
+  sheetDir: () => '<TMP>/<BV>/sheets',
+  bvDirOf: () => '<TMP>/<BV>',
+  sheetTmpDir: () => '<TMP>/<BV>/_tmp/sheet-3x3',
+  substripTmpDir: () => '<TMP>/<BV>/_tmp/substrip',
+  unitTmpRoot: () => '<TMP>/<BV>/_tmp',
   existsSync: (p) => /-0[12]\.jpg$/.test(String(p)),
   readdirSync: () => ['x-01.jpg', 'x-02.jpg'],
   statSync: () => ({ size: 2048 }),
@@ -178,17 +185,21 @@ const segmentOf = (cmd) => {
 const helpAt = src.indexOf('const HELP = `')
 const helpEnd = src.indexOf('`', helpAt + 'const HELP = `'.length)
 const help = helpAt >= 0 ? src.slice(helpAt, helpEnd) : ''
+// C07 2229：HELP 用法行改为从规则派生，静态源里不再有字面 --format；改看真实渲染的 HELP。
+const helpRendered = spawnSync(process.execPath, [look, 'help'], { encoding: 'utf8', timeout: 30000 }).stdout || ''
 const stat = {}
 for (const c of SOURCES) {
   const seg = segmentOf(c)
   const fnName = 'cmd' + c[0].toUpperCase() + c.slice(1)
   stat[c] = {
-    passesFormat: /format:\s*opt\('format'\)/.test(seg),
+    // C07：format/out 由 lib/output-contract.mjs 统一求值，入口用 plan.format 传给命令，
+    //   不再在 COMMANDS[].accepts / overrides 里重复登记。
+    passesFormat: /format:\s*(?:OUT_PLAN|plan)\.format/.test(seg),
     usesWrapper: seg.includes('runCommandJson({') && seg.includes(`source: '${c}'`),
     fnReportsResult: src.includes(`opts.result = {`) && new RegExp(`async function ${fnName}\\(`).test(src),
-    acceptsFormat: new RegExp(`${c}:\\s*\\{[\\s\\S]{0,300}?accepts:[^\\n]*'format'`).test(paramsSrc),
-    overridesJson: new RegExp(`${c}:\\s*\\{[\\s\\S]{0,300}?overrides:[^\\n]*\\['text', 'json'\\]`).test(paramsSrc),
-    helpHasFormat: new RegExp(`node look\\.mjs ${c} [^\\n]*--format json`).test(help),
+    contractHasJson: (successFormatsOf(c) || []).includes('json'),
+    noOverrides: !/overrides\s*:/.test(paramsSrc),
+    helpHasFormat: new RegExp(`node look\\.mjs ${c} [^\\n]*--format [^\\n]*json`).test(helpRendered),
   }
 }
 // 四条 cmd 函数体里「自报结果」的行数（每条至少一处）

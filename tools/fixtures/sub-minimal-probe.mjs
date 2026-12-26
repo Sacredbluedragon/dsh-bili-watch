@@ -31,7 +31,7 @@ const temp = mkdtempSync(join(tmpdir(), 'bw-submin-'))
 const cache = join(temp, 'cache'), home = join(temp, 'home'), deps = join(temp, 'deps')
 const outDir = join(temp, 'out'), escapeLog = join(temp, 'escape.jsonl'), guardFile = join(temp, 'guard.mjs')
 for (const d of [cache, home, deps, outDir]) mkdirSync(d, { recursive: true })
-writeFileSync(join(cache, '.bili-watch-root'), '')
+writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 writeFileSync(escapeLog, '')
 writeFileSync(join(deps, 'credential.json'), SYNTH_CRED, 'utf8') // 合成凭证
 

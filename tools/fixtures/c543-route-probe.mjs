@@ -11,6 +11,7 @@
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { sanitizeLoginLogMessage } from '../../lib/diag.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -103,8 +104,8 @@ function makeLoginCheckOnce(deps) {
 
 function makeRouteCatch(throwFn, logger) {
   const ctx = { logger }
-  const fn = new Function('__lc', 'ctx', `async function routeCheck(){ let r; try { r = await __lc() } ${CATCH_BLOCK} return r }; return routeCheck`)
-  return fn(throwFn, ctx)
+  const fn = new Function('__lc', 'ctx', 'sanitizeLoginLogMessage', `async function routeCheck(){ let r; try { r = await __lc() } ${CATCH_BLOCK} return r }; return routeCheck`)
+  return fn(throwFn, ctx, sanitizeLoginLogMessage)
 }
 
 // 真 import 公共判断（同一份，验证三态共用）。

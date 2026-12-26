@@ -2,7 +2,7 @@
 //   1518 段 §三 4 / 1522 段：真守卫 + --root 最小树，不复制守卫逻辑、不改真源码。
 //   ① 正向：新散落调用的 key 不在 LEGACY 快照里 → 必红；
 //   ② 反向：副本守卫把该 key 塞进 LEGACY_KEYS → 必绿（证明放行真按 key 工作）；
-//   ③ C319 毒化：副本守卫塞一条真树不存在的假 key，dump 与 emit 的双向差集必须非空。
+//   ③ C319：受控单键树上测双向零差；分别加入假 key、删掉真实行，验证陈旧例外。
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -34,9 +34,10 @@ try {
     })
     return { rc: r.status, out: String(r.stdout || ''), err: String(r.stderr || '') }
   }
-  const withKey = (key) => built
-    ? guardSrc.replace(GUARD_ANCHOR, `LEGACY_KEYS.push(${JSON.stringify(key)})\n` + GUARD_ANCHOR)
-    : guardSrc
+  const withKey = (key, src = guardSrc) => {
+    if (!src.includes(GUARD_ANCHOR)) throw new Error('missing runtime LEGACY anchor')
+    return src.replace(GUARD_ANCHOR, `LEGACY_KEYS.push(${JSON.stringify(key)})\n` + GUARD_ANCHOR)
+  }
 
   // ① 正向
   result.forward = runGuard(GUARD, ['--root', tree])
@@ -46,18 +47,25 @@ try {
   writeFileSync(guardRev, withKey(NEW_KEY))
   result.reverse = { built, ...runGuard(guardRev, ['--root', tree]) }
 
-  // ③ 毒化与对照：dump/emit 都显式指回真树，保证两边同源
+  // ③ 隔离对照：只替换副本的基线，扫描器和实际命中规则不更改。
+  // 实树仍由 C332 原样对账；不要让实树陈旧键/工作草稿掩盖本负例是否有牙。
+  const snapshot = /^const LEGACY_KEYS = \[\r?\n[\s\S]*?^\]/m
+  if (!snapshot.test(guardSrc)) throw new Error('missing LEGACY_KEYS snapshot anchor')
+  const singleKey = guardSrc.replace(snapshot, `const LEGACY_KEYS = ${JSON.stringify([NEW_KEY])}`)
+  const guardClean = join(guardDir, 'guard-clean.mjs')
   const guardPoison = join(guardDir, 'guard-poison.mjs')
-  writeFileSync(guardPoison, withKey(FAKE_KEY))
-  result.poison = {
-    built,
-    dump: runGuard(guardPoison, ['--dump-legacy', '--root', DEV]),
-    emit: runGuard(GUARD, ['--emit-legacy', '--root', DEV]),
-  }
+  writeFileSync(guardClean, singleKey)
+  writeFileSync(guardPoison, withKey(FAKE_KEY, singleKey))
   result.clean = {
-    dump: runGuard(GUARD, ['--dump-legacy', '--root', DEV]),
-    emit: runGuard(GUARD, ['--emit-legacy', '--root', DEV]),
+    dump: runGuard(guardClean, ['--dump-legacy', '--root', tree]),
+    emit: runGuard(guardClean, ['--emit-legacy', '--root', tree]),
   }
+  result.poison = {
+    dump: runGuard(guardPoison, ['--dump-legacy', '--root', tree]),
+    emit: runGuard(guardPoison, ['--emit-legacy', '--root', tree]),
+  }
+  writeFileSync(join(tree, 'lib', 'evil.mjs'), 'export const ok = 1\n')
+  result.deleted = { emit: runGuard(guardClean, ['--emit-legacy', '--root', tree]) }
 } catch (e) {
   result.error = String(e?.stack || e?.message || e)
 } finally {

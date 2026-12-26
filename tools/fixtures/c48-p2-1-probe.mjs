@@ -49,7 +49,7 @@ const runVM = (code, extra = {}) => {
 
 try {
   const busyFn = sliceFn(idx, 'function downloadLockBusy() {')
-  const acquireBody = sliceFn(idx, 'function acquireDepsLock(dir) {')
+  const acquireBody = sliceFn(idx, 'function acquireDepsLock(dir')
   const lockStateFn = sliceFn(fd, 'function lockState(cur, opts = {}) {')
   const mapFn = sliceFn(fd, 'function verdictToLockState(verdict) {')
   const lockConst = (fd.match(/const LOCK_STALE_MS = [^\n]+/) || [''])[0]
@@ -72,12 +72,21 @@ try {
     const panelCode = `
       const DEPS_LOCK_FILE = '/stub/.fetch-deps.lock'
       const DOWNLOAD_LOG = '/stub/download.log'
-      const readFileSync = () => { if (RAW === null) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e } return RAW }
       const appendFileSync = (p, s) => { LOG.push(String(s)) }
+      const appendBoundedLog = (p, s) => { LOG.push(String(s)); return { trimmed: false, size: String(s).length } }
+      const inspectDepsLockFile = () => {
+        if (RAW === null) return { state: 'absent', cur: null, why: 'no-lock' }
+        let cur = null
+        try { cur = JSON.parse(RAW) } catch {}
+        const v = depsLockVerdict(cur)
+        if (v.state === 'live') return { state: 'live', cur, why: v.why }
+        if (v.state === 'stale') return { state: 'stale', cur, why: v.why }
+        return { state: 'corrupt', cur: null, why: 'corrupt' }
+      }
       ${busyFn}
       globalThis.__busy = downloadLockBusy()
     `
-    const pc = runVM(panelCode, { depsLockVerdict, RAW: cse.raw, LOG: logLines })
+    const pc = runVM(panelCode, { depsLockVerdict, RAW: cse.raw, LOG: logLines, sanitizeLogLine: (s) => String(s) })
     let cur = null
     try { cur = cse.raw === null ? null : JSON.parse(cse.raw) } catch {}
     const cliCode = `
@@ -116,8 +125,8 @@ try {
     `
     return runVM(code, { depsLockVerdict, PID: pid }).__v.state === 'live'
   })()
-  capability.C183_bothCallSitesWired = /depsLockVerdict\(cur\)/.test(busyFn)
-    && /depsLockVerdict\(cur\)/.test(acquireBody)
+  capability.C183_bothCallSitesWired = /inspectDepsLockFile\(DEPS_LOCK_FILE\)/.test(busyFn)
+    && /inspectDepsLockFile\(DEPS_LOCK_FILE\)/.test(acquireBody)
   capability.C183_singleStaleConst = !/DEPS_MIGRATION_STALE_MS/.test(idx)
     && (idx.match(/6 \* 60 \* 60 \* 1000/g) || []).length === 0
     && (fd.match(/6 \* 60 \* 60 \* 1000/g) || []).length === 0

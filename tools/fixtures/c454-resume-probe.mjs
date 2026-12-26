@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os'
 import { mkdtempSync } from 'node:fs'
 import net from 'node:net'
 import http from 'node:http'
+import { createResumePowerShellRunner } from './resume-powershell-utf8.mjs'
 
 const HERE = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(HERE), '..', '..')
@@ -95,6 +96,7 @@ if (process.argv[2] === '--server') {
 } else {
   // ---- driver 模式 ----
   const tmp = mkdtempSync(join(tmpdir(), 'c454-'))
+  const runUtf8 = createResumePowerShellRunner(tmp)
   const emptyCfg = join(tmp, 'empty.gitconfig'); writeFileSync(emptyCfg, '')
   const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: emptyCfg, GIT_CONFIG_SYSTEM: emptyCfg,
     GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
@@ -129,18 +131,29 @@ if (process.argv[2] === '--server') {
   server.stderr.on('data', (d) => { serverErr += String(d) })
   const t0 = Date.now()
   while (!serverReady && Date.now() - t0 < 10000) { await new Promise((r) => setTimeout(r, 50)) }
-  if (!serverReady) { console.log(JSON.stringify({ fatal: 'server not ready', serverErr })); process.exit(0) }
+  const cleanup = () => {
+    server.kill('SIGTERM')
+    try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+  }
+  if (!serverReady) { cleanup(); console.log(JSON.stringify({ fatal: 'server not ready', serverErr })); process.exit(0) }
 
   // PS 5.1 按 GBK 解 UTF-8 中文注释会解析失败，用 pwsh 7。
   const pwshExe = 'pwsh'
   const apiBase = `http://127.0.0.1:${port}`
+  const runPowerShell = (cwd, release, { bodyFile: notes = bodyFile, timeoutSec = 12, timeout } = {}) => {
+    try {
+      return runUtf8(pwshExe, { script: REL, source, release, apiBase, bodyFile: notes, timeoutSec },
+        { cwd, env: gitEnv, timeout })
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+  }
   const runResume = (cwd = outsideCwd, releaseDir = repo, opts = {}) => {
     // 0114：显式传 bodyFile:null 才真正省略 -ResumeBodyFile（验「缺定稿」）；空串会被 || 回退掉。
-    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', REL,
-      '-Source', source, '-Release', releaseDir, '-ResumeGit', '-ReleaseApiBase', apiBase]
-    if (opts.bodyFile !== null) args.push('-ResumeBodyFile', opts.bodyFile || bodyFile)
-    args.push('-ResumeTimeoutSec', String(opts.timeoutSec || 12))
-    const r = spawnSync(pwshExe, args, { cwd, env: gitEnv, encoding: 'utf8', timeout: 90000, maxBuffer: 4 * 1024 * 1024 })
+    const r = runPowerShell(cwd, releaseDir, {
+      bodyFile: opts.bodyFile === null ? null : opts.bodyFile || bodyFile, timeoutSec: opts.timeoutSec || 12,
+    })
     return { rc: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').slice(-300) }
   }
   const state = () => { try { return JSON.parse(readFileSync(stateFile, 'utf8')) } catch { return {} } }
@@ -185,18 +198,12 @@ if (process.argv[2] === '--server') {
   writeFileSync(join(rb0.r, 'a.txt'), 'B\n'); git(['add', '-A'], rb0.r); git(['commit', '-q', '-m', 'B'], rb0.r)
   setState({ postCount: 0, lostReplyOnce: false, release: { tag_name: 'v0.4.16', body: bodyFileBody() } })
   const refsBBefore = (git(['ls-remote', 'origin'], rb0.r).stdout || '').trim()
-  const rb = spawnSync(pwshExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', REL,
-    '-Source', source, '-Release', rb0.r, '-ResumeGit',
-    '-ReleaseApiBase', apiBase, '-ResumeBodyFile', bodyFile, '-ResumeTimeoutSec', '12'],
-    { cwd: outsideCwd, env: gitEnv, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024 })
+  const rb = runPowerShell(outsideCwd, rb0.r, { timeout: 60000 })
   const refsBAfter = (git(['ls-remote', 'origin'], rb0.r).stdout || '').trim()
 
   // === 现场 C455b：Release 正文不同 → rc=2、POST 不增加 ===
   setState({ postCount: 0, lostReplyOnce: false, release: { tag_name: 'v0.4.16', body: 'DIFFERENT BODY\n' } })
-  const rcBody = spawnSync(pwshExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', REL,
-    '-Source', source, '-Release', repo, '-ResumeGit',
-    '-ReleaseApiBase', apiBase, '-ResumeBodyFile', bodyFile, '-ResumeTimeoutSec', '12'],
-    { cwd: outsideCwd, env: gitEnv, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024 })
+  const rcBody = runPowerShell(outsideCwd, repo, { timeout: 60000 })
   const stBody = state()
 
   // === 现场1 (C463)：假成功 —— 本地/远端分叉 + 远端无标签 + API 有正式 Release ===
@@ -230,8 +237,11 @@ if (process.argv[2] === '--server') {
   const stAuth = state()
 
   // === 现场6 (C465.timeout)：API 不响应 + timeout=3 → rc=3、零写 ===
+  // C562：量墙钟，验 -ResumeTimeoutSec 真管 HTTP（修前 ~15s 写死超时，修后受 3s 预算控制）。
   setState({ postCount: 0, lostReplyOnce: false, hangAPI: true, release: null })
+  const tTimeout0 = Date.now()
   const rcTimeout = runResume(outsideCwd, repo, { timeoutSec: 3 })
+  const timeoutMs = Date.now() - tTimeout0
   const stTimeout = state()
 
   // === 现场7 (C466)：正文文件不存在 → rc=2、零写 ===
@@ -347,8 +357,7 @@ if (process.argv[2] === '--server') {
   const c480mainPushed = mainSha(c480Before) !== '' && mainSha(c480Before) !== mainSha(c480After)
   const c480tagPushed = !/refs\/tags\/v0\.4\.16/.test(c480Before) && /refs\/tags\/v0\.4\.16/.test(c480After)
 
-  server.kill('SIGTERM')
-  try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+  cleanup()
 
   console.log(JSON.stringify({
     serverErr: serverErr.slice(-200),
@@ -367,7 +376,7 @@ if (process.argv[2] === '--server') {
       refsBefore: refsEBefore.count, refsAfter: refsEAfter.count,
       refsUnchanged: refsEBefore.raw === refsEAfter.raw, post: stLight.postCount || 0 },
     c465: { auth: { rc: rcAuth.rc, out: rcAuth.out.slice(-400), post: stAuth.postCount || 0 },
-      timeout: { rc: rcTimeout.rc, out: rcTimeout.out.slice(-400), post: stTimeout.postCount || 0 },
+      timeout: { rc: rcTimeout.rc, out: rcTimeout.out.slice(-400), post: stTimeout.postCount || 0, ms: timeoutMs },
       remoteFail: { rc: rcRemoteFail.rc, out: rcRemoteFail.out.slice(-500), post: stRemoteFail.postCount || 0 } },
     c466: { rc: rcNoBody.rc, out: rcNoBody.out.slice(-500), post: stNoBody.postCount || 0 },
     c468: { rc: rcBehind.rc, out: rcBehind.out.slice(-500),

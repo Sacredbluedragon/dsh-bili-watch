@@ -39,7 +39,9 @@
  *
  * 说明：
  *   · 幂等：目标已存在默认跳过，--force 重下。
- *   · --dry-run 只打印将执行的命令，不下载不写盘。
+ *   · --dry-run 不建目录、不下载、不安装、不写日志/回执/配置；只打印将执行的命令和探测结果。
+ *     探测可能运行只读子进程（查系统代理注册表、Python/uv 版本、已有 venv 的 import），
+ *     代理探测只改当前进程的环境变量，不写系统设置。
  *   · 国内网络用 --mirror cn：GitHub 走 gh-proxy、PyPI 走清华、模型走 hf-mirror。
  *   · --gpu ask|yes|no：要不要装 CUDA 运行库（约 1.4 GB）。ask 会问一句（非交互时按 no）。
  *   · pip 包锁死四版本（能跑）：faster-whisper==1.2.1、av==15.1.0、
@@ -52,7 +54,7 @@
  *   · curl 强制 https（--proto =https --proto-redir =https），不允许明文 http 跳转。
  *   · 代理：-ProxyUrl > 环境变量 BILI_WATCH_PROXY > HTTP(S)_PROXY > Windows WinINet 注册表。
  *     探测到就写进进程级 HTTP_PROXY/HTTPS_PROXY（huggingface_hub 靠这个）并给 curl / pip 显式带
- *     --proxy。--no-proxy 强制直连；探测不到就按直连跑，不影响没开代理的机器。
+ *     --proxy。--no-proxy 禁用本次安装器及其子进程的环境代理；探测不到就按直连跑，不影响没开代理的机器。
  *   · Python：优先 uv（uv venv --python 3.12/3.13），其次 Windows 的 py 启动器
  *     3.13/3.12/3.11/3.10/3.14，最后 PATH 上的 python/python3；跳过 WindowsApps 应用商店存根。
  *   · 日志：每一步进度和失败原因 append 到 deps/download.log；面板「一键下载」的日志就是这个文件。
@@ -62,21 +64,32 @@
  */
 import { createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 import { createInterface } from 'node:readline'
-import { resolveDepsDir, depsLockFile, DEPS_LOCK_STALE_MS } from '../lib/plugin-paths.mjs'
-import { depsLockVerdict } from '../lib/deps-lock.mjs'
-import { inspectModelHomes } from '../lib/model-integrity.mjs'
+import { resolveDepsDir, depsPaths, depsLockFile, DEPS_LOCK_STALE_MS } from '../lib/plugin-paths.mjs'
+import { depsLockVerdict, inspectDepsLockFile } from '../lib/deps-lock.mjs'
+import { inspectModelHomes, MODEL_REPO_DIR } from '../lib/model-integrity.mjs'
+import { ASR_IMPORT_CODE, OCR_IMPORT_CODE, pyEnvPlan, resolveProjRoot, pythonExecutable } from '../lib/py-env-plan.mjs'
+import { sanitizeLogLine, createStreamLineSanitizer } from '../lib/diag.mjs'
+import { removeInstallArtifact } from '../lib/recycle.mjs'
+import { appendBoundedLog } from '../lib/log-tail.mjs'
 // C227-B：平台判定收敛到 lib/platform.mjs。
-import { isMac, isWin } from '../lib/platform.mjs'
+import { isMac, isWin, cudaRuntimeSupported } from '../lib/platform.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const IS_WIN = isWin()
 const IS_MAC = isMac()
+
+/** B4③：ffprobe 复制失败时的提示文案（纯函数，便于 verify 真跑断言）。 */
+function ffprobeCopyNote(copyError, probeOk) {
+  return probeOk
+    ? `可选组件 ffprobe 更新失败（未覆盖）：${copyError}；残留旧件仍可用`
+    : `可选组件 ffprobe 复制失败：${copyError}`
+}
 
 // ── 参数 ────────────────────────────────────────────────────────
 // 位置参数也收（旧 .sh 的用法 `bash fetch-deps.sh all`），因为 README 里两种写法都出现过。
@@ -101,6 +114,13 @@ const FORCE = has('force')
 const DRY = has('dry-run')
 const VERIFY_HASH = has('verify-hash')
 const NO_PROXY = has('no-proxy')
+// Clean the CLI's own environment before any probes or child env copies (including HF).
+// NO_PROXY/no_proxy is a bypass list, not a proxy address. Mirrors are independent.
+if (NO_PROXY) {
+  for (const key of Object.keys(process.env)) {
+    if (/^(?:https?_proxy|all_proxy|bili_watch_proxy|pip_proxy)$/i.test(key)) delete process.env[key]
+  }
+}
 const PROXY_ARG = opt('proxy')
 const MIRROR = opt('mirror', 'auto')
 if (!['auto', 'cn', 'global'].includes(MIRROR)) {
@@ -115,13 +135,22 @@ if (!['ask', 'yes', 'no'].includes(GPU)) {
 const PYTHON_ARG = opt('python')
 const IN_ALL = TARGET === 'all'
 
+// issue #23：平台判定优先，macOS 整体不适用。直接指定 cuda（即使 --dry-run）也在解析/建目录前拒绝，
+//   不产生任何安装副作用；all --gpu yes/asr 在 ensureAsr 里跳过 CUDA，其余依赖照常完成。
+if (TARGET === 'cuda' && !cudaRuntimeSupported()) {
+  console.error('不适用：macOS 不支持本插件的 CUDA 运行库安装途径（仅 Windows / Linux 支持）；未执行任何安装，ASR 使用 CPU，其他依赖不受影响。')
+  process.exit(2)
+}
+
 // ── deps 目录 ───────────────────────────────────────────────────
 // 判据来自 lib/plugin-paths.mjs，与 index.js / tools/look.mjs 同一份代码。
 //   这里只做一件事：把「结果来自哪一级」算出来给人看（排障时用户要知道装到哪去了）。
 const DEPS = resolveDepsDir({ pluginRoot: ROOT, mkdirPref: !DRY && TARGET !== 'where' })
-const PREF = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'bili-watch', 'deps')
-const LOCAL = join(ROOT, 'deps')
-const DEPS_FROM = process.env.BILI_WATCH_DEPS
+const { pref: PREF, local: LOCAL } = depsPaths({ pluginRoot: ROOT })
+// D-O36：来源按最终选中的路径判定，不能只看 BILI_WATCH_DEPS 有没有设置。
+//   环境变量指向的目录不存在时，resolveDepsDir 会按规则回落到包内 deps，标签也必须跟着变。
+const ENV_DEPS = process.env.BILI_WATCH_DEPS ? resolve(process.env.BILI_WATCH_DEPS) : ''
+const DEPS_FROM = ENV_DEPS && resolve(DEPS) === ENV_DEPS
   ? 'BILI_WATCH_DEPS'
   : resolve(DEPS) === resolve(LOCAL)
     ? '包内（插件目录下的 deps 已有内容，包外还没有）'
@@ -130,6 +159,14 @@ const DEPS_FROM = process.env.BILI_WATCH_DEPS
         ? '包外（$DSH_HOME/bili-watch/deps，已存在）'
         : '包外（$DSH_HOME/bili-watch/deps，新建）'
       : '（未知来源）'
+
+/** 安装器固定写受管目标（DEPS）：脚本/模型路径仍走与运行时同一份规划规则。 */
+function pythonInstallPlan() {
+  let cfg = {}
+  try { cfg = JSON.parse(readFileSync(join(DEPS, 'deps-config.json'), 'utf8')) || {} } catch {}
+  const proj = resolveProjRoot({ deps: DEPS, env: process.env, cfg })
+  return pyEnvPlan({ deps: DEPS, proj, pluginRoot: ROOT, win: IS_WIN, exists: existsSync })
+}
 
 // 排障时要能看出装到哪去了，所以这一行固定打 stderr（stdout 留给进度）
 console.error(`==> deps 目录：${DEPS}（来源：${DEPS_FROM}）`)
@@ -215,47 +252,74 @@ function releaseLock() {
 }
 /**
  * 三行拒绝原因只留一份：held（启动时就看见别人的锁）与 EEXIST（并发抢锁输了）共用。
- * cur 可能是 null —— 锁文件在但内容读不出来（写了一半 / 损坏）时，pid 显示 ? 而不是
- * undefined，免得「比不报更误导」。
+ * cur 可能是 null：文件存在但正在写（pending）或读不出来（unreadable）时，不再把它说成
+ * 「有个 pid=? 的安装进程」——那是误导；分别给「稍后重试」和「检查文件权限」的恢复路。
  */
-function printLockBusy(cur) {
+function printLockBusy(cur, info = {}) {
+  if (info.state === 'pending') {
+    console.error('✗ 安装锁文件刚出现但内容还没写完整，可能有另一个安装进程刚启动（正在写锁）')
+    console.error('  等一两秒再重试；若确认没有安装进程在跑，再删除这个文件后重来：')
+    console.error(`  ${LOCK_FILE}`)
+    return
+  }
+  if (info.state === 'unreadable') {
+    console.error(`✗ 安装锁文件存在但读不出来（${info.code || 'UNKNOWN'}），无法判断是否有人在安装`)
+    console.error('  检查这个文件的权限（或是否被其它程序锁住）后重试；确认没进程在跑再删除它：')
+    console.error(`  ${LOCK_FILE}`)
+    return
+  }
   const since = cur?.startedAt ? new Date(cur.startedAt).toLocaleString() : '未知时间'
   const pid = Number.isFinite(cur?.pid) ? cur.pid : '?'
   console.error(`✗ 已经有一个安装进程在跑（pid=${pid}，目标 ${cur?.target || '?'}，开始于 ${since}）`)
   console.error('  等它结束再重试。确认它已经不在了的话，删掉这个文件后重来：')
   console.error(`  ${LOCK_FILE}`)
 }
+function readLockInfo() {
+  return inspectDepsLockFile(LOCK_FILE)
+}
 function acquireLock() {
-  const cur = readLock()
-  const st = lockState(cur)
-  const corrupt = Boolean(cur) && depsLockVerdict(cur).state === 'corrupt'
-  if (st === 'held') {
-    printLockBusy(cur)
-    process.exit(3)
-  }
-  // 锁体在、pid 却不是合法正整数（0 / 负数 / 小数 / 字符串 / 没有 pid）不是有效占用。
-  // lockState 把它映射成 free 是对的（不占用），但下面 wx 原子写会撞 EEXIST 再走一次
-  // printLockBusy → 又拒绝启动，等于没修。所以损坏锁与残留锁共用一个清理出口，
-  // 只是给用户看的措辞分开。
-  if (st === 'stale' || corrupt) {
-    try {
-      rmSync(LOCK_FILE, { force: true })
-    } catch {}
-    console.log(corrupt ? '    清掉了损坏的锁（没有合法 pid），继续' : '    清掉了上次残留的锁')
-  }
-  try {
-    // wx = 原子独占创建。原来无条件覆盖写：两个进程同时读到「没锁」或都判 stale 时，
-    // 两边都删、两边都写，后写的赢，前一个还以为自己拿到了锁。
-    writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, startedAt: Date.now(), target: TARGET }), { encoding: 'utf8', flag: 'wx' })
-  } catch (e) {
-    if (e?.code === 'EEXIST') {
-      // 重读再报：刚才 readLock 看到的那份可能已经过期或是空的，直接用旧变量会报 pid=undefined。
-      printLockBusy(readLock())
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const info = readLockInfo()
+    if (info.state === 'live') {
+      printLockBusy(info.cur, info)
       process.exit(3)
     }
-    throw e
+    if (info.state === 'pending' || info.state === 'unreadable') {
+      printLockBusy(null, info)
+      process.exit(3)
+    }
+    // 锁体在、pid 却不是合法正整数（0 / 负数 / 小数 / 字符串 / 没有 pid），或是超过宽限的
+    // 坏 JSON：都不是有效占用，和残留锁共用一个清理出口，措辞分开。
+    if (info.state === 'stale' || info.state === 'corrupt') {
+      try {
+        const again = readLockInfo()
+        if (again.state === info.state) removeInstallArtifact(LOCK_FILE)
+      } catch {}
+      console.log(info.state === 'corrupt' ? '    清掉了损坏的锁（读不出合法锁体），继续' : '    清掉了上次残留的锁')
+    }
+    try {
+      // wx = 原子独占创建。原来无条件覆盖写：两个进程同时读到「没锁」或都判 stale 时，
+      // 两边都删、两边都写，后写的赢，前一个还以为自己拿到了锁。
+      writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, startedAt: Date.now(), target: TARGET }), { encoding: 'utf8', flag: 'wx' })
+      process.on('exit', releaseLock)
+      return
+    } catch (e) {
+      if (e?.code === 'EEXIST') {
+        // 重读再报：刚才看到的那份可能已被别人换成了 live / pending / unreadable；不能拿旧变量猜。
+        const now = readLockInfo()
+        if (now.state === 'live' || now.state === 'pending' || now.state === 'unreadable') {
+          printLockBusy(now.cur, now)
+          process.exit(3)
+        }
+        // 刚被判 stale/corrupt 的锁又被换掉了：再读一轮；absent/stale/corrupt 下一轮继续抢。
+        continue
+      }
+      throw e
+    }
   }
-  process.on('exit', releaseLock)
+  const last = readLockInfo()
+  printLockBusy(last.cur, last)
+  process.exit(3)
 }
 // dry-run 不抢锁：它不写盘，也不该被别人的下载挡住（否则「只想看一眼」就跑不了）
 // lockcheck：只回答「锁落在哪 / 别的进程能不能拿到」，不下载、不建 DEPS。
@@ -279,9 +343,9 @@ if (!DRY) acquireLock()
 const LOG_FILE = join(DEPS, 'download.log')
 function log(msg) {
   if (DRY) return
-  try {
-    appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${msg}\n`, 'utf8')
-  } catch {}
+  // A 批第 2 段：所有下载日志在落盘前统一脱敏并限制单行长度。
+  // E05-F02（K4）：追加后按 256 KiB 上限截尾、保留最近约一半的完整行；不建归档。
+  appendBoundedLog(LOG_FILE, `[${new Date().toISOString()}] ${sanitizeLogLine(msg)}`)
 }
 const step = (m) => {
   console.log(`==> ${m}`)
@@ -290,6 +354,68 @@ const step = (m) => {
 const skip = (m) => {
   console.log(`    ${m}（已存在，跳过；--force 重下）`)
   log(`跳过：${m}（已存在）`)
+}
+
+// 安装器逐项复检结果（第二阶段）：按本次管理的固定目标验证，不用 PATH/系统副本证明托管安装成功。
+// 文件按步骤合并保留最近一次结果；含时间/target 供宿主只认本次运行的记录。
+const INSTALL_RESULT_FILE = join(DEPS, '.install-result.json')
+function cleanResultText(v, max = 400) {
+  let s = sanitizeLogLine(String(v ?? ''))
+  s = s.split(DEPS).join('<deps>').split(ROOT).join('<plugin>')
+  return s.slice(0, max)
+}
+function cleanResultValue(v) {
+  if (typeof v === 'string') return cleanResultText(v)
+  if (Array.isArray(v)) return v.map(cleanResultValue)
+  if (v && typeof v === 'object') {
+    const o = {}
+    for (const [k, vv] of Object.entries(v)) if (vv !== undefined) o[k] = cleanResultValue(vv)
+    return o
+  }
+  return v
+}
+function readInstallResultStore() {
+  try {
+    const j = JSON.parse(readFileSync(INSTALL_RESULT_FILE, 'utf8'))
+    if (j && typeof j === 'object' && !Array.isArray(j)) {
+      return { ...j, steps: (j.steps && typeof j.steps === 'object' && !Array.isArray(j.steps)) ? j.steps : {} }
+    }
+  } catch {}
+  return { steps: {} }
+}
+function writeInstallResultStore(store) {
+  if (DRY) return
+  const tmp = `${INSTALL_RESULT_FILE}.${process.pid}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(store), 'utf8')
+    renameSync(tmp, INSTALL_RESULT_FILE)
+  } catch (e) {
+    try { removeInstallArtifact(tmp) } catch {}
+    let lastErr = e
+    try { writeFileSync(INSTALL_RESULT_FILE, JSON.stringify(store), 'utf8') } catch (e2) { lastErr = e2 }
+    // B4①：回执写失败要让人看见——否则宿主拿不到本次复检结果，只能判「未证实」。
+    const msg = `安装回执写入失败（${INSTALL_RESULT_FILE}）：${String(lastErr?.message || lastErr)}；宿主将无法确认本次安装结果`
+    console.warn(`    ! ${msg}`)
+    try { log(msg) } catch {}
+  }
+}
+function persistStepResult(id, res) {
+  if (DRY) return
+  const step = { ...cleanResultValue(res || {}), status: res?.status || 'ok', at: Date.now(), target: TARGET }
+  const cur = readInstallResultStore()
+  cur.at = step.at
+  cur.lastTarget = TARGET
+  cur.steps = { ...(cur.steps || {}), [id]: step }
+  writeInstallResultStore(cur)
+}
+function verifyExecutable(exe, args) {
+  if (!existsSync(exe)) return { ok: false, rc: null, note: '未找到可执行文件' }
+  const r = run(exe, args, { timeout: 10000 })
+  if (r.code === 0) {
+    const version = String(r.out || '').split(/\r?\n/)[0] || ''
+    return { ok: true, rc: 0, version: cleanResultText(version, 200) }
+  }
+  return { ok: false, rc: r.code, note: cleanResultText(r.err || `退出码 ${r.code}`, 200) }
 }
 
 // ── 小工具 ──────────────────────────────────────────────────────
@@ -324,7 +450,6 @@ function run(cmd, args, opts = {}) {
   })
   // 0.4.15 件一：spawnSync 超时返回 status=null / signal=SIGTERM / error.code=ETIMEDOUT，
   //   而 stdout/stderr 全空 —— 若不在这一层把超时写进 err，调用方只会看到「下载失败」三个字。
-  //   在 run() 统一补：runLogged 走同一函数，fd 模式下 r.stderr 为空但 r.error 仍在，照样带上。
   let err = r.stderr ? String(r.stderr).trim() : ''
   if (r.error && r.error.code === 'ETIMEDOUT') {
     const msg = `命令超时（${opts.timeout ?? 0} ms，进程已被终止）`
@@ -342,8 +467,8 @@ function run(cmd, args, opts = {}) {
 }
 
 // ── 0.4.14 件2-B：pip 阶段日志实时可见 ────────────────────────────
-// 原 run() 用 spawnSync 把 pip 输出攒在内存，装包几十秒里 download.out.log 一动不动。
-//   给 pip 四处传 fd，让每一行由 OS 直接追加进 download.out.log；不引入 async 传染。
+// 0.4.14 件2-B：pip 阶段日志要实时可见。A 批第 2 段起由 runLogged 用管道接收输出，
+//   逐行脱敏/限长后立即追加进 download.out.log（不再由 OS 直写原始输出，也不在结束后攒着写）。
 // 坑：pipInstall 镜像失败会 fallback 再跑一次，两次写同一个文件。每次调用前记下文件大小
 //   当偏移量，失败末 N 行只读本次增量，否则会把上一次的历史当成本次报错。
 const OUT_LOG_FILE = join(DEPS, 'download.out.log')
@@ -356,14 +481,87 @@ function readOutLogFrom(offset) {
     return buf.subarray(Math.min(Math.max(0, offset), buf.length)).toString('utf8')
   } catch { return '' }
 }
-function runLogged(cmd, args, opts = {}) {
+async function runLogged(cmd, args, opts = {}) {
   if (DRY) return run(cmd, args, opts)
   const offset = outLogSize()
-  let fd
-  try { fd = openSync(OUT_LOG_FILE, 'a') } catch { return run(cmd, args, opts) }
-  let r
-  try { r = run(cmd, args, { ...opts, fd }) } finally { closeSync(fd) }
-  return { ...r, outLog: readOutLogFrom(offset) }
+  // A 批第 2 段：子进程 stdout/stderr 走管道，按 UTF-8 跨块解码并逐行脱敏/限长，
+  // 每完成一行立即追加进 download.out.log（实时可见；不把整段输出攒进内存）。
+  // err 只承载启动/超时错误，不把子进程 stderr 原值透给调用方；尾部统一从已脱敏 outLog 读。
+  const { spawn: spawnAsync } = process.getBuiltinModule('node:child_process')
+  return new Promise((resolve) => {
+    const timeout = Number(opts.timeout) || 0
+    let child
+    try {
+      child = spawnAsync(cmd, args, {
+        windowsHide: true,
+        env: opts.env || process.env,
+        cwd: opts.cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (e) {
+      resolve({ code: -1, out: '', err: `命令启动/执行失败（${e?.code || e?.message || e}）`, error: e, outLog: readOutLogFrom(offset) })
+      return
+    }
+    let settled = false
+    let closed = false
+    let timedOut = false
+    let spawnErr = null
+    let exitCode = null
+    let timer = null
+    let streamsPending = 0
+    const finish = () => {
+      if (settled || !closed || streamsPending > 0) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      let err = ''
+      let error = null
+      if (timedOut) {
+        err = `命令超时（${timeout} ms，进程已被终止）`
+        error = Object.assign(new Error(err), { code: 'ETIMEDOUT' })
+      } else if (spawnErr) {
+        err = `命令启动/执行失败（${spawnErr.code || spawnErr.message}）`
+        error = spawnErr
+      }
+      resolve({ code: exitCode == null ? -1 : exitCode, out: '', err, error, outLog: readOutLogFrom(offset) })
+    }
+    if (timeout > 0) {
+      timer = setTimeout(() => {
+        timedOut = true
+        try { child.kill('SIGTERM') } catch {}
+        const killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 1000)
+        killTimer.unref?.()
+      }, timeout)
+    }
+    for (const stream of [child.stdout, child.stderr]) {
+      if (!stream) continue
+      streamsPending++
+      const st = { done: false }
+      // 每路独立解码和拼接完整行，再用共享规则脱敏后写入安装日志。
+      const lines = createStreamLineSanitizer((safe) => {
+        try { appendFileSync(OUT_LOG_FILE, safe + '\n', 'utf8') } catch {}
+      })
+      stream.on('data', (chunk) => lines.push(chunk))
+      const endStream = () => {
+        if (st.done) return
+        st.done = true
+        lines.end()
+        streamsPending--
+        finish()
+      }
+      stream.once('end', endStream)
+      stream.once('close', endStream)
+      stream.once('error', endStream)
+    }
+    child.on('error', (e) => {
+      spawnErr = spawnErr || e
+      if (child.pid == null) { closed = true; finish() }
+    })
+    child.on('close', (code) => {
+      exitCode = code
+      closed = true
+      finish()
+    })
+  })
 }
 // 0.4.15 件一：老夹具（deps-guards-probe.mjs / c176-probe.mjs）抠出本文件函数真跑时只桩了 run、
 //   没桩 runLogged。把真执行器挂到 globalThis，供新Venv/ensureModel 在沙箱里取回；
@@ -465,7 +663,7 @@ if (PROXY) {
   }
 }
 if (PROXY) console.log(`    代理：${PROXY_SAFE}（curl/pip 显式 --proxy；huggingface_hub 走 HTTP(S)_PROXY）`)
-else if (NO_PROXY) console.log('    代理：--no-proxy，强制直连')
+else if (NO_PROXY) console.log('    代理：--no-proxy，不读系统代理；已清除本进程与子进程的环境代理设置')
 else console.log('    代理：未探测到（直连）')
 
 log(`==== fetch-deps 开始：Target=${TARGET} Mirror=${MIRROR} DryRun=${DRY}`)
@@ -551,15 +749,16 @@ function writePartState(v) {
  *   **只有会写 .part 的大文件才传**：传了面板才敢把字节数挂到那一行上；
  *   不传（如 get-pip.py 那 2 MB）就是「没有进度可报」，不许借用别的行的估算体积当分母。
  */
-function download(url, out, label, depId = '') {
+async function download(url, out, label, depId = '') {
   const tmp = `${out}.part`
+  const urlSafe = sanitizeLogLine(url)
   if (DRY) {
     const px = PROXY ? ` --proxy "${PROXY_SAFE}"` : ''
-    console.log(`    [dry-run] curl -L --fail --proto =https --proto-redir =https${px} -C - -o "${tmp}" "${url}"`)
+    console.log(`    [dry-run] curl -L --fail --proto =https --proto-redir =https${px} -C - -o "${tmp}" "${urlSafe}"`)
     return
   }
   const via = PROXY ? `代理 ${PROXY_SAFE}` : '直连'
-  log(`下载 ${label}（${via}）：${url}`)
+  log(`下载 ${label}（${via}）：${urlSafe}`)
   // 状态文件在 curl 起来之前写：面板 8 秒一轮，写晚了第一轮就看不到这一项。
   //   dep 为空串表示「这一项没有可挂的行」，面板不会去猜。
   writePartState({ dep: depId, part: tmp, out, label, url, at: Date.now(), pid: process.pid })
@@ -567,18 +766,18 @@ function download(url, out, label, depId = '') {
   let r
   if (existsSync(tmp)) {
     console.log(`    发现上次没下完的 .part（${mb(statSync(tmp).size)}），续传 ${label} ...`)
-    r = runLogged(curl, [...curlBase(), '-C', '-', '-o', tmp, url], { timeout: 0 })
+    r = await runLogged(curl, [...curlBase(), '-C', '-', '-o', tmp, url], { timeout: 0 })
     if (r.code !== 0) {
       console.log('    续传失败（服务器可能不支持 Range），删掉从头重下')
       log(`续传失败（curl 退出码 ${r.code}），删掉 .part 从头重下 ${label}`)
       try {
         rmSync(tmp, { force: true })
       } catch {}
-      r = runLogged(curl, [...curlBase(), '-o', tmp, url], { timeout: 0 })
+      r = await runLogged(curl, [...curlBase(), '-o', tmp, url], { timeout: 0 })
     }
   } else {
     console.log(`    下载 ${label} ...`)
-    r = runLogged(curl, [...curlBase(), '-o', tmp, url], { timeout: 0 })
+    r = await runLogged(curl, [...curlBase(), '-o', tmp, url], { timeout: 0 })
   }
   if (r.code !== 0 || !existsSync(tmp)) {
     try {
@@ -589,21 +788,18 @@ function download(url, out, label, depId = '') {
     // 0.4.14 件2-A：退出码 35 / Schannel 是「本机 curl 这一路不可用」，不是「网络断」。
     //   作者那台 Win10 的 Schannel 故障本机复现不了，加降级通道＝写一条无法验证的路径，
     //   所以只把诊断和可操作替代写进这一句（hint 同时进 download.log 与抛出的 detail，不两处各写一遍）。
-    // 0.4.21 #18：download 走 runLogged，普通子进程正常退出时 fd 模式下 stdout/stderr 由 OS 直写
-    //   download.out.log，run() 拿回的 r.stderr 为空、所以 r.err 此时不含子进程输出，文本诊断必须读
-    //   「本次增量」r.outLog（不是 r.err、也不是整份日志——整份会把上次残留的 Schannel 文本当成
-    //   这次的错）。注意这个「恒空」只限于普通子进程退出的情形：启动失败、超时、日志打不开时
-    //   r.err 仍会有内容（run() 会补「命令启动/执行失败」「命令超时」），所以这里两路都读。
-    //   同文件 pip/模型失败路径已用 r.outLog，这里补齐同一口径；别再照 r.err 改回去。
+    // 0.4.21 #18：download 走 runLogged，子进程 stdout/stderr 经管道逐行脱敏写 download.out.log；
+    //   runLogged 返回的 r.err 只承载启动/超时错误，不携带子进程 stderr 原值。文本诊断必须读
+    //   「本次增量」r.outLog（不是整份日志——整份会把上次残留的 Schannel 文本当成这次的错）。
     if (r.code === 35 || /SEC_E_NO_CREDENTIALS|schannel/i.test(r.err || r.outLog || '')) {
       hint += '；本机 curl 这一路不可用（TLS/Schannel 握手失败，不是网络断）：换一个 curl（如 Git for Windows 自带的 curl.exe）、设 --proxy 走代理，或改用 Python 侧下载（pip / huggingface_hub 走 HTTP(S)_PROXY）'
     } else if (!PROXY) {
       hint += '；如果这台机器要走代理，试 --proxy 或检查 --no-proxy'
     }
-    log(`下载失败 ${label}（${hint}）：${url}`)
+    log(`下载失败 ${label}（${hint}）：${urlSafe}`)
     // 失败时清掉状态：.part 已被删，留着这条只会让面板显示一个永远不动的进度。
     writePartState(null)
-    throw new Error(`下载失败：${url}（${hint}）`)
+    throw new Error(`下载失败：${urlSafe}（${sanitizeLogLine(hint)}）`)
   }
   const size = statSync(tmp).size
   try {
@@ -622,55 +818,119 @@ function download(url, out, label, depId = '') {
 }
 
 // ── ffmpeg ─────────────────────────────────────────────────────
-function ensureFfmpeg() {
+function cleanupFfmpegTemp(path, options) {
+  try {
+    removeInstallArtifact(path, options)
+  } catch (e) {
+    const message = `清理 ffmpeg 临时物失败：${path}（${e.message}）`
+    console.warn(`    ! ${message}`)
+    log(message)
+  }
+}
+
+async function ensureFfmpeg() {
   const exe = join(DEPS, IS_WIN ? 'ffmpeg.exe' : 'ffmpeg')
   const probe = join(DEPS, IS_WIN ? 'ffprobe.exe' : 'ffprobe')
-  if (existsSync(exe) && existsSync(probe) && !FORCE) return skip(IS_WIN ? 'deps\\ffmpeg.exe' : 'deps/ffmpeg')
+  if (!FORCE && existsSync(exe) && existsSync(probe)) {
+    if (DRY) {
+      console.log(`    [dry-run] 安装前检查 ${exe} -version，通过则跳过`)
+      return { status: 'skipped', note: 'dry-run：未执行安装复检' }
+    }
+    const v = verifyExecutable(exe, ['-version'])
+    const p = verifyExecutable(probe, ['-version'])
+    if (v.ok && (IS_WIN || p.ok)) {
+      if (!p.ok) {
+        console.warn(`    ! 可选组件 ffprobe 不可用（${p.note || '未找到'}）；Windows 上保留 ffmpeg`)
+        log(`ffprobe 可选组件未通过复检：${p.note || '未找到'}`)
+      }
+      skip(IS_WIN ? 'deps\\ffmpeg.exe' : 'deps/ffmpeg')
+      return {
+        status: 'skipped',
+        note: '已存在并通过安装复检',
+        ffmpeg: { ok: true, rc: 0, version: v.version },
+        ffprobe: { ok: p.ok, optional: IS_WIN, rc: p.rc ?? null, ...(p.note ? { note: p.note } : {}) },
+      }
+    }
+    step(`已有 ${exe} 无法通过复检（ffmpeg=${v.ok ? 'ok' : (v.note || v.rc)}，ffprobe=${p.ok ? 'ok' : (p.note || p.rc)}），重新安装`)
+  } else if (!FORCE && !DRY && existsSync(exe) && IS_WIN && !existsSync(probe)) {
+    const v = verifyExecutable(exe, ['-version'])
+    if (v.ok) {
+      skip('deps\\ffmpeg.exe')
+      console.warn('    ! 可选组件 ffprobe 未找到；Windows 上保留 ffmpeg')
+      return {
+        status: 'skipped',
+        note: 'ffmpeg 已存在并通过安装复检；可选组件 ffprobe 未找到',
+        ffmpeg: { ok: true, rc: 0, version: v.version },
+        ffprobe: { ok: false, optional: true, rc: null, note: '未找到' },
+      }
+    }
+    step(`已有 ${exe} 无法通过 -version 检查，重新安装`)
+  }
 
   if (IS_MAC) {
     step('ffmpeg：macOS 请用系统包管理器安装')
     console.log('    brew install ffmpeg')
     console.log(`    装好后 look.mjs 会从 PATH 找到它（也可以自己放到 ${DEPS}/ffmpeg）。`)
-    return
+    if (DRY) return { status: 'guide', note: 'dry-run：macOS 仅提供指引' }
+    const err = new Error('macOS 未安装 ffmpeg：请自行执行 brew install ffmpeg（安装器只给指引，不视为成功）')
+    err.installStatus = 'guide'
+    err.installDetails = {
+      ffmpeg: { ok: false, note: '未安装；macOS 仅提供指引' },
+      ffprobe: { ok: null, optional: true, note: '不适用' },
+    }
+    throw err
   }
-  if (!IS_WIN) return ensureFfmpegLinux(exe, probe)
+  if (!IS_WIN) return await ensureFfmpegLinux(exe, probe)
 
   step('ffmpeg（Windows 静态构建，BtbN GPL）')
+  // B4③：ffprobe 复制失败不能静默吞掉——旧件可能还能跑，但那是残留旧件，不是本次更新成功。
+  let ffprobeCopyError = ''
   const url = GH_PROXY + 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip'
   const zip = join(tmpdir(), 'bili-watch-ffmpeg.zip')
-  try {
-    download(url, zip, 'ffmpeg-master-latest-win64-gpl.zip', 'ffmpeg')
-  } catch (e) {
-    // 80 MB 的 BtbN zip 在 GitHub 直连不稳时大概率断流；给替代路径，别让安装卡死在这
-    console.warn('ffmpeg 下载失败。可选替代路径：')
-    console.log(`  1) 手动下载 ffmpeg.exe 放进 ${DEPS} 后重跑本脚本（会自动跳过）`)
-    console.log('  2) 已有 ffmpeg 时设环境变量 BILI_WATCH_FFMPEG = <ffmpeg.exe 路径>')
-    console.log('  3) 换镜像重试：--mirror cn（走 gh-proxy）')
-    throw new Error(`ffmpeg 未安装（见上面的替代路径）：${e.message}`)
-  }
-  if (DRY) return
   const tmpDir = join(tmpdir(), 'bili-watch-ffmpeg-bin')
   try {
-    rmSync(tmpDir, { recursive: true, force: true })
-  } catch {}
-  mkdirSync(tmpDir, { recursive: true })
-  // Windows 10 1803+ 自带 bsdtar，能解 zip；不额外引第三方解压库（这个包只该有 qrcode 一个依赖）
-  const t = runLogged(tarBin(), ['-xf', zip, '-C', tmpDir])
-  if (t.code !== 0) throw new Error(`解压 ffmpeg.zip 失败：${t.err || t.code}（需要系统自带 tar，Win10 1803+ 有）`)
-  const found = findFirst(tmpDir, 'ffmpeg.exe')
-  if (!found) throw new Error('解压后没找到 ffmpeg.exe')
-  copyFileSync(found, exe)
-  // ffprobe：预留（look.mjs 暂不引用），解压顺手带上
-  const pr = findFirst(tmpDir, 'ffprobe.exe')
-  if (pr) {
     try {
-      copyFileSync(pr, probe)
-    } catch {}
+      await download(url, zip, 'ffmpeg-master-latest-win64-gpl.zip', 'ffmpeg')
+    } catch (e) {
+      console.warn('ffmpeg 下载失败。可选替代路径：')
+      console.log(`  1) 把 ffmpeg.exe 和 ffprobe.exe 放进 ${DEPS} 后重跑（ffmpeg -version 通过后跳过）`)
+      console.log('  2) 已有 ffmpeg 时设环境变量 BILI_WATCH_FFMPEG = <ffmpeg.exe 路径>')
+      console.log('  3) 换镜像重试：--mirror cn（走 gh-proxy）')
+      throw new Error(`ffmpeg 未安装（见上面的替代路径）：${e.message}`, { cause: e })
+    }
+    if (DRY) return
+    try {
+      // 清不掉旧解包目录时直接失败，避免从旧目录捡到 ffmpeg.exe。
+      rmSync(tmpDir, { recursive: true, force: true })
+      mkdirSync(tmpDir)
+      // Windows 10 1803+ 自带 bsdtar，可以解 ZIP。
+      const t = await runLogged(tarBin(), ['-xf', zip, '-C', tmpDir])
+      if (t.code !== 0) {
+        throw new Error(`解压 ffmpeg.zip 失败：${t.err || t.outLog?.trim() || t.code}（需要系统自带 tar，Win10 1803+ 有）`)
+      }
+      const found = findFirst(tmpDir, 'ffmpeg.exe')
+      if (!found) throw new Error('解压后没找到 ffmpeg.exe')
+      copyFileSync(found, exe)
+      // ffprobe 为预留产物。
+      const pr = findFirst(tmpDir, 'ffprobe.exe')
+      if (pr) {
+        try {
+          copyFileSync(pr, probe)
+        } catch (e) {
+          ffprobeCopyError = String(e?.message || e)
+        }
+      }
+    } finally {
+      cleanupFfmpegTemp(tmpDir, { recursive: true })
+    }
+  } finally {
+    if (!DRY) {
+      cleanupFfmpegTemp(zip)
+      // download() 能处理 curl 非零退出；复制 ZIP 等抛错时也要收尾。
+      cleanupFfmpegTemp(`${zip}.part`)
+      writePartState(null)
+    }
   }
-  try {
-    rmSync(tmpDir, { recursive: true, force: true })
-    rmSync(zip, { force: true })
-  } catch {}
   // cp 成功 ≠ 跑得起来。Windows 侧原来直接打 ✓，
   //   而 look.mjs 的 resolveFfmpeg 会真试跑 -version 判定「没装」——脚本说装好了、运行时说没装，
   //   用户看到的就是「装完还是用不了」。与 Linux 分支（下方 ffmpeg 段）对齐，只认 ffmpeg 自己的退出码。
@@ -682,7 +942,21 @@ function ensureFfmpeg() {
     throw new Error('ffmpeg 装上了但跑不起来')
   }
   const ver = v.out.split(/\r?\n/)[0] || '（未打出横幅，但退出码为 0）'
+  const p = existsSync(probe) ? verifyExecutable(probe, ['-version']) : { ok: false, rc: null, note: '未找到' }
+  if (!p.ok) console.warn(`    ! 可选组件 ffprobe 不可用（${p.note || '未找到'}）；Windows 上保留 ffmpeg`)
+  if (ffprobeCopyError) {
+    // 分别说明「更新失败/未覆盖」与「残留旧件可用」：主件 ffmpeg 新装成功照常保留。
+    const why = ffprobeCopyNote(ffprobeCopyError, p.ok)
+    console.warn(`    ! ${why}`)
+    log(why)
+  }
   console.log(`    ✓ ${exe}（${ver}）`)
+  return {
+    status: 'ok',
+    note: '已下载并通过安装复检',
+    ffmpeg: { ok: true, rc: 0, version: cleanResultText(ver, 200) },
+    ffprobe: { ok: p.ok, optional: true, rc: p.rc ?? null, ...(p.note ? { note: p.note } : {}) },
+  }
 }
 
 /** 在 dir 下递归找第一个文件名等于 name 的文件（限 3 层，够用且不会扫爆临时目录）。 */
@@ -713,7 +987,7 @@ function findFirst(dir, name, depth = 0) {
  *   两条硬要求：解压前必须预校验（镜像/代理返回 HTML 错误页时 curl 可能照样 exit 0），
  *   校验失败要说清「拿到了什么」。
  */
-function ensureFfmpegLinux(exe, probe) {
+async function ensureFfmpegLinux(exe, probe) {
   const arch = process.arch === 'x64' ? 'amd64' : process.arch === 'arm64' ? 'arm64' : ''
   if (!arch) {
     console.error(`✗ 静态包只提供 amd64 / arm64，本机是 ${process.arch}`)
@@ -721,75 +995,65 @@ function ensureFfmpegLinux(exe, probe) {
     throw new Error('ffmpeg 未安装（架构不在静态包覆盖范围）')
   }
   const url = process.env.BILI_WATCH_FFMPEG_URL || `https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-${arch}-static.tar.xz`
-  step(`ffmpeg（静态包，约 40 MB）：${url}`)
-  const tmp = join(tmpdir(), `bili-watch-ffmpeg-${process.pid}`)
-  try {
-    rmSync(tmp, { recursive: true, force: true })
-  } catch {}
-  mkdirSync(tmp, { recursive: true })
+  // URL 可能带短期签名/token 查询参数：终端与错误文本只显示脱敏后的版本，请求本身仍用原值。
+  const urlSafe = sanitizeLogLine(url)
+  step(`ffmpeg（静态包，约 40 MB）：${urlSafe}`)
+  const prefix = join(tmpdir(), `bili-watch-ffmpeg-${process.pid}`)
+  if (DRY) return await download(url, join(prefix, 'ffmpeg.tar.xz'), 'ffmpeg 静态包', 'ffmpeg')
+  const tmp = mkdtempSync(`${prefix}-`)
   const tgz = join(tmp, 'ffmpeg.tar.xz')
   try {
-    download(url, tgz, 'ffmpeg 静态包', 'ffmpeg')
-  } catch {
-    console.error(`✗ 下载 ffmpeg 失败：${url}`)
-    console.error(`  离线/被墙可换源：BILI_WATCH_FFMPEG_URL=<镜像地址> node scripts/fetch-deps.mjs ffmpeg`)
-    console.error('  或直接用系统包管理器：sudo apt install ffmpeg（Debian/Ubuntu）')
-    throw new Error('ffmpeg 未安装（下载失败）')
-  }
-  if (DRY) return
-  // tar -t 预校验：区分「归档本身不对（HTML / 截断）」和「本机 tar 解不了 xz」两种失败
-  //
-  //   2026-11-02（合一）：原来这里写的是裸 `'tar'`，与上面 ZIP 分支的 `tarBin()` 不一致 ——
-  //   Windows 上裸 `tar` 走 PATH 命中 Git Bash 的 **GNU tar**（它把 `C:\` 当远程主机，
-  //   报 `tar: Cannot connect to C: resolve failed`），于是「归档坏了」和「本机 tar 不行」
-  //   混成同一个失败，用户被指去装 xz-utils 而真因不在这里。统一用 tarBin()。
-  const list = run(tarBin(), ['-tJf', tgz])
-  if (list.code !== 0 || !list.out) {
-    const e = list.err || ''
-    if (/xz.*not found|Cannot exec|xz: /i.test(e)) {
-      console.error('✗ 本机 tar 解不了 .tar.xz（缺 xz 解压器），不是下载的问题')
-      console.error('  先装：sudo apt install xz-utils（Debian/Ubuntu） / sudo dnf install xz（Fedora）')
-    } else {
-      console.error('✗ 下载到的不是有效的 .tar.xz（xz 解不开或不是 tar 归档）。前 200 字节：')
-      try {
-        console.error(readFileSync(tgz).subarray(0, 200).toString('utf8').replace(/[^\x20-\x7e\n]/g, '.'))
-      } catch {}
+    try {
+      await download(url, tgz, 'ffmpeg 静态包', 'ffmpeg')
+    } catch (e) {
+      console.error(`✗ 下载 ffmpeg 失败：${urlSafe}`)
+      console.error('  离线/被墙可换源：BILI_WATCH_FFMPEG_URL=<镜像地址> node scripts/fetch-deps.mjs ffmpeg')
+      console.error('  或直接用系统包管理器：sudo apt install ffmpeg（Debian/Ubuntu）')
+      throw new Error(`ffmpeg 未安装（下载失败）：${e.message}`, { cause: e })
     }
-    try {
-      rmSync(tmp, { recursive: true, force: true })
-    } catch {}
-    throw new Error('ffmpeg 未安装（归档校验失败）')
+
+    // tar -t 预校验：区分「归档本身不对（HTML / 截断）」和「本机 tar 解不了 xz」两种失败
+    //
+    //   2026-11-02（合一）：原来这里写的是裸 `'tar'`，与上面 ZIP 分支的 `tarBin()` 不一致 ——
+    //   Windows 上裸 `tar` 走 PATH 命中 Git Bash 的 **GNU tar**（它把 `C:\` 当远程主机，
+    //   报 `tar: Cannot connect to C: resolve failed`），于是「归档坏了」和「本机 tar 不行」
+    //   混成同一个失败，用户被指去装 xz-utils 而真因不在这里。统一用 tarBin()。
+    const list = run(tarBin(), ['-tJf', tgz])
+    if (list.code !== 0 || !list.out) {
+      const e = list.err || ''
+      if (/xz.*not found|Cannot exec|xz: /i.test(e)) {
+        console.error('✗ 本机 tar 解不了 .tar.xz（缺 xz 解压器），不是下载的问题')
+        console.error('  先装：sudo apt install xz-utils（Debian/Ubuntu） / sudo dnf install xz（Fedora）')
+      } else {
+        console.error('✗ 下载到的不是有效的 .tar.xz（xz 解不开或不是 tar 归档）。前 200 字节：')
+        try {
+          console.error(readFileSync(tgz).subarray(0, 200).toString('utf8').replace(/[^\x20-\x7e\n]/g, '.'))
+        } catch {}
+      }
+      throw new Error('ffmpeg 未安装（归档校验失败）')
+    }
+    const missing = ['ffmpeg', 'ffprobe'].filter((n) => !new RegExp(`(^|/)${n}$`, 'm').test(list.out))
+    if (missing.length) {
+      console.error(`✗ 归档里没有 ${missing.join(' ')}（下到的可能不是官方静态包）。归档前 10 项：`)
+      console.error(list.out.split(/\r?\n/).slice(0, 10).join('\n'))
+      throw new Error('ffmpeg 未安装（归档结构不对）')
+    }
+    const x = await runLogged(tarBin(), ['-xJf', tgz, '-C', tmp])
+    if (x.code !== 0) {
+      throw new Error(`解压失败（磁盘满？）：${x.err || x.outLog?.trim() || x.code}`)
+    }
+    const src = dirname(findFirst(tmp, 'ffmpeg') || '')
+    if (!src || src === '.') {
+      throw new Error('解压后没找到 ffmpeg 可执行文件（归档结构变了？）')
+    }
+    copyFileSync(join(src, 'ffmpeg'), exe)
+    copyFileSync(join(src, 'ffprobe'), probe)
+    chmodSync(exe, 0o755)
+    chmodSync(probe, 0o755)
+  } finally {
+    cleanupFfmpegTemp(tmp, { recursive: true })
+    writePartState(null)
   }
-  const missing = ['ffmpeg', 'ffprobe'].filter((n) => !new RegExp(`(^|/)${n}$`, 'm').test(list.out))
-  if (missing.length) {
-    console.error(`✗ 归档里没有 ${missing.join(' ')}（下到的可能不是官方静态包）。归档前 10 项：`)
-    console.error(list.out.split(/\r?\n/).slice(0, 10).join('\n'))
-    try {
-      rmSync(tmp, { recursive: true, force: true })
-    } catch {}
-    throw new Error('ffmpeg 未安装（归档结构不对）')
-  }
-  const x = runLogged(tarBin(), ['-xJf', tgz, '-C', tmp])
-  if (x.code !== 0) {
-    try {
-      rmSync(tmp, { recursive: true, force: true })
-    } catch {}
-    throw new Error(`解压失败（磁盘满？）：${x.err || x.code}`)
-  }
-  const src = dirname(findFirst(tmp, 'ffmpeg') || '')
-  if (!src || src === '.') {
-    try {
-      rmSync(tmp, { recursive: true, force: true })
-    } catch {}
-    throw new Error('解压后没找到 ffmpeg 可执行文件（归档结构变了？）')
-  }
-  copyFileSync(join(src, 'ffmpeg'), exe)
-  copyFileSync(join(src, 'ffprobe'), probe)
-  chmodSync(exe, 0o755)
-  chmodSync(probe, 0o755)
-  try {
-    rmSync(tmp, { recursive: true, force: true })
-  } catch {}
   // E1-01 同族：脚本说「成功」必须由产物证明，不能由 cp 的退出码推导。
   //   被安全策略拦、架构不对、解出半截文件时，文件在、跑不起来——这时打 ✓，运行时
   //   （look.mjs 的 resolveFfmpeg 会真试跑 -version）判定「没装」，两边又对不上。
@@ -802,20 +1066,45 @@ function ensureFfmpegLinux(exe, probe) {
     throw new Error('ffmpeg 装上了但跑不起来')
   }
   const ver = v.out.split(/\r?\n/)[0] || '（未打出横幅，但退出码为 0）'
+  const p = verifyExecutable(probe, ['-version'])
+  if (!p.ok) {
+    console.error(`✗ ffmpeg 已放到 ${exe}，但 ffprobe 不可用（${p.note || (p.rc !== null ? `rc=${p.rc}` : '未找到')}）`)
+    throw new Error('ffmpeg/ffprobe 装上了但跑不起来')
+  }
   console.log(`    ✓ ${exe}（${ver}）`)
+  return {
+    status: 'ok',
+    note: '已下载并通过安装复检',
+    ffmpeg: { ok: true, rc: 0, version: cleanResultText(ver, 200) },
+    ffprobe: { ok: true, optional: false, rc: 0, version: p.version },
+  }
 }
 
 // ── yt-dlp ─────────────────────────────────────────────────────
-function ensureYtdlp() {
+async function ensureYtdlp() {
   const exe = join(DEPS, IS_WIN ? 'yt-dlp.exe' : 'yt-dlp')
-  if (existsSync(exe) && !FORCE) return skip(IS_WIN ? 'deps\\yt-dlp.exe' : 'deps/yt-dlp')
+  if (existsSync(exe) && !FORCE) {
+    if (DRY) return skip(IS_WIN ? 'deps\\yt-dlp.exe' : 'deps/yt-dlp')
+    const v = verifyExecutable(exe, ['--version'])
+    if (v.ok) {
+      skip(IS_WIN ? 'deps\\yt-dlp.exe' : 'deps/yt-dlp')
+      return { status: 'skipped', note: '已存在并通过 --version 复检', ytdlp: { ok: true, rc: 0, version: v.version } }
+    }
+    step(`已有 ${exe} 无法通过 --version 复检（${v.note || v.rc}），重新下载`)
+  }
   step(IS_WIN ? 'yt-dlp.exe' : 'yt-dlp')
   const base = IS_MAC ? 'yt-dlp_macos' : IS_WIN ? 'yt-dlp.exe' : 'yt-dlp'
   const url = `${GH_PROXY}https://github.com/yt-dlp/yt-dlp/releases/latest/download/${base}`
-  download(url, exe, base, 'ytdlp')
-  if (DRY) return
+  await download(url, exe, base, 'ytdlp')
+  if (DRY) return { status: 'skipped', note: 'dry-run：未执行安装复检' }
   if (!IS_WIN) chmodSync(exe, 0o755)
+  const v = verifyExecutable(exe, ['--version'])
+  if (!v.ok) {
+    console.error(`✗ yt-dlp 已放到 ${exe}，但 --version 跑不起来（${v.note || v.rc}）`)
+    throw new Error('yt-dlp 装上了但跑不起来')
+  }
   console.log(`    ✓ ${exe}`)
+  return { status: 'ok', note: '已下载并通过 --version 复检', ytdlp: { ok: true, rc: 0, version: v.version } }
 }
 
 // ── Python 选择（G-02，2026-10-29）─────────────────────────────
@@ -905,9 +1194,6 @@ function pyPlan() {
 }
 
 // ── venv ───────────────────────────────────────────────────────
-function venvPy(venv) {
-  return IS_WIN ? join(venv, 'Scripts', 'python.exe') : join(venv, 'bin', 'python')
-}
 /**
  * 半成品 venv 不用递归批量删——会撞上用户的删除守卫（issue #3）。改成改名留档。
  * M-03（2026-10-29）：以前只改名不清理，反复失败会攒出好几个 xxx.old-*（每个 1–2 GB）。
@@ -950,7 +1236,7 @@ function moveSemiVenv(venv) {
   }
 }
 /** pip 镜像失败自动回退官方 PyPI（issue #3：镜像同步可能晚于 PyPI）。uv 走 `uv pip`，不认 --proxy 参数。 */
-function pipInstall(py, args) {
+async function pipInstall(py, args) {
   const plan = pyPlan()
   const proxyArgs = PROXY && plan.mode !== 'uv' ? ['--proxy', PROXY] : []
   if (plan.mode === 'uv') {
@@ -959,20 +1245,20 @@ function pipInstall(py, args) {
     //   （uv pip install install rapidocr-onnxruntime → No solution found）。
     const rest = args.slice(1)
     log(`uv pip install ${rest.join(' ')}（--python ${py}）`)
-    let r = runLogged(plan.uv, ['pip', 'install', '--python', py, ...rest, '--index-url', PY_INDEX])
+    let r = await runLogged(plan.uv, ['pip', 'install', '--python', py, ...rest, '--index-url', PY_INDEX])
     if (r.code === 0) return r
     if (PY_INDEX === 'https://pypi.org/simple') return r
     console.log(`    ! 镜像装不上（${PY_INDEX}），改走官方 PyPI 重试`)
     log(`uv pip 镜像失败（${PY_INDEX}），改走官方 PyPI`)
-    return runLogged(plan.uv, ['pip', 'install', '--python', py, ...rest, '--index-url', 'https://pypi.org/simple'])
+    return await runLogged(plan.uv, ['pip', 'install', '--python', py, ...rest, '--index-url', 'https://pypi.org/simple'])
   }
   log(`pip install ${args.join(' ')}（${py}）`)
-  let r = runLogged(py, ['-m', 'pip', ...args, ...proxyArgs, '-i', PY_INDEX], { timeout: 0 })
+  let r = await runLogged(py, ['-m', 'pip', ...args, ...proxyArgs, '-i', PY_INDEX], { timeout: 0 })
   if (r.code === 0) return r
   if (PY_INDEX === 'https://pypi.org/simple') return r
   console.log(`    ! 镜像装不上（${PY_INDEX}），改走官方 PyPI 重试`)
   log(`pip 镜像失败（${PY_INDEX}），改走官方 PyPI`)
-  return runLogged(py, ['-m', 'pip', ...args, ...proxyArgs, '-i', 'https://pypi.org/simple'], { timeout: 0 })
+  return await runLogged(py, ['-m', 'pip', ...args, ...proxyArgs, '-i', 'https://pypi.org/simple'], { timeout: 0 })
 }
 
 /**
@@ -981,12 +1267,12 @@ function pipInstall(py, args) {
  *   先按常规建（有 ensurepip 的系统走原路，不多一次网络请求）；失败再 --without-pip + get-pip.py。
  *   引导也失败时**不留半成品 venv**，并直接说清该手工装什么。
  */
-function bootstrapPip(py) {
+async function bootstrapPip(py) {
   if (run(py, ['-m', 'pip', '--version']).code === 0) return true
   if (run(py, ['-m', 'ensurepip', '--upgrade']).code === 0 && run(py, ['-m', 'pip', '--version']).code === 0) return true
   const gp = join(DEPS, '.get-pip.py')
   try {
-    download('https://bootstrap.pypa.io/get-pip.py', gp, 'get-pip.py')
+    await download('https://bootstrap.pypa.io/get-pip.py', gp, 'get-pip.py')
   } catch {
     console.error('✗ 取不到 get-pip.py（离线/被墙，或 deps 不可写），而本机 python3 没有 ensurepip，装不上 pip')
     console.error('  手工装好后重跑本脚本：')
@@ -1009,7 +1295,7 @@ function bootstrapPip(py) {
 }
 
 /** 建 venv 并返回里面的 python；uv 失败自动回退系统 Python。 */
-function newVenv(venv) {
+async function newVenv(venv) {
   // 夹具沙箱只桩 run、没桩 runLogged；从 globalThis 取回真执行器（真机）或退化到 run（沙箱），
   //   这样调用点字面仍是 runLogged，判据仍验「真用 plan.exe」。
   const runLogged = globalThis.__dshRunLogged || run
@@ -1017,8 +1303,8 @@ function newVenv(venv) {
   if (plan.mode === 'uv') {
     console.log(`    建 venv：uv venv --python ${plan.version} "${venv}"`)
     log(`uv venv --python ${plan.version} ${venv}`)
-    const r = runLogged(plan.uv, ['venv', '--python', plan.version, venv], { timeout: 0 })
-    const py = venvPy(venv)
+    const r = await runLogged(plan.uv, ['venv', '--python', plan.version, venv], { timeout: 0 })
+    const py = pythonExecutable(venv, { win: IS_WIN })
     if (r.code === 0 && existsSync(py)) return py
     console.log(`    ! uv 建 venv 失败（退出码 ${r.code}），回退系统 Python`)
     log(`uv venv 失败（退出码 ${r.code}），回退系统 Python`)
@@ -1032,7 +1318,7 @@ function newVenv(venv) {
   const sys = plan.exe || systemPython()
   console.log(`    建 venv："${sys}" -m venv "${venv}"`)
   log(`python -m venv ${venv}（${sys}）`)
-  let r = runLogged(sys, ['-m', 'venv', venv], { timeout: 0 })
+  let r = await runLogged(sys, ['-m', 'venv', venv], { timeout: 0 })
   if (r.code !== 0) {
     // issue #6 坑 3：没有 ensurepip 的发行版走 --without-pip + get-pip 引导
     try {
@@ -1040,15 +1326,15 @@ function newVenv(venv) {
     } catch {}
     console.log('    python -m venv 失败，改用 --without-pip + get-pip 引导')
     if (r.err) console.log(r.err.split(/\r?\n/).slice(-3).map((l) => `    ${l}`).join('\n'))
-    r = runLogged(sys, ['-m', 'venv', '--without-pip', venv], { timeout: 0 })
+    r = await runLogged(sys, ['-m', 'venv', '--without-pip', venv], { timeout: 0 })
     if (r.code !== 0) {
       try {
         rmSync(venv, { recursive: true, force: true })
       } catch {}
       throw new Error('连 --without-pip 也建不起来。先装 venv 支持：Debian/Ubuntu: sudo apt install python3-venv')
     }
-    const py = venvPy(venv)
-    if (!bootstrapPip(py)) {
+    const py = pythonExecutable(venv, { win: IS_WIN })
+    if (!(await bootstrapPip(py))) {
       try {
         rmSync(venv, { recursive: true, force: true })
       } catch {}
@@ -1056,7 +1342,7 @@ function newVenv(venv) {
     }
     return py
   }
-  const py = venvPy(venv)
+  const py = pythonExecutable(venv, { win: IS_WIN })
   if (!existsSync(py)) throw new Error('创建 venv 失败（找不到 venv 里的 python）')
   return py
 }
@@ -1071,14 +1357,24 @@ function newVenv(venv) {
  *   用户看到的是「转写失败」，与「依赖没装上」隔了一层。
  *   —— 这段以前只有 .sh 有，.ps1 只在入口验。合并后两个平台都验。
  */
-function ensureVenv(venv, mod, pkgs) {
-  const py = venvPy(venv)
+async function ensureVenv(venv, mod, pkgs, opts = {}) {
+  const py = pythonExecutable(venv, { win: IS_WIN })
+  const leaf = venv.split(sep).pop()
   if (existsSync(py) && !FORCE) {
-    if (run(py, ['-c', `import ${mod}`]).code === 0) return skip(venv.replace(ROOT + sep, ''))
-    console.log(`    venv 存在但 ${mod} 不可用，重建`)
-    moveSemiVenv(venv)
+    const probeCode = opts.probeCode || `import ${mod}`
+    const ready = opts.ready ? opts.ready() : true
+    if (ready && run(py, ['-B', '-c', probeCode]).code === 0) {
+      skip(venv.replace(ROOT + sep, ''))
+      return { status: 'skipped', note: opts.skipNote || `${leaf} 已存在且 import ${mod} 通过` }
+    }
+    if (DRY) {
+      console.log(`    [dry-run] venv 存在但 ${opts.unusableLabel || mod} 不可用；将改名留档并重建`)
+    } else {
+      console.log(`    venv 存在但 ${opts.unusableLabel || mod} 不可用，重建`)
+      moveSemiVenv(venv)
+    }
   }
-  step(`${venv.split(sep).pop()}：venv + ${pkgs.join(' ')}`)
+  step(`${leaf}：venv + ${pkgs.join(' ')}`)
   if (DRY) {
     const plan = pyPlan()
     console.log(`    [dry-run] Python：${plan.desc}`)
@@ -1089,21 +1385,21 @@ function ensureVenv(venv, mod, pkgs) {
       console.log(`    [dry-run] "${plan.exe}" -m venv "${venv}"`)
       console.log(`    [dry-run] "${py}" -m pip install ${pkgs.map((p) => `"${p}"`).join(' ')} -i ${PY_INDEX}`)
     }
-    return
+    return { status: 'ok', note: 'dry-run：未执行安装复检' }
   }
-  const real = newVenv(venv)
+  const real = await newVenv(venv)
   if (pyPlan().mode !== 'uv') {
     // uv 建的 venv 里没有 pip（也不需要），非 uv 路径照旧先升 pip
-    if (!bootstrapPip(real)) throw new Error('venv 里没有 pip 也引导不上（见上面提示）')
-    pipInstall(real, ['install', '--upgrade', 'pip'])
+    if (!(await bootstrapPip(real))) throw new Error('venv 里没有 pip 也引导不上（见上面提示）')
+    await pipInstall(real, ['install', '--upgrade', 'pip'])
   }
-  const r = pipInstall(real, ['install', ...pkgs])
+  const r = await pipInstall(real, ['install', ...pkgs])
   if (r.code !== 0) {
     moveSemiVenv(venv)
     // 原来只报「安装 X 失败」，pip 的真实报错被丢掉。
     //   这条路径上最常见的三种原因（连不上索引站 / 系统代理没进环境变量 / Python 版本
     //   不满足 requires-python）全都要读 stderr 才能分辨，不给就等于让用户干猜。
-    // 0.4.14 件2-B：流式落盘后 r.out/r.err 为空，末 N 行改从 download.out.log 的本次增量取。
+    // A 批第 2 段：子进程输出只进已脱敏的 download.out.log 本次增量；err 只承载启动/超时错误。
     //   pipInstall 镜像失败会 fallback 再跑一次，两次写同一文件 —— runLogged 记的偏移量保证
     //   这里读到的只是最后一次调用的增量，不会把上一次的历史输出当成这次的报错。
     const tail = (r.err || r.out || r.outLog || '')
@@ -1116,21 +1412,42 @@ function ensureVenv(venv, mod, pkgs) {
     console.error(`    半成品 venv 已改名留档，排查好重跑即可重试。常见原因：连不上 ${PY_INDEX} / 系统代理没设进环境变量 / Python 版本不满足包的 requires-python。`)
     throw new Error(`安装 ${pkgs.join(' ')} 失败（rc=${r.code}，pip 输出见上）`)
   }
-  if (run(real, ['-c', `import ${mod}`]).code !== 0) {
+  if (run(real, ['-B', '-c', `import ${mod}`]).code !== 0) {
     moveSemiVenv(venv)
     console.error(`✗ ${pkgs.join(' ')} 装完了但 import ${mod} 仍然失败（pip 返回 0 不算装成）—— 半成品 venv 已改名，重跑即可重试`)
     console.error(`    排查："${real}" -c "import ${mod}" 看真实报错；或确认 Python 版本满足包的 requires-python`)
     throw new Error(`${mod} 装了但 import 失败`)
   }
   console.log(`    ✓ ${real}`)
+  return { status: 'ok', note: '已安装并通过 import 复检' }
 }
 
 // ── CUDA 运行库（第十条，2026-10-29）────────────────────────────
 // 装三个 wheel：cuBLAS + cuDNN + nvrtc（ctranslate2 在部分版本上会去要 nvrtc）。
 // 装完必须真试一次 DLL——pip 装成功不代表能加载（缺 VC++ Redist 时 pip 也成功、import 才崩）。
-function installCudaLibs(py = '') {
-  const asrPy = py || venvPy(join(DEPS, '.venv-asr'))
-  step(`GPU 运行库（cuBLAS + cuDNN + nvrtc，约 ${IS_WIN ? '1.4' : '2.2'} GB）`)
+const CUDA_WHEELS = [
+  ['cuBLAS', 'nvidia-cublas-cu12'],
+  ['cuDNN', 'nvidia-cudnn-cu12'],
+  ['nvrtc', 'nvidia-cuda-nvrtc-cu12'],
+]
+const CUDA_PACKAGES = CUDA_WHEELS.map(([, pkg]) => pkg)
+const CUDA_LABEL = CUDA_WHEELS.map(([name]) => name).join(' + ') + '，约 ' + (IS_WIN ? '1.4' : '2.2') + ' GB'
+
+// Platform eligibility is checked by the caller. An explicit yes also applies to all.
+function asrGpuPolicy() {
+  if (GPU === 'yes') return 'install'
+  if (GPU === 'no') return 'disabled'
+  if (IN_ALL) return 'all'
+  return process.stdin.isTTY ? 'ask' : 'headless'
+}
+
+async function installCudaLibs(py = '') {
+  if (!cudaRuntimeSupported()) {
+    throw new Error('不适用：macOS 不支持本插件的 CUDA 运行库安装途径（仅 Windows / Linux 支持）；ASR 使用 CPU，其他依赖不受影响')
+  }
+  const plan = pythonInstallPlan()
+  const asrPy = py || plan.install.asrPython
+  step(`GPU 运行库（${CUDA_LABEL}）`)
   if (!existsSync(asrPy)) {
     // 2026-11-02（合一）：旧 .sh 这里是 exit 1 + 指路，我第一版写成「打印一行就 return」——
     //   那是 rc=0，「没做成却报成功」，比死按钮更隐蔽（用户看到退出码 0 以为装好了）。
@@ -1138,21 +1455,27 @@ function installCudaLibs(py = '') {
     throw new Error(`还没装 ASR 环境（${asrPy} 不存在）—— GPU 运行库要装进 .venv-asr，先跑 node scripts/fetch-deps.mjs asr`)
   }
   if (DRY) {
-    console.log(`    [dry-run] "${asrPy}" -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12 nvidia-cuda-nvrtc-cu12 -i ${PY_INDEX}`)
-    return
+    console.log(`    [dry-run] "${asrPy}" -m pip install ${CUDA_PACKAGES.join(' ')} -i ${PY_INDEX}`)
+    return { status: 'ok', note: 'dry-run：未执行安装复检' }
   }
-  pipInstall(asrPy, ['install', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12', 'nvidia-cuda-nvrtc-cu12'])
+  await pipInstall(asrPy, ['install', ...CUDA_PACKAGES])
   // 与面板 /status 的 ok 判据同一口径：不看 pip 包名，真加载一次 DLL。
-  const probe = join(DEPS, '_bili-asr.py')
+  const probe = plan.asr.script.selected
   if (!existsSync(probe)) {
     console.log(`    ! 找不到 ${probe}，没法自检运行库。ASR 转写时会自己加载，跑一次就知道`)
-    return
+    return { status: 'ok', note: 'GPU 运行库已安装；未找到自检脚本，加载状态未证实', probe: { ok: null, note: '未找到自检脚本' } }
   }
   const r = run(asrPy, [probe, '--probe-gpu'])
   if (r.code === 0) {
     console.log(`    ✓ ${IS_WIN ? 'cublas64_12.dll' : 'libcublas.so.12'} 能加载：ASR 会走 GPU（显存不足自动回落 CPU）`)
+    return { status: 'ok', note: 'GPU 运行库已安装并加载通过', probe: { ok: true, rc: 0 } }
   } else {
     console.log('    ! 运行库装了但探测没通过（缺驱动 / 卡不可见 / CUDA 版本不匹配）；ASR 继续用 CPU，功能不受影响')
+    return {
+      status: 'ok',
+      note: 'GPU 运行库已安装，但加载探测未通过（ASR 继续用 CPU）',
+      probe: { ok: false, rc: r.code, note: cleanResultText(r.err || `退出码 ${r.code}`, 200) },
+    }
   }
 }
 
@@ -1177,49 +1500,59 @@ function probeNvidia() {
 
 // ── ASR ────────────────────────────────────────────────────────
 async function ensureAsr() {
-  const venv = join(DEPS, '.venv-asr')
-  const py = venvPy(venv)
-  if (existsSync(py) && !FORCE) {
-    // 半成品陷阱：venv 建好、pip 装包失败时目录仍在，只看 python 会永远跳过
-    if (run(py, ['-c', 'import faster_whisper']).code === 0) return skip(IS_WIN ? 'deps\\.venv-asr' : 'deps/.venv-asr')
-    console.log('    venv 存在但 faster_whisper 不可用，重建')
-    moveSemiVenv(venv)
+  const plan = pythonInstallPlan()
+  const venv = plan.install.asrVenv
+  const py = plan.install.asrPython
+  const script = plan.install.asrScript
+  if (!DRY && !existsSync(script)) {
+    const src = join(ROOT, 'deps', '_bili-asr.py')
+    if (!existsSync(src)) throw new Error(`缺少 ${script}，且插件包内没有可复制的 deps/_bili-asr.py`)
+    mkdirSync(dirname(script), { recursive: true })
+    copyFileSync(src, script)
+    console.log(`    ✓ _bili-asr.py -> ${script}`)
+  } else if (DRY && !existsSync(script)) {
+    console.log(`    [dry-run] 会从插件 deps/_bili-asr.py 复制到 ${script}`)
   }
-  step('ASR 环境（.venv-asr + faster-whisper==1.2.1）')
-  ensureVenv(venv, 'faster_whisper', ['faster-whisper==1.2.1', 'av==15.1.0', 'ctranslate2==4.8.3'])
+  const vr = await ensureVenv(venv, 'faster_whisper', ['faster-whisper==1.2.1', 'av==15.1.0', 'ctranslate2==4.8.3'], {
+    probeCode: ASR_IMPORT_CODE,
+    ready: () => existsSync(script),
+    skipNote: 'ASR 环境（含脚本）已存在且 import faster_whisper 通过',
+    unusableLabel: 'faster_whisper 或 _bili-asr.py',
+  })
+  if (!DRY && !existsSync(script)) throw new Error(`ASR 脚本缺失：${script}（安装后复检失败）`)
+  const baseStatus = vr?.status === 'skipped' ? 'skipped' : 'ok'
+  if (!cudaRuntimeSupported()) {
+    console.log('    不装 GPU 运行库：macOS 不支持本插件的 CUDA 运行库安装途径（ASR 走 CPU，其他依赖不受影响）')
+    return { status: baseStatus, note: 'ASR 环境可用（不安装 GPU 运行库）' }
+  }
+  const policy = asrGpuPolicy()
+  const skipReason = { disabled: '--gpu no', all: 'all 的默认 ask 策略', headless: '非交互环境的 ask 策略' }[policy]
   if (DRY) {
-    console.log('    [dry-run] 检测到 NVIDIA 显卡时会问一句「装 GPU 运行库吗（约 1.4 GB）」，选是才装 nvidia-cublas-cu12 / nvidia-cudnn-cu12（非交互或 --gpu no 则跳过）')
-    return
+    const action = policy === 'install' ? 'NVIDIA 硬件符合驱动和显存条件时直接安装，不询问'
+      : policy === 'ask' ? 'NVIDIA 硬件符合驱动和显存条件时询问，同意才安装'
+        : `${skipReason}：跳过安装，不询问`
+    console.log(`    [dry-run] GPU 运行库（${CUDA_LABEL}）：${action}`)
+    return { status: baseStatus, note: 'dry-run：未执行安装复检' }
   }
-  // issue #3 第 4 条：不装 CUDA 12 的 cuBLAS + cuDNN 时，--device auto 能探到 GPU、模型也能加载，
-  //   但一转写就报 Library cublas64_12.dll is not found。有 N 卡就顺手装上（pip 包，不用装整套 toolkit）。
+  // Preserve the existing hardware diagnostic even for a policy that skips installation.
   const nv = probeNvidia()
-  if (!nv.ok) console.log(`    不装 GPU 运行库：${nv.why}`)
-  let wantGpu = false
-  if (nv.ok) {
-    if (GPU === 'yes') wantGpu = true
-    else if (GPU === 'no') wantGpu = false
-    else if (IN_ALL) {
-      // 第十条：all 不问、不装（要装请 --target cuda / --gpu yes）
-      console.log('    (all) 跳过 GPU 运行库（约 1.4 GB）；要装请单独跑 cuda')
-    } else if (!process.stdin.isTTY) {
-      // 无人值守（面板拉起）时不要卡在提问上，按「不装」处理
-      console.log('    检测到 NVIDIA 显卡；非交互环境跳过 GPU 运行库（要装请传 --gpu yes）')
-    } else {
-      console.log('    检测到 NVIDIA 显卡。要不要装 CUDA 运行库（cuBLAS + cuDNN，约 1.4 GB）？')
+  if (!nv.ok) {
+    console.log(`    不装 GPU 运行库：${nv.why}；ASR 走 CPU`)
+  } else {
+    let install = policy === 'install'
+    if (policy === 'ask') {
+      console.log(`    检测到 NVIDIA 显卡。要不要装 CUDA 运行库（${CUDA_LABEL}）？`)
       console.log('      装了：ASR 用 GPU 转写，比 CPU 约快 2 倍；不装：ASR 走 CPU，功能一样但慢些。')
-      const ans = (await ask('    装 GPU 运行库？[y/N] ')).trim()
-      wantGpu = /^(y|yes|是)$/i.test(ans)
+      install = /^(y|yes|是)$/i.test((await ask('    装 GPU 运行库？[y/N] ')).trim())
+    }
+    if (install) {
+      console.log(`    检测到 NVIDIA 显卡，补装 CUDA 12 运行库（${CUDA_LABEL}）…`)
+      await installCudaLibs(py)
+    } else {
+      console.log(`    ${skipReason || '按你的选择'}：跳过 GPU 运行库，ASR 走 CPU`)
     }
   }
-  if (wantGpu) {
-    console.log('    检测到 NVIDIA 显卡，补装 CUDA 12 运行库（cuBLAS + cuDNN，约 1.4 GB）…')
-    installCudaLibs(venvPy(venv))
-  } else if (nv.ok) {
-    console.log('    按你的选择不装 GPU 运行库，ASR 走 CPU')
-  } else {
-    console.log('    未检测到 NVIDIA 显卡，跳过 GPU 运行库（ASR 用 CPU）')
-  }
+  return { status: baseStatus, note: 'ASR 环境已复检通过' }
 }
 /** 问一句、读一行（只在 --gpu ask 且真在终端里时用；面板拉起时 isTTY 为假，走不到这里）。 */
 function ask(prompt) {
@@ -1233,36 +1566,47 @@ function ask(prompt) {
 }
 
 // ── OCR ────────────────────────────────────────────────────────
-function ensureOcr() {
-  const venv = join(DEPS, '.venv-ocr')
-  const py = venvPy(venv)
-  if (existsSync(py) && !FORCE) {
-    if (run(py, ['-c', 'import rapidocr_onnxruntime']).code === 0) return skip(IS_WIN ? 'deps\\.venv-ocr' : 'deps/.venv-ocr')
-    console.log('    venv 存在但 rapidocr_onnxruntime 不可用，重建')
-    moveSemiVenv(venv)
-  }
-  step('OCR 环境（.venv-ocr + rapidocr-onnxruntime==1.2.3）')
-  ensureVenv(venv, 'rapidocr_onnxruntime', ['rapidocr-onnxruntime==1.2.3'])
+async function ensureOcr() {
+  const plan = pythonInstallPlan()
+  const venv = plan.install.ocrVenv
+  const script = plan.ocr.script.selected
+  if (!DRY && !existsSync(script)) throw new Error(`OCR 脚本缺失：${script}（插件安装不完整，请重新安装插件）`)
+  const vr = await ensureVenv(venv, 'rapidocr_onnxruntime', ['rapidocr-onnxruntime==1.2.3'], {
+    probeCode: OCR_IMPORT_CODE,
+    ready: () => existsSync(script),
+    skipNote: 'OCR 环境已存在且 import 通过',
+    unusableLabel: 'OCR 导入',
+  })
+  if (!DRY && !existsSync(script)) throw new Error(`OCR 脚本缺失：${script}（安装后复检失败）`)
+  return { status: vr?.status === 'skipped' ? 'skipped' : 'ok', note: 'OCR 环境已复检通过' }
 }
 
 // ── 模型 ───────────────────────────────────────────────────────
-function ensureModel() {
+async function ensureModel() {
   // 夹具沙箱只桩 run、没桩 runLogged；从 globalThis 取回真执行器（真机）或退化到 run（沙箱），
   //   C176 仍能靠 RUN 日志验 --force 与干跑。
   const runLogged = globalThis.__dshRunLogged || run
-  const asrPy = venvPy(join(DEPS, '.venv-asr'))
-  const hfHome = join(DEPS, '.hf-home')
+  const plan = pythonInstallPlan()
+  const asrPy = plan.install.asrPython
+  const hfHome = plan.install.modelHome
   // 0.4.15 T3：目录在 ≠ 快照完整。inspectModelHomes 的五态里只有 complete 才算装好，
   //   partial / unreadable / empty / missing 都必须继续下载（缺件交给 snapshot_download 补齐）。
-  if (!FORCE && inspectModelHomes([hfHome]).state === 'complete') return skip(IS_WIN ? 'deps\\.hf-home' : 'deps/.hf-home')
+  if (!FORCE && inspectModelHomes([hfHome]).state === 'complete') {
+    skip(IS_WIN ? 'deps\\.hf-home' : 'deps/.hf-home')
+    return { status: 'skipped', note: '模型快照完整并通过复检' }
+  }
   if (!DRY && !existsSync(asrPy)) throw new Error('模型要用 ASR 环境里的 huggingface_hub。先跑 asr。')
   // --force 时若留着体积不足的 model.bin，snapshot_download 见到已有文件可能直接跳过，
   // 于是「强制重下」什么也没修。先删掉那一份快照目录；下载逻辑本身不动。
-  // 只删体积不足这一种：缺别的文件由 snapshot_download 自己补齐，不需要整目录删掉。
-  // 干跑只打印、不删（干跑的承诺是「什么都没改」）。
+  // 只删体积不足这一种：缺别的文件由 snapshot_download 自己补齐，不需要整目录删掉；
+  // ref 缺失/无效、快照读不出来等「不知道」状态不删（读取失败不是删除依据）。
+  // 还必须确认它正是受管目标仓库当前 ref 指向的快照，绝不碰旧 revision、其它仓库、
+  // 共享 blobs 或 PROJ 的副本。干跑只打印、不删（干跑的承诺是「什么都没改」）。
   if (FORCE) {
     const left = inspectModelHomes([hfHome])
-    if (left.tooSmall === true && left.snapshotDir) {
+    const snapRoot = join(hfHome, 'hub', MODEL_REPO_DIR, 'snapshots') + sep
+    const inManagedTarget = Boolean(left.snapshotDir) && left.snapshotDir.startsWith(snapRoot)
+    if (left.home === hfHome && left.tooSmall === true && left.removableSnapshot === true && inManagedTarget) {
       if (DRY) {
         console.log(`    [dry-run] 会先删掉半截快照 ${left.snapshotDir}，再重新下载`)
       } else {
@@ -1274,7 +1618,7 @@ function ensureModel() {
   step('faster-whisper-small 模型（约 464 MB）')
   if (DRY) {
     console.log(`    [dry-run] HF_HOME="${hfHome}" HF_ENDPOINT=${HF_ENDPOINT} HF_HUB_DISABLE_XET=1 "${asrPy}" -c "snapshot_download('Systran/faster-whisper-small')"`)
-    return
+    return { status: 'ok', note: 'dry-run：未执行安装复检' }
   }
   const env = { ...process.env, HF_HOME: hfHome, HF_HUB_DISABLE_XET: '1' }
   if (!env.HF_ENDPOINT) env.HF_ENDPOINT = HF_ENDPOINT
@@ -1282,17 +1626,22 @@ function ensureModel() {
   // 0.4.15 件一：模型下载是全过程最长的一步（真值 483,546,902 B，见 lib/model-integrity.mjs），
   //   原来 timeout:0 = 无上限，镜像挂起时进程无限期卡住、面板永远「下载中」。给 20 分钟上限：
   //   最慢可用链路按 512 KB/s 算，483,546,902 B / 524288 ≈ 922 s ≈ 15.4 min，再留约 1.3 倍余量。
-  const r = runLogged(asrPy, ['-c', "from huggingface_hub import snapshot_download; print(snapshot_download('Systran/faster-whisper-small'))"], { env, timeout: 1_200_000 })
+  const r = await runLogged(asrPy, ['-c', "from huggingface_hub import snapshot_download; print(snapshot_download('Systran/faster-whisper-small'))"], { env, timeout: 1_200_000 })
   if (r.code !== 0) {
-    // 0.4.15 件一：runLogged 之后 huggingface_hub 的 stderr 直接进 fd、r.err 为空；
-    //   真因（HfHubHTTPError: 500 … / run() 补的超时行）在本次 outLog 增量里。
+    // A 批第 2 段：runLogged 把子进程 stdout/stderr 逐行脱敏写进 download.out.log；
+    //   真因（HfHubHTTPError: 500 … / 启动或超时错误行）在本次 outLog 增量与 r.err 里。
     //   末 12 行与 pip 失败路径同口径 —— Python traceback 的真因在最后几行，原来只取 3 行太窄。
     const raw = [r.outLog || '', r.err || ''].filter(Boolean).join('\n')
     const tail = raw.split(/\r?\n/).map((s) => s.trimEnd()).filter((s) => s.trim()).slice(-12)
     log(`模型下载失败（退出码 ${r.code}，HF_ENDPOINT=${env.HF_ENDPOINT}）：${tail.slice(-3).join(' / ')}`)
     throw new Error(`模型下载失败（rc=${r.code}，输出末 ${tail.length} 行）：${tail.length ? tail.join(' / ') : '命令没打出任何输出（进程可能被系统杀掉）'}`)
   }
+  const after = inspectModelHomes([hfHome])
+  if (after.state !== 'complete') {
+    throw new Error(`模型下载命令退出 0，但受管快照仍不完整（${after.state}${after.reason ? '：' + after.reason : ''}）`)
+  }
   console.log(`    ✓ ${hfHome}`)
+  return { status: 'ok', note: '模型快照已下载并通过复检' }
 }
 
 // ── 版本记录 ───────────────────────────────────────────────────
@@ -1328,7 +1677,7 @@ function recordBinaryVersions() {
 const STEPS = TARGET === 'all' ? ['ffmpeg', 'ytdlp', 'asr', 'ocr', 'model'] : [TARGET]
 
 if (DRY) {
-  console.log('[dry-run] 只打印命令，不下载、不写盘。')
+  console.log('[dry-run] 只打印命令和探测结果：不建目录、不下载、不安装、不写日志/回执/配置。')
   // 验收要求 --dry-run 能看到代理与 Python 的选择（ytdlp 这类不建 venv 的目标也要打出来）
   try {
     console.log(`    [dry-run] Python：${pyPlan().desc}`)
@@ -1341,15 +1690,20 @@ let failed = 0
 for (const s of STEPS) {
   log(`开始：${s}`)
   try {
-    if (s === 'ffmpeg') ensureFfmpeg()
-    else if (s === 'ytdlp') ensureYtdlp()
-    else if (s === 'asr') await ensureAsr()
-    else if (s === 'ocr') ensureOcr()
-    else if (s === 'model') ensureModel()
-    else if (s === 'cuda') installCudaLibs()
+    let res
+    if (s === 'ffmpeg') res = await ensureFfmpeg()
+    else if (s === 'ytdlp') res = await ensureYtdlp()
+    else if (s === 'asr') res = await ensureAsr()
+    else if (s === 'ocr') res = await ensureOcr()
+    else if (s === 'model') res = await ensureModel()
+    else if (s === 'cuda') res = await installCudaLibs()
+    if (!res || typeof res !== 'object') res = { status: 'ok' }
+    persistStepResult(s, res)
     log(`完成：${s}`)
   } catch (e) {
     failed++
+    const status = e?.installStatus === 'guide' ? 'guide' : 'failed'
+    persistStepResult(s, { ...(e?.installDetails || {}), status, note: e?.message || String(e) })
     log(`失败：${s} —— ${e.message}`)
     console.warn(`「${s}」失败：${e.message}`)
   }

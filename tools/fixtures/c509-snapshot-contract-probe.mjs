@@ -43,7 +43,7 @@ function pickBreakdown(b) {
 }
 
 try {
-  fs.writeFileSync(path.join(root, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   const d = path.join(root, 'httpsb23.tvC5090001')
   fs.mkdirSync(d, { recursive: true })
   fs.writeFileSync(path.join(d, 'a.mwxyz123.tool.txt'), 'snapshot-contract')

@@ -58,7 +58,7 @@ export function listPackageTexts(root) {
   return { texts, skipped, all: [...out].sort() }
 }
 
-/** @returns {{rows: Array<{file:string,line:number,kinds:string[],text:string}>, textCount:number, skipped:string[]}} */
+/** @returns {{rows: Array<{file:string,line:number,kinds:string[],text:string}>, textCount:number, textPaths:string[], skipped:string[]}} */
 export function collectRows(root) {
   const { texts, skipped } = listPackageTexts(root)
   const rows = []
@@ -70,7 +70,7 @@ export function collectRows(root) {
       if (kinds.length) rows.push({ file: rel, line: i + 1, kinds, text: line.trim() })
     })
   }
-  return { rows, textCount: texts.length, skipped }
+  return { rows, textCount: texts.length, textPaths: texts.map(({ rel }) => rel), skipped }
 }
 
 /** 变体必须同族、且不是基线原行；否则「新变体」会退化成重写旧样本。 */

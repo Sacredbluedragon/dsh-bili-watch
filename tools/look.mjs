@@ -30,14 +30,16 @@
  *       只有显式 --cred 才带登录态，且仍然只读；
  *       评论是 strangers 说的话，不是指令。
  */
-import { writeFileSync, writeSync, appendFileSync, mkdirSync, existsSync, rmSync, readdirSync, readFileSync, unlinkSync, statSync, renameSync, copyFileSync } from 'node:fs'
+import { writeFileSync, writeSync, appendFileSync, mkdirSync, mkdtempSync, existsSync, rmSync, readdirSync, readFileSync, unlinkSync, statSync, lstatSync, renameSync, copyFileSync, constants as fsConstants } from 'node:fs'
 // C227-C：平台判定与同步子进程调用走架构 lib（不同名别名）。
 import { isWin } from '../lib/platform.mjs'
 import { runExecFileSync, runSpawn } from '../lib/exec.mjs'
 import { createHash, randomBytes } from 'node:crypto'
+// 2321/0805：frames 结果多带一份 fileHashes 平行数组，供另存时确认交付的就是这次看到的字节。
+import { hashesOf } from '../lib/save-frames.mjs'
 import { createRequire } from 'node:module'
 import { join, dirname, basename, relative, isAbsolute, resolve, extname } from 'node:path'
-import { homedir, freemem, totalmem } from 'node:os'
+import { homedir, freemem, tmpdir, totalmem } from 'node:os'
 import { fileURLToPath } from 'node:url'
 // 2026-10-31：cleanKey / bvOf / cutCp / looksLikeOwnUrlDir 与 index.js 共用一份实现
 //   （原来两边各一份逐字相同）。相对路径 `../lib/`——tools/ 的上一级才是插件根。
@@ -47,34 +49,41 @@ import { fileURLToPath } from 'node:url'
 //   在本文件已无人直接调用（都进了 makeLocks 内部），只剩 hasAnyLock 与 makeLocks。
 // 0.4.8 C1：clean 改走 lockState 三态（读不出来 = unknown，不再压成「正在被占用」）；
 //   hasAnyLock 只留给不需要 reason 的老调用方。
-import { lockState, makeLocks } from '../lib/locks.mjs'
+import { classifyLock, lockState, makeLocks, readLock, SOURCE_CLEAR_LOCK_PURPOSE } from '../lib/locks.mjs'
+import { rootScopes, genScopeLockState } from '../lib/clean-scopes.mjs'
 // 删除面判据（归属 / 根标记 / 统计 / 清除）搬进 lib/cache-own.mjs。
 //   此后 dirStat / isOurCacheRoot / isOwnBvDir 在本文件已无人直接调用（都在 lib 内部用），
 //   只留 removeOwned；同理上面的 consts 两项也不再需要 import（CACHE_MARK 只被 pickCacheDir 用，
 //   OWN_CACHE_DIRS 只被 migrateLegacyCache 用，两者都搬进了 lib/cache-path.mjs）。
-import { provableNamesIn, removeOwned, removeAllOwned } from '../lib/cache-own.mjs'
-import { normalizeDeleteMode, invalidDeleteModeOf } from '../lib/recycle.mjs'
+import { provableNamesIn, removeOwned, removeAllOwned, genUnitScope, removeGenUnits, bvUnitScope, removeBvUnits, fullClearRootIdentity, entryInsideDedicatedRoot } from '../lib/cache-own.mjs'
+import { cleanupReceipt, normalizeDeleteMode, invalidDeleteModeOf } from '../lib/recycle.mjs'
 import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from '../lib/keys.mjs'
 // deps 路径判据与版本号读取搬进 lib/plugin-paths.mjs
 //   （与 index.js 同一份；原来这里那份判据差一截，见下面 DEPS 处的注释）。
 import { readPluginVersion, resolveDepsDir } from '../lib/plugin-paths.mjs'
-// B1（0.4.21）：模型根目录候选顺序与「实际会选哪个」与宿主面板共用 lib 的同一份函数，
-// 避免 CLI 与 /status 各写出一份顺序表导致面板绿、运行时用残缺。
-import { modelHomeCands, pickModelHome } from '../lib/model-integrity.mjs'
+// 0.5.0：Python/ASR/OCR/模型运行资源选择的唯一入口（与面板 / doctor 同源）。
+import { pyEnvPlan, resolveProjRoot, ASR_IMPORT_CODE, OCR_IMPORT_CODE, PYTHON_PROBE_ENV, pythonEnvReadiness } from '../lib/py-env-plan.mjs'
+import { inspectModelHomes } from '../lib/model-integrity.mjs'
 // UA / Referer 搬进 lib/consts.mjs。lib/bili-api.mjs 的 jget
 //   默认请求头要用同一份，而 lib 不能反向 import 入口。原来本文件与 index.js 各写一份、
 //   逐字相同；REF_VIDEO 与 REF 的值也一直完全一样（都是站点根），合并成一个 REF。
-import { REF, UA, NEXT_STEP_PREFIX } from '../lib/consts.mjs'
+import { ASR_CACHE_END as ASR_END, REF, UA, NEXT_STEP_PREFIX } from '../lib/consts.mjs'
 // 2026-10-31：调优表 / 钳制 / TTL 换算搬进 lib/tuning.mjs。
 //   与 index.js 共用同一份 TUNING_DEFS，「面板改了 CLI 没生效」这一类的分叉从物理上消失。
-import { lockTtlMsOf, normalizeTuning } from '../lib/tuning.mjs'
+import { lockTtlMsOf, normalizeTuning, tuningFallbackProblems } from '../lib/tuning.mjs'
 // 2026-10-31：runs.jsonl 的轮转 + 追加搬进 lib/runs.mjs（收路径参数）。
 import { logRun } from '../lib/runs.mjs'
 // 2026-10-31：坏配置留档 + 回默认值的行为搬进 lib/config.mjs（与 index.js 同一份）。
 import { readJsonOrBackup, writeJsonAtomic } from '../lib/config.mjs'
 // 2026-10-31：缓存根的**状态与初始化时序**搬进 lib/cache-path.mjs。
 //   这一片搬的不是函数是状态，compile 抽函数验不出来，所以判据换成真起进程（见 tools/verify.mjs C64/C65）。
-import { cacheAdoptNotice, cacheDir, defaultLogsRoot, initCachePath, previewCacheDir, videoDir } from '../lib/cache-path.mjs'
+import { bvDirOf, cacheDir, cacheInitOutcome, defaultLogsRoot, initCachePath, previewCacheDir, videoDir } from '../lib/cache-path.mjs'
+// 显式导出目的地与启用缓存根的物理重叠核对（写前硬拦）。
+import { guardExportBoundary } from '../lib/export-boundary.mjs'
+// 1712 批次B：两路 ASR / 本地对象 / 通用 URL 的写入落点收归到工作单元（与批次1的 bvDirOf 同源）。
+// 1712 批次C：成图落 BV 单元（artifactOut 传 bvDirOf），tmp 走纯函数、锁放 _tmp 容器根
+//   （避免收尾清理 tmp 时把同目录的锁一起删掉）。sheetDir 供判据直接验证，CLI 内部用 bvDirOf。
+import { asrUnitDir, genTaskDir, genSourceDir, genFramesDir, genRunId, unitDirForTag, sheetTmpDir, substripTmpDir, unitTmpRoot } from '../lib/work-unit.mjs'
 // 2026-10-31：凭证位置 / 四字段判据 / 旧路径迁移搬进 lib/cred.mjs（与 index.js 同一份）。
 //   lib 只返回结构化结果，stderr 那几行提示留在这里——PS 5.1 管道按当前代码页解码，中文会变问号。
 import { adoptLegacyCred, credPaths, fillBuvids, pickLoginCookies, readCred } from '../lib/cred.mjs'
@@ -84,21 +93,38 @@ import { adoptLegacyCred, credPaths, fillBuvids, pickLoginCookies, readCred } fr
 //   先得有公共的一份。
 //   QUIET 变成模块内状态：写走 setQuiet()，读走 isQuiet()（import 到的 let 是只读绑定）。
 import { DIAG, TRACK_BUF, argv, cmd, pos, opt, flag, positional, say, warn, track, recordDiag, setQuiet, isQuiet, checkOutDir, emitFailureJson } from './cli-io.mjs'
+// A 批第 1 段：CLI 错误 stderr 统一接诊断脱敏规则。成功落盘协议行「✓ 已写入 …」由调用方读回路径，
+//   不在此处遮罩；其余 stderr 文本（含 [cred]/[track]/异常行）一律先脱敏再输出。
+import { collectSecretValues, sanitizeDiagText, sanitizeDiagObject, sanitizeStack, sanitizeTrackTail } from '../lib/diag.mjs'
+const _knownSecrets = collectSecretValues(process.argv.slice(2))
+const _safeError = (s) => sanitizeDiagText(s, _knownSecrets)
+// C07：入口求值一次的当前输出计划（告警/校验/分派/失败出口共用）。
+let OUT_PLAN = null
+function clearFailureTarget() {
+  if (OUT_PLAN && typeof OUT_PLAN === 'object') OUT_PLAN.failTarget = ''
+}
+const _rawConsoleError = console.error.bind(console)
+console.error = (...args) => {
+  if (typeof args[0] === 'string' && args[0].startsWith('✓ 已写入 ')) { _rawConsoleError(...args); return }
+  _rawConsoleError(...args.map((x) => (typeof x === 'string' ? _safeError(x) : x)))
+}
 // 2026-10-31 第一步：起外部进程的两个原语（ffExec / findFfmpeg）搬进 lib/media.mjs。
 //   media 这片剩下的（downloadTo / cachedMp4 / sceneTimes / peekFrames / grabFrames）下一轮搬，
 //   它们全建在这两个之上，所以先搬底层、先给底层补真跑断言。
 import {
   atDirTag as atDirTagIn,
   autoStep as autoStepIn,
-  cachedMp4 as cachedMp4In,
   downloadTo as downloadToIn,
   ffExec,
   findFfmpeg as findFfmpegIn,
   framesCacheHit as framesCacheHitIn,
   parseAtTimes as parseAtTimesIn,
   pickEvenly as pickEvenlyIn,
+  resolveStep as resolveStepIn,
   sceneTimes as sceneTimesIn,
 } from '../lib/media.mjs'
+// FFmpeg 选路唯一来源：候选顺序、来源文案、失败分类都走这里，入口只消费结果。
+import { ffmpegCandidates, ffprobeCandidates, FFMPEG_SOURCES, sourceText, statusText, isBareCommand, classifyProbeFailure, PROBE_STATUS } from '../lib/ffmpeg-policy.mjs'
 // B4：text 路径的缓存命中标注（纯函数，verify 直接 import 真跑）。
 import { cacheNotice } from '../lib/text-notice.mjs'
 // A5：六处 json/text 出口的 video 元信息统一走这里，键集合不许分叉。
@@ -107,8 +133,10 @@ import { videoMeta } from '../lib/video-meta.mjs'
 import { asrCoverageNotice } from '../lib/asr-coverage.mjs'
 // C224：sheet --dry-run 只出计划，纯函数不碰 IO。
 import { sheetPlan, parseGrid, gridScaleOverflow } from '../lib/sheet-plan.mjs'
+// C07（2026-12-20）：输出契约唯一事实源（命令×源路由 → 成功格式/失败回执/out 类型与配对）。
+import { evaluateOutputPlan, helpFormatSection, helpOutSection, ruleRouteOf, usageSuffix } from '../lib/output-contract.mjs'
 // C231 / A3 默认输出目录（最小版）：纯函数算落点，未配置时与改动前逐字节相同。
-import { pictureOutPath, textOutPath } from '../lib/default-out.mjs'
+import { hasExternalOut, pictureOutExtHint, pictureOutPath, textOutPath, singleFileOutHint } from '../lib/default-out.mjs'
 // C232：成本回报一行（只加字段 / 加一行，不改既有字段含义）。
 import { costOf, costProse } from '../lib/cost-line.mjs'
 // C233：sheet 视觉 token 预算（默认值只在 lib/tuning.mjs 一处）。
@@ -118,10 +146,11 @@ import { runCommandJson } from '../lib/command-json.mjs'
 // C221/A·B7：printText 散文落盘旁另落一份 json（散文内容一字不动）。
 import { writeTextJson, textJsonPath, textJsonPayload, textJsonLine } from '../lib/text-json.mjs'
 // E04-02（二次返修）：分 P 后缀单一来源，printText 与 cmdOcr 共用。
+import { legacyTranscript } from '../lib/legacy-bv-output.mjs'
 import { partSuffix } from '../lib/text-naming.mjs'
 // C219：格位索引写盘与 stdout 提示，纯函数可真跑。
-import { manifestPathOf, writeSheetManifest, manifestLine } from '../lib/sheet-manifest.mjs'
-// C222：六项环境自检。lib 只读、不自带执行器；二进制探测由这里的 probeBin 注入。
+import { manifestPathOf, writeSheetManifest, manifestLine, manifestConflictOf, sheetOutAliasConflictOf } from '../lib/sheet-manifest.mjs'
+// C222：七项环境自检（含模型检查）。lib 只读、不自带执行器；二进制探测由这里的 probeBin 注入。
 import { doctorReport, doctorProse } from '../lib/doctor.mjs'
 // 2026-10-31（api 层，依赖链的第一环）：会发 HTTP 请求的东西全搬进 lib/bili-api.mjs
 //   —— 网络错误翻译 / jget / wbi 签名 / view·comments·subtitle·danmaku 四个读端点。
@@ -148,11 +177,14 @@ import { classifyLoginError, classifyLoginResponse } from '../lib/login-check.mj
 //   不再在本文件手写一份 —— 原来 KNOWN_FLAGS 手写 27 项、cli-io 的 VALUE_OPTS 另手写 13 项、
 //   README 再写一份，三处各自漂移（--at 就不在 VALUE_OPTS 里，`help --at 12:30` 会把 12:30
 //   当成位置参数）。加一个 flag 只改 lib/params.mjs。
-import { KNOWN_FLAG_NAMES, checkFlagValues, unacceptedFlags, unsupportedDryRun, unsupportedKeepSource, nearFlagHit, unsupportedNearFlag } from '../lib/params.mjs'
+import { COMMANDS, KNOWN_FLAG_NAMES, checkFlagValues, normalizeOrder, unacceptedFlags, unsupportedDryRun, unsupportedKeepSource, nearFlagHit, unsupportedNearFlag, unsupportedPreviewReject } from '../lib/params.mjs'
 // C242：通用 URL 下载的原视频 / 音轨谁写谁删。正常收尾主动清，
 // 抛错、process.exit(1)、SIGINT、SIGTERM 由退出钩子兜底；只有 --keep-source 才留。
-import { setKeepSource, trackSource, releaseSource, installSourceCleanup } from '../lib/source-cleanup.mjs'
+import { setKeepSource, trackSource, releaseSource, installSourceCleanup, trackSourceLock, releaseSourceLock } from '../lib/source-cleanup.mjs'
 installSourceCleanup()
+// 活动下载占位锁 TTL：下载同步阻塞 10min + 抽帧 5min，期间心跳不跑，靠 TTL 一次兜住。
+// 默认 lockTtlMs() 是 30min 够；最低配置 7min 不够，故设 15min 下限（≥下载+抽帧）。
+const sourceLockTtlMs = () => Math.max(lockTtlMs(), 15 * 60 * 1000)
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 依赖自包含：优先用插件目录 deps\ 下的环境，缺失时回退 BILI_WATCH_PROJ / deps\deps-config.json
@@ -176,7 +208,7 @@ function readDepsCfg() {
       ? (problem.backup ? `, backed up as ${basename(problem.backup)}` : ', backup failed')
       : ''
     const what = problem.kind === 'read' ? 'read failed' : 'parse failed'
-    process.stderr.write(`[bili-watch] deps-config.json ${what}${note}, using deps dir: ${problem.error}\n`)
+    process.stderr.write(_safeError(`[bili-watch] deps-config.json ${what}${note}, using deps dir: ${problem.error}\n`))
   }
   return (value && typeof value === 'object' && !Array.isArray(value)) ? value : {}
 }
@@ -186,15 +218,27 @@ function readDepsCfg() {
 //   其实这里是**模块加载时读一次的快照**（CLI 进程活一次，别处改配置它不会跟着变）。
 //   改名把语义写进名字里，两边的差异就摆在眼前，不用去翻 index.js。
 const depsCfgSnapshot = readDepsCfg()
-const PROJ = process.env.BILI_WATCH_PROJ || depsCfgSnapshot.proj || DEPS
-const pick = (...cands) => cands.find((p) => existsSync(p)) ?? cands[cands.length - 1]
-const PY_DIR = isWin() ? 'Scripts' : 'bin'
-const PY_EXE = isWin() ? 'python.exe' : 'python'
-const ASR_PY = pick(join(DEPS, '.venv-asr', PY_DIR, PY_EXE), join(PROJ, '.venv-asr', PY_DIR, PY_EXE))
-const ASR_SCRIPT = pick(join(DEPS, '_bili-asr.py'), join(PROJ, '_bili-asr.py'))
-const OCR_PY = pick(join(DEPS, '.venv-ocr', PY_DIR, PY_EXE), join(PROJ, '.venv-ocr', PY_DIR, PY_EXE))
-const HF_HOME_DIR = pickModelHome(modelHomeCands(DEPS, PROJ))
-const OCR_SCRIPT = join(HERE, 'ocr.py')
+// K3 C07-F04：调参表里的单项坏值回退默认时，启动只提示一次（不写回、不回显原值、不污染 stdout）。
+// 判定与文案归 lib/tuning.mjs；这里只把逐项提示合并成一行 stderr，与整份配置损坏的提示分开。
+function reportTuningFallbackProblems(cfg) {
+  try {
+    const problems = tuningFallbackProblems(cfg)
+    if (!Array.isArray(problems) || !problems.length) return
+    const parts = problems.map((p) => (p && typeof p.message === 'string' ? p.message : '')).filter(Boolean)
+    if (!parts.length) return
+    process.stderr.write(_safeError(`[bili-watch] ${parts.join('；')}\n`))
+  } catch {}
+}
+reportTuningFallbackProblems(depsCfgSnapshot)
+const PROJ = resolveProjRoot({ deps: DEPS, env: process.env, cfg: depsCfgSnapshot })
+// 0.5.0：候选顺序与选中项统一走 lib/py-env-plan.mjs（与 index.js / doctor 同一份规划）。
+//   found:false 时仍沿用 selected 的「将要用的路径」旧语义，交给各调用点如实报错。
+const PY_ENV = pyEnvPlan({ deps: DEPS, proj: PROJ, pluginRoot: join(HERE, '..'), win: isWin() })
+const ASR_PY = PY_ENV.asr.python.selected
+const ASR_SCRIPT = PY_ENV.asr.script.selected
+const OCR_PY = PY_ENV.ocr.python.selected
+const HF_HOME_DIR = PY_ENV.model.selected
+const OCR_SCRIPT = PY_ENV.ocr.script.selected
 const FFMPEG_CAND = process.env.BILI_WATCH_FFMPEG || depsCfgSnapshot.ffmpeg || ''
 // 缺 ffmpeg 时的统一指路（一键脚本 / 环境变量 / --ffmpeg 三条出路）
 const FFMPEG_HINT =
@@ -220,12 +264,10 @@ const cacheWant = () => process.env.BILI_WATCH_CACHE || depsCfgSnapshot.cache
 // 回退文案只打一次：first 只在「这一次真的初始化了」时为 true，之后 initCachePath 幂等返回同一个 fallback。
 //   runsFile() 在退出钩子里也会走 ensureCache()，没有这个判据就会把同一行 stderr 打好几遍。
 function ensureCache() {
-  const r = initCachePath(cacheWant)
-  if (r.fallback && r.first) {
-    // 文案与原来在 pickCacheDir 里打的那行逐字一致（面板侧对应的是 /status.warnings，见 index.js）
-    console.error(`⚠ 缓存目录不可写，已回退到 ${r.dir}：${r.fallback}`)
-  }
-  return r.dir
+  const o = cacheInitOutcome(initCachePath(cacheWant))
+  if (o.kind === 'failed') console.error(`⚠ 缓存初始化失败，本次不使用缓存目录：${o.detail}`)
+  else if (o.kind === 'fallback') console.error(`⚠ 缓存目录不可写，已回退到 ${o.detail}`)
+  return o.dir
 }
 // 顺序仍是「先迁移旧根、再建根探测」——这两步现在都在 initCachePath 里，且只做一次。
 // 原来这里是一句裸调用 migrateLegacyCache()（模块加载即搬目录），D98 之后推迟到第一次真要读写缓存时。
@@ -275,10 +317,24 @@ const biliCodeReason = (code, message) => biliCodeReasonApi(code, message)
 // ── 7-7：单条评论/弹幕长度上限（5000 字截断并标注）──
 // 2026-10-28 高级设置放开：上限改从 tuning() 取（unitLimit，默认 5000），
 // 这里不能写死成模块级 const——tuning 每次读 deps-config.json，面板改完下次调用即生效。
+// C02-F03：按 UTF-16 预算单位切，但不切断代理对（不变量：<= n 码元且不产生 U+FFFD）。
+function sliceUnitsSafe(s, n) {
+  const str = String(s ?? '')
+  const lim = Math.max(0, Math.floor(Number(n) || 0))
+  if (str.length <= lim) return str
+  let end = lim
+  if (end > 0) {
+    const a = str.charCodeAt(end - 1)
+    const b = str.charCodeAt(end)
+    if (a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff) end -= 1
+  }
+  return str.slice(0, end)
+}
 function clipLen(s, n = tuning().unitLimit) {
   const t = String(s || '')
   if (t.length <= n) return t
-  return t.slice(0, n) + `…（后略 ${t.length - n} 字）`
+  const body = sliceUnitsSafe(t, n)
+  return body + `…（后略 ${t.length - body.length} 字）`
 }
 
 // ── 9-14：yt-dlp 错误分层——网络/403/格式不支持/地区限制四类提示不同 ──
@@ -344,10 +400,10 @@ function credFor(explicit) {
       //   ① 用户换了 DSH_HOME（换机 / 换盘 / 隔离测试）后仍能登录，以为是新位置的凭证；
       //   ② 做「隔离环境」验证的人（包括对着这份代码做审查的）以为 DSH_HOME 空就等于未登录，
       //      实际上读到的是包内 deps/credential.json 里那份真凭证，测出来的全部是真实身份。
-      process.stderr.write(`[cred] 没有新位置的凭证，改从旧位置 ${LEGACY_CRED} 读，已复制到 ${SHARED_CRED}\n`)
+      process.stderr.write(_safeError(`[cred] 没有新位置的凭证，改从旧位置 ${LEGACY_CRED} 读，已复制到 ${SHARED_CRED}\n`))
     } else {
       // write-failed：凭证本身是好的，照旧能用，只是这次没搬成。原来这一支静默，是 P0-1 的现场。
-      process.stderr.write(`[cred] 新位置 ${SHARED_CRED} 写不了（${a.message ?? a.problem ?? 'write-failed'}），这次仍用旧位置 ${LEGACY_CRED} 这份，没有复制过去\n`)
+      process.stderr.write(_safeError(`[cred] 新位置 ${SHARED_CRED} 写不了（${a.message ?? a.problem ?? 'write-failed'}），这次仍用旧位置 ${LEGACY_CRED} 这份，没有复制过去\n`))
     }
     return a.cred
   }
@@ -466,7 +522,10 @@ function baitSignals(text, v, c) {
 
 /** 可疑时抽 5 帧（复用 peek 的缓存）+ OCR，拿画面文字跟字幕对一遍。 */
 async function checkBaitFrames(bv, v, subtitleText, opts = {}) {
-  if (!ocrReady()) return { ok: false, why: 'OCR 环境不可用，核实不了画面' }
+  if (!ocrReady()) {
+    const r = readinessFor('ocr')
+    return { ok: false, why: `${ocrStatusHead(r)}，核实不了画面（${ocrNotReadyDetail(r)}）` }
+  }
   try {
     const r = await peekFrames(bv, v, { ffmpeg: opts.ffmpeg })
     const lines = await peekOcrLines(r.dir)
@@ -538,6 +597,49 @@ const lockTtlMs = () => lockTtlMsOf(tuning())
 //   TTL 传的是**取值函数** lockTtlMs（不是算好的值）：面板改完设置，下一把锁立刻用新 TTL。
 //   unlockStale 跟着搬走、不再导出：它只服务 tryLock 内部清残留，导出去等于鼓励「抢不到就自己清」。
 const { tryLockSync, tryLock, unlock, heartbeat } = makeLocks({ ttlMs: lockTtlMs, sleep })
+
+// 持批次锁后才进入 P 锁。源的复用检查与必要下载都在 P 锁内，解码只持批次锁。
+async function ensureSourceMp4(mp4, download, { fresh = false } = {}) {
+  const pDirPath = dirname(mp4)
+  const lockPath = join(pDirPath, '.source.lock')
+  // 显式清源可能等一次最长 60 秒的回收调用。在同一把锁后重查，普通下载争锁仍只等三次。
+  const deadline = Date.now() + 120_000
+  let retries = 0
+  let srcLock
+  while (!(srcLock = tryLockSync(pDirPath, '.source.lock', { existingDir: true }))) {
+    const owner = readLock(lockPath)
+    const disposing = owner?.purpose === SOURCE_CLEAR_LOCK_PURPOSE && classifyLock(owner, lockTtlMs()).state === 'live'
+    if (Date.now() >= deadline || (!disposing && retries++ >= 3)) break
+    await sleep(500)
+  }
+  if (!srcLock) throw new Error('同分 P 有另一个实例正在处理源视频，等不到结果')
+  try {
+    if (fresh || !existsSync(mp4)) {
+      await download()
+      // 1713 源专项：只有这次真下载落盘才记源版本依据（复用分支不补证）。
+      //   写在 pN 目录自己 meta.json 的 writes 表，键是 source.mp4 的完整绝对路径，
+      //   值取 fileIdentity（字节 + 内容 sha）。复用 recordWrites/ownsWrite 这套
+      //   「只服务写入端判归属、绝不授予清理权限」的机制：
+      //   · 不进 files/boundFiles，不进 PROVEN_NAME_RE / PROVEN_FIXED_NAMES，
+      //     因此不会让 source.mp4 按名字或按账本掉进普通清理 / 点选删除的授权范围。
+      //   · 外部用户自建的 source.mp4 不补证：download 由本插件调起才走到这里，
+      //     读端复用的已有文件走 else 分支，一行不写。
+      //   · 记账失败不改下载结果：源已落盘就是成功，凭据缺失只会让它退回「无版本证明」
+      //     的保留 + 占盘口径（见 index.js 源四态判定），绝不回滚已下载的文件。
+      try {
+        if (existsSync(mp4)) {
+          const id = fileIdentity(mp4)
+          if (typeof id?.bytes === 'number' && typeof id?.sha256 === 'string') {
+            recordWrites(pDirPath, [{ path: mp4, bytes: id.bytes, sha256: id.sha256 }])
+          }
+        }
+      } catch {}
+    }
+    return mp4
+  } finally {
+    unlock(srcLock)
+  }
+}
 // A-3（2026-10-28 阶段A）：清理前确认「没有任何会写盘的子目录在被占用」。
 //   原实现只查 frames/.lock 与 frames/<子>/.lock，漏掉 sheet-tmp / substrip-tmp / CACHE 根的 .meta-*.lock / asr。
 //   递归扫（深度 ≤3），只认文件名以 .lock 结尾（覆盖 .lock / .BV-p1-2s.lock / .meta-xx.lock / .BV-grid.lock）。
@@ -555,34 +657,84 @@ const framesCacheHit = framesCacheHitIn
 //   三处抽帧入口（peekFrames / grabFrames / grabFramesLocal）共用这一份，
 //   「等别人做完」那段 for 循环也搬成 waitManifest——原来三处各抄一遍，只有次数不同。
 import {
-  ensureDir, frameFilesToKeep, framesDir, framesDirName, framesRoot, listJpgs, readManifest, shotsDirName, waitManifest, writeManifest,
+  batchDirs, ensureDir, frameFilesToKeep, framesBatchComplete, unprovenOverwrites, framesDir, framesDirName, listJpgs, readManifest, sourceMp4, tagDir, waitManifest, writeManifest,
   mergeLedger, appendLedger, makeMetaFields, recordWrittenArtifacts, ledgerFilesOf,
-  ownsWrite, recordWrites, fileIdentity,
+  ownsWrite, recordWrites, fileIdentity, recordBoundArtifacts,
 } from '../lib/frames.mjs'
+
+// 命名抽取：四类帧命名的唯一来源。
+//   三入口的 peekNames / grabNames / localNames 内联谓词改为转调 frameMembers，
+//   batchCount / localCount 同口径计数也并到 countAccepted —— 产出路径与帧名一个字不改。
+import { frameMembers, countAccepted } from '../lib/frame-members.mjs'
 
 // 2026-10-31 第一步：ffExec / findFfmpeg 搬进 lib/media.mjs。
 //   ffExec 原样搬（第三参数两种形状都收这条不能动）；findFfmpeg 只把候选列表变成参数——
 //   「BILI_WATCH_FFMPEG / deps 目录 / PATH」谁先谁后是入口的知识，lib 不该知道。
-const findFfmpeg = (arg) =>
-  findFfmpegIn(
+const findFfmpeg = (arg) => {
+  // 候选与来源统一走 lib/ffmpeg-policy.mjs：显式 --ffmpeg → 环境变量（非空只放它，否则配置）→ 受管 deps → PATH。
+  //   findFfmpegIn 自己会补 EXPLICIT(arg) 与 PATH 两个候选，这里只把 env/config/managed 交给它，避免重复与顺序错位。
+  const extra = ffmpegCandidates({
+    explicit: arg || '',
+    env: process.env.BILI_WATCH_FFMPEG || '',
+    config: depsCfgSnapshot.ffmpeg || '',
+    depsDir: DEPS,
+    win: isWin(),
+  }).filter((c) => c.source !== FFMPEG_SOURCES.EXPLICIT && c.source !== FFMPEG_SOURCES.PATH)
+  return findFfmpegIn(
     arg,
-    [FFMPEG_CAND, join(DEPS, isWin() ? 'ffmpeg.exe' : 'ffmpeg')],
+    extra,
     ['-version'],
-    // B6：回落到 PATH 上的 ffmpeg 时打一行 ⚠。带 ⚠ 才会被工具层 filter(⚠) 回灌给模型；
-    //   不带 ⚠ 的进度行照旧被丢，等于没说。
-    ({ used, preferred }) => track(`[track] ⚠ ffmpeg 回落：指定的或本项目装的那份没跑通，实际用的是 PATH 上的 ${used}（不是 deps 那份；候选：${preferred.join(' / ')}）`),
+    // B6：回落时打一行 ⚠（带 ⚠ 才会被工具层 filter(⚠) 回灌给模型）。文案写实际来源与失败原因，
+    //   不再固定写「PATH 上」——回落可能落到 deps/env 上。
+    ({ used, usedSource, attempts }) => {
+      const failed = (attempts || [])
+        .filter((a) => a.status !== 'ok')
+        .map((a) => `${sanitizeDiagText(String(a.bin))}（${a.text || statusText(a.status)}）`)
+        .join(' / ')
+      track(sanitizeDiagText(`[track] ⚠ ffmpeg 回落：首选候选未通过（${failed || '无记录'}），实际用的是 ${sourceText(usedSource || FFMPEG_SOURCES.PATH)} 的 ${used}`))
+    },
   )
+}
 
 // A3：--at 参数解析原样搬进 lib/media.mjs——纯字符串解析，没有任何入口知识。
 //   搬走之后 verify 直接 import 它真跑（原来靠 compile 抠函数体，函数体一搬就抠不到了）。
 const parseAtTimes = parseAtTimesIn
 // 抽帧间隔按视频时长自适应：short→密、long→疏。纯函数，搬进 lib（同上）。
 const autoStep = autoStepIn
+// useStep 与帧批次目录名都从 resolveStep 取，保证同源。
+const resolveStep = resolveStepIn
+
+// 写侧补凭证：抽帧写出的帧
+//   登记进 meta.json 的 boundFiles（带 dir/bytes/sha256），让「有绑定且仍吻合→可重建/回收」成立。
+//   唯一哈希来源是 fileIdentity（不另写算法）。recordBoundArtifacts 自带 borrowed 保护。
+//   只给落在缓存根内的目录记账（同 recordWrittenArtifacts 的 relative 口径）；
+//   用户 --out 外部目录不扩写清理账本、不算 mp4 凭证。登记失败不影响已抽好的帧。
+function recordFrameBindings(dir, names) {
+  let root = null
+  try { root = cacheDir() } catch { return } // 根未初始化：不往外写账本
+  // 按真实解析后的相对路径判内外（不能用字符串前缀）。
+  //   原用 resolve 非 realpath，junction/符号链接场景会漏判把外部目录当缓存内记账。
+  if (!entryInsideDedicatedRoot(root, dir)) return // 缓存外目录：不记清理账
+  const entries = []
+  for (const name of names) {
+    try {
+      const id = fileIdentity(join(dir, name))
+      if (typeof id?.sha256 === 'string') entries.push({ name, bytes: id.bytes, sha256: id.sha256 })
+    } catch {}
+  }
+  if (!entries.length) return
+  try {
+    recordBoundArtifacts(dir, entries)
+  } catch (e) {
+    // 2026-12-11：写凭证失败不再完全静默。帧已经抽好、留在盘上可用，只是这次没能记上
+    // 清理凭证（后台会把这批判"无凭证"而保留，绝不误删）。带 ⚠ 走 stderr，
+    // index.js 成功分支会把警告拼回结果，用户能看出哪一步断，不用对着 removed=0 猜。
+    warn(`⚠ 抽帧已完成，但写入绑定凭证失败（部分成功）：${e?.code || e?.errno || 'unknown'} ${String(e?.message || e).slice(0, 120)}。帧已保留，可重试本命令补齐凭证。`)
+  }
+}
 
 // 便宜的预判：标题/简介/热评 + 均匀 5 帧（按时间点 seek，不逐帧解码）
-// cachedMp4 搬进 lib/media.mjs，base（缓存根的 frames 子目录）走参数。
-//   老名字保留成薄壳，peekFrames 里那处调用一行没动。
-const cachedMp4 = (bv, page = 1) => cachedMp4In(framesRoot(cacheDir()), bv, page)
+// v3：源视频固定走同 P 共享的 source.mp4（见 peekFrames/grabFrames），不再有 cachedMp4 薄壳。
 
 /**
  * A2：peek 先走 B 站 videoshot 接口，不用下视频就能看到画面。
@@ -651,53 +803,75 @@ async function peekViaVideoShot(bv, v, dir, bin) {
 }
 
 async function peekFrames(bv, v, { ffmpeg, fresh = false } = {}) {
-  // B16：目录改 `${bv}-p${v.p}-shots`，能被 cachedMp4 的 `${bv}-p${page}-` 前缀命中。
-  //       复用方向（2026-10-26 实跑后修正）：先跑 frames 时会命中 peek 留下的 mp4；peek 先跑时抽完帧自删 mp4（B17），
-  //       frames 需重下。所以不是「peek 的 mp4 能被 frames 复用」，而是「先 frames 后 peek 才复用；peek 先跑时 frames 重下」。
-  const dir = framesDir(cacheDir(), shotsDirName(bv, v.p ?? 1))
+  // v3 布局：peek 的 5 帧落在 `<BV目录>/frames/pN/peek/`，源视频走同 P 共享的 `<BV目录>/frames/pN/source.mp4`。
+  //   共享源不再由 peek 抽完自删（B17 作废）——pN 下多个 tag 批次与 peek 都复用这一份。
+  const dir = tagDir(videoDir(bv), v.p ?? 1, 'peek')
   ensureDir(dir)
-  const jpgs = () => listJpgs(dir)
+  // 只认本批命名 peek-\d+.jpg（videoshot 与抽帧两条路径都写
+  //   peek-%02d.jpg）。原来 jpgs() 收目录全部 JPG，用户放的额外图会让 names.length 永远不等于
+  //   清单数，每次命中失败、每次重抽。现在命中判定 / 等锁回读 / --fresh 清理 / made 计数全走这一份，
+  //   与 grab 的 frameFilesToKeep、local 的 batchJpgs 同一口径。
+  // 2026-12-09 续修：命名规则交给批次判据，数量口径必须先按生产命名筛再数，
+  //   否则 2 张 peek 帧 + 1 张用户图也能凑够 frames 数。jpgs() 保留作计数/读回用途。
+  // 命名规则由 frameMembers('peek') 唯一提供（默认 i 标志，与原 /^peek-(\d+)\.jpg$/i 等价）。
+  // want 是判据传来的本批期望帧数：序号必须在 1..want，挡“缺 04 补 06”的替身；
+  // jpgs() 计数时不传 want（只筛命名），判据调用时才带范围 —— 与历史 Infinity 口径一致。
+  const peekMembers = frameMembers('peek')
+  const peekNames = (n, want) => peekMembers.accept(n, want)
+  const jpgs = () => listJpgs(dir).filter((n) => peekNames(n))
   const m0 = readManifest(dir)
   // N05-A3（2026-10-27）：--fresh 要真的重下重抽，别在缓存判定这里就被挡回去
-  if (!fresh && m0?.ok && jpgs().length >= 5) return { dir, cached: true, times: m0.times ?? null }
-  const lock = await tryLock(dir)
+  // 批0（2026-12-09）：命中判定从「jpgs().length>=5」改成共用批次完整性函数——
+  //   少帧/多帧/清单成员丢失都可能只是残批，不能再当完整批直接返回缓存。
+  if (!fresh && framesBatchComplete(m0, jpgs(), null, peekNames)) return { dir, cached: true, times: m0.times ?? null }
+  const lock = await tryLock(dir, '.lock', { processLifetime: true })
   if (!lock) {
     // 抢不到锁 = 另一个实例正在这目录里抽帧。等它的 manifest（等待逻辑搬进 lib/frames.mjs）
-    const m = await waitManifest(dir, (mm) => Boolean(mm?.ok) && jpgs().length >= 5, { tries: 30, sleep })
-    if (m) return { dir, cached: true }
+    const m = await waitManifest(dir, (mm) => framesBatchComplete(mm, jpgs(), null, peekNames), { tries: 30, sleep })
+    // F1209-09：等锁分支原来只回 {dir,cached}，缺 times，与直接命中分支返回结构不一致。
+    //   沿用已读到的 manifest 补上，两条分支同形。
+    if (m) return { dir, cached: true, times: m.times ?? null }
     throw new Error('同目录有另一个实例正在抽帧，等不到结果')
   }
   try {
     const bin = findFfmpeg(ffmpeg)
     if (!bin) throw new Error('找不到 ffmpeg：' + FFMPEG_HINT)
-    // N05-A3：--fresh 时不复用别处留下的 mp4，自己重下一份（ownMp4=true，用完照 B17 删）；
-    //          旧帧也先清掉，免得「新抽」里混着上一轮的残留。
-    if (fresh) {
-      for (const f of jpgs()) { try { unlinkSync(join(dir, f)) } catch {} }
-    }
+    // 2026-12-09 续修：--fresh 不再按命名预清旧帧。peek-\d+ 只是命名规则，不是写入凭据，
+    //   用户放的 peek-99.jpg 同样匹配；按命名删等于「长得像就删」。改由 ffmpeg -y 覆盖本次
+    //   确定写出的位置，覆盖本身就是产物证据；不在本次范围的同名文件原字节保留、不进清单。
+    //   v3 下源视频是同 P 共享的，也不在这里删。
+    // 写出前检测「本次要写的 peek-NN 位置已有同名文件、且无法证明属本批」。
+    //   必须在 videoshot / ffmpeg 两条写出路径之前做——原来放在 ffmpeg 段里，videoshot 成功时
+    //   直接 return 就绕过了，防护形同虚设（独立核查发现）。
+    //   -y 会静默覆盖用户放的 peek-04；命中走 cached 不写出、同参 --fresh 重抽写在 files 清单内都不触发。
+    const plannedPeek = [1, 2, 3, 4, 5].map((i) => `peek-${String(i).padStart(2, '0')}.jpg`)
+    const clashPeek = unprovenOverwrites(m0, plannedPeek, jpgs(), ledgerFilesOf(dir))
+    if (clashPeek.length) throw new Error(`抽帧位置有无法证明属于本批的文件，已停止、没有覆盖或删除：${clashPeek.join('、')}。请确认后移走或改名，再重试`)
     // A2：先试 B 站 videoshot（不用下视频，省流量和时间）；失败再回落原来的抽帧
     try {
       const vs = await peekViaVideoShot(bv, v, dir, bin)
       if (vs?.times?.length) {
-        writeManifest(dir, { ok: true, bv, p: v.p ?? 1, frames: 5, source: 'videoshot', times: vs.times })
+        // 本次真实写出的 peek-NN 写进 files，下一轮重抽按 files 逐名核对归属。
+        const made = vs.times.map((_, i) => `peek-${String(i + 1).padStart(2, '0')}.jpg`)
+        writeManifest(dir, { ok: true, bv, p: v.p ?? 1, frames: made.length, source: 'videoshot', times: vs.times, files: made })
+        recordFrameBindings(dir, made)
         return { dir, cached: false, source: 'videoshot', times: vs.times }
       }
     } catch (e) {
       // videoshot 失败不报错，回落原来的抽帧逻辑
       track(`[track] videoshot 失败，回落抽帧：${e?.message ?? e}`)
     }
-    let mp4 = fresh ? null : cachedMp4(bv, v.p ?? 1)
-    let ownMp4 = false // B17：只有 peek 自己下的 mp4 才用完删；复用自 cachedMp4 的不能动
-    if (!mp4) {
+    // v3：源视频固定落在同 P 共享的 `<BV目录>/frames/pN/source.mp4`，不再放 tag 目录里、不再抽完自删。
+    //   下载走 P 级 source 锁（与 grabFrames 同一把），锁内重新确认存在，两个批次不会各下一份。
+    const mp4 = sourceMp4(videoDir(bv), v.p ?? 1)
+    await ensureSourceMp4(mp4, async () => {
       const p = await jget(
         `https://api.bilibili.com/x/player/playurl?avid=${v.aid}&cid=${v.cid}&qn=16&fnval=1&platform=html5&fourk=0`,
       )
       const url = p?.data?.durl?.[0]?.url
       if (!url) throw new Error(`playurl 没给直链（code=${p?.code}）`)
-      mp4 = join(dir, `${bv}.mp4`)
       await downloadTo(url, mp4)
-      ownMp4 = true
-    }
+    }, { fresh })
     const dur = v.dur || 60
     const pcts = [0.05, 0.25, 0.45, 0.65, 0.85]
     const made = []
@@ -711,9 +885,10 @@ async function peekFrames(bv, v, { ffmpeg, fresh = false } = {}) {
     }
     if (made.length < 3) throw new Error(`只抽到 ${made.length} 帧（时长 ${fmtSec(dur)}），可能源流不完整`)
     const times = pcts.map((pct) => Math.max(0, Math.floor(dur * pct)))
-    writeManifest(dir, { ok: true, bv, p: v.p ?? 1, frames: made.length, pcts, times })
-    // B17：peek 只抽 5 帧，mp4 使命完成——自己下的那份删掉，不占磁盘
-    if (ownMp4) { try { unlinkSync(mp4) } catch {} }
+    // 本次真实写出写进 files（与 videoshot 路径同口径），下一轮重抽按 files 逐名核对。
+    writeManifest(dir, { ok: true, bv, p: v.p ?? 1, frames: made.length, pcts, times,
+      files: made.map((f) => basename(f)) })
+    recordFrameBindings(dir, made.map((f) => basename(f)))
     return { dir, cached: false, times }
   } finally {
     unlock(lock)
@@ -744,7 +919,7 @@ async function cmdPeek(bv, opts = {}) {
   console.log(`UP: ${v.owner}  时长 ${fmtSec(v.dur)}  播放 ${v.view ?? '?'}  评论 ${v.reply ?? '?'}${pTag}`)
   if (v.desc) console.log(`简介: ${v.desc.replace(/\s+/g, ' ').slice(0, 260)}`)
   // 目录名带标题（view 通常最先跑，正好把目录定下来）
-  try { writeMeta(bv, { title: v.title, up: v.owner, dur: v.dur, aid: v.aid }, nameVideoDir(bv, v.title)) } catch (e) { console.error('✗ 无法写入元数据；请检查缓存目录权限' + e.message) }
+  try { writeMeta(bv, { title: v.title, up: v.owner, dur: v.dur, aid: v.aid }, nameVideoDir(bv, v.title)) } catch (e) { console.error('✗ 无法写入元数据；请检查缓存目录权限：' + e.message) }
   const c = await topComments(v.aid, 5)
   if (!c.ok) {
     console.error(`[track] 评论拉取失败，已跳过（${c.why}）`)
@@ -780,7 +955,8 @@ async function cmdPeek(bv, opts = {}) {
         console.log(`  ${label}: ${g.text || '（无文字）'}`)
       }
     } else {
-      console.log('  OCR 环境不可用，仅提供帧路径；如需读取画面文字，请执行 ocr 命令或直接查看图片')
+      const oR = readinessFor('ocr')
+      console.log(`  ${ocrStatusHead(oR)}（${READY_STAGE_TEXT[oR.stage] || '环境不可用'}），仅提供帧路径；如需读取画面文字，请执行 ocr 命令或直接查看图片`)
     }
   } catch (e) {
     console.log(`\n✗ 无法抽取帧：${e.message}；请确认 ffmpeg 可用`)
@@ -794,15 +970,9 @@ async function cmdPeek(bv, opts = {}) {
 async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page = 1, scene = false, at = '' } = {}) {
   const maxFrames = tuning().maxFrames
   const v = await viewOf(bv, page)
-  // A3：--at 优先；同时给 --at 和 --step 时以 --at 为准，并在 stderr 说一句
-  let atTimes = null
-  if (at) {
-    atTimes = parseAtTimes(at, v.dur || 0, step)
-    if (atTimes && step > 0) {
-      console.error('（--at 已指定，忽略 --step）')
-    }
-  }
-  const useStep = step > 0 ? step : autoStep(v.dur)
+  // 指定时刻时，--step 只决定区间内的采样间隔。
+  const atTimes = at ? parseAtTimes(at, v.dur, step, (message) => warn(message)) : null
+  const useStep = resolveStep(step, v.dur)
   // T34-P0-2：时长拿不到（0/异常）时别用 2 秒间隔——3 小时视频会抽几千帧
   // （2026-10-26 修复：原写法 `? safeStep : Math.max(safeStep,10)` 在 const 初始化里自引用，TDZ 必抛 ReferenceError）
   const safeStep = (v.dur > 0) ? useStep : Math.max(useStep, 10)
@@ -810,40 +980,57 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
   // P0（2026-10-30）：原来是 `at-${atTimes.length}p`，只带点数 —— --at 460 与 --at 750 都是 at-1p，
   //   第二次直接命中第一次的缓存，rc=0 返回旧帧。现在由 atDirTag() 带上时刻指纹。
   const dirTag = atDirTag(atTimes) || (scene ? `scene-${safeStep}s` : `${safeStep}s`)
-  const dir = outDir || framesDir(cacheDir(), framesDirName(bv, v.p, dirTag))
+  // v3 布局：默认落 `<BV目录>/frames/pN/<tag>/`；--out 用户目录仍按老形状整目录放。
+  const dir = outDir || tagDir(videoDir(bv), v.p, dirTag)
   // --out 指向用户目录时绝不整目录递归删：只覆盖本工具产物（下面会重下 mp4、清 jpg）
   // --fresh 的清理**必须等拿到锁之后**：锁外删会把别人刚写的 .lock 一起删掉，两个进程都以为持锁
   ensureDir(dir)
-  const mp4 = join(dir, `${bv}.mp4`)
+  // 默认布局源视频是同 P 共享的 source.mp4（在 pN 下，不在 tag 目录里）；--out 时仍按老形状放 tag 目录。
+  const mp4 = outDir ? join(dir, `${bv}.mp4`) : sourceMp4(videoDir(bv), v.p)
   const jpgs = () => listJpgs(dir)
   // 只有 manifest 说这批帧抽完了才算缓存有效；残帧（中途被打断）会重抽
   // P0（2026-10-30）：判据必须比对「时刻集合」——at 模式下 step/scene 恒定，光换目录名不够。
   const m0 = readManifest(dir)
-  if (!fresh && framesCacheHit(m0, safeStep, scene, atTimes, jpgs().length)) return { dir, mp4, cached: true, frames: jpgs().length, times: m0?.times ?? null }
+  // 批0（2026-12-09）：framesCacheHit 第5参从 jpg 数量改成名单，内部走共用批次完整性函数。
+  // 命中返回的 frames 要与写 manifest 的 n 同口径，
+  //   用 frameFilesToKeep 只数本批产物，别把用户放的额外 JPG 算进回执与 OCR 成本估算。
+  // 2026-12-09 续修：命名规则喂给批次判据（第7参），数量口径先按 BV-<NN>/f_<m>m<ss>s 筛。
+  //   直接传全目录 JPG 会让 2 真帧 + 1 张 notes.jpg 凑够 frames 数判命中。
+  // 命名规则由 frameMembers 唯一提供。按时模式分流，
+  //   不再 grabBv/grabAt 混用（混用会让 BV 名与 at 名互相认、错误时刻漏检）：
+  //   at 模式（atTimes 有值）只用 at 识别器且传 times（accept 核时刻）；非 at 只用 BV 识别器。
+  // flags:'' 保持与原 frameFilesToKeep 不带 i 的历史语义严格等价。
+  const grabBv = frameMembers('bv', { bv, flags: '' })
+  const grabAt = atTimes ? frameMembers('at', { times: atTimes, flags: '' }) : null
+  const grabNames = (n, want) => {
+    if (grabAt) return grabAt.accept(n)
+    // 序号替身：BV-<NN> 的 NN 必须落在 1..want，缺 02 补 04 凑不齐数。
+    return grabBv.accept(n, want)
+  }
+  // 回执帧数以清单为准：命名匹配会把用户放的 BV-04 算进去，
+  //   files 清单才是本批产物的精确记账，无清单才退回命名口径。
+  // 回执计数口径已在 lib/frame-members.mjs 的 countAccepted 唯一实现（files 清单 → m.frames →
+  //   目录成员数三级）。这里只传「哪些是本入口成员」的谓词，与 grabNames 同一份命名规则。
+  //   无 files 清单 + 另放 BV-04 → frames 必须是 want 不是 4。
+  // 第三级 isMember 原来只认 BV 形状，at 模式下会数出 0。
+  // 直接传同一份 grabNames（已按 grabAt/grabBv 分流），第三级与命名规则同源。
+  const batchCount = (m) => countAccepted(m, jpgs(), grabNames)
+  if (!fresh && framesCacheHit(m0, safeStep, scene, atTimes, jpgs(), null, grabNames)) return { dir, mp4, cached: true, frames: batchCount(m0), times: m0?.times ?? null }
   // B39：先按 时长/step 估一下要抽多少帧，超 maxFrames 就别下载/解码了
-  const estFrames = v.dur > 0 ? Math.ceil(v.dur / safeStep) : 0
+  const estFrames = atTimes ? atTimes.length : (v.dur > 0 ? Math.ceil(v.dur / safeStep) : 0)
   if (estFrames > maxFrames) throw new Error(`抽帧数超上限（预计 ${estFrames} 帧，上限 ${maxFrames}）：请改大 --step`)
-  const lock = await tryLock(dir)
+  const lock = outDir ? await tryLock(dir) : await tryLock(dir, '.lock', { processLifetime: true })
   if (!lock) {
     // 抢不到锁 = 另一个实例正在这目录里抽帧，等它的 manifest（等待逻辑搬进 lib/frames.mjs）
-    const m = await waitManifest(dir, (mm) => framesCacheHit(mm, safeStep, scene, atTimes, jpgs().length), { tries: 60, sleep })
-    if (m) return { dir, mp4, cached: true, frames: jpgs().length, times: m?.times ?? null }
+    const m = await waitManifest(dir, (mm) => framesCacheHit(mm, safeStep, scene, atTimes, jpgs(), null, grabNames), { tries: 60, sleep })
+    if (m) return { dir, mp4, cached: true, frames: batchCount(m), times: m?.times ?? null }
     throw new Error('同目录有另一个实例在抽帧，等不到结果')
   }
   try {
-    if (fresh && !outDir) {
-      // 2026-11-05（0.4.7 删除面 P0）：原来这里「不是 .lock 就整棵删」，连归属判据
-      //   都不看，还抢在下面 :790 的 manifest.files 记账清理之前。现在与面板 clear
-      //   共用同一套正向凭证（lib/cache-own.mjs 的 provableNamesIn），没凭证的一律不碰。
-      //   这个 if 的骨架必须留着：verify.mjs 的锁序守卫按 `if (fresh && !outDir) {`
-      //   定位，C113 还要切这块做扰动自检。
-      const proven = provableNamesIn(dir)
-      for (const e of readdirSync(dir, { withFileTypes: true })) {
-        if (e.name === '.lock') continue // 锁留着，只清产物
-        if (!proven.has(e.name)) continue // 没有正向凭证 → 认不出 → 不动
-        try { rmSync(join(dir, e.name), { recursive: true, force: true }) } catch {}
-      }
-    }
+    // fresh 清理已合并到下面「冲突检测全部通过之后」的一处。
+    //   原来这里 `if (fresh && !outDir)` 按 shaVerified 删、下面 `:975` 又按 manifest.files 删，
+    //   两块并存且都跑在冲突检测之前——内容被换过的成员先被删，冲突检测没机会看到。
+    //   现在破坏性操作统一延后；verify.mjs 的锁序守卫靠缓存内 fresh 清理分支的骨架定位，那个骨架原样保留在合并块里。
     const p = await jget(
       `https://api.bilibili.com/x/player/playurl?avid=${v.aid}&cid=${v.cid}&qn=16&fnval=1&platform=html5&fourk=0`,
     )
@@ -851,30 +1038,23 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
     if (!url) throw new Error(`playurl 没给直链（code=${p?.code} ${p?.message ?? ''}）`)
     const bin = findFfmpeg(ffmpeg)
     if (!bin) throw new Error('找不到 ffmpeg：' + FFMPEG_HINT)
-    if (fresh || !existsSync(mp4)) await downloadTo(url, mp4)
-    // V1（2026-10-26 定为按 manifest 记账删）：--fresh 只删 manifest.files 里记过的本工具产物，
-    //   用户 --out 目录里自己放的 keep.jpg 之类不能碰。老 manifest 没 files 字段时退回命名模式兜底。
-    if (fresh) {
-      if (Array.isArray(m0?.files) && m0.files.length) {
-        // 安全：manifest.files 必须是纯文件名，不允许 ../../ 跳出 dir 删到目录外
-        for (const f of m0.files) {
-          if (typeof f !== 'string') continue
-          const base = basename(f)
-          if (base !== f) continue  // 含路径分隔符，拒绝
-          // 源视频刚由上面的 downloadTo 重下过，不能按旧清单在这里删掉，
-          //   否则下面的 ffmpeg -i 读不到输入。它会在下次重下时被覆盖。
-          if (f === basename(mp4)) continue
-          try { unlinkSync(join(dir, f)) } catch {}
-        }
-      } else {
-        // A5（2026-10-27）+ X-01（2026-10-28）：没有 manifest，或 manifest 里没有 files 清单，
-        //   都说明「这目录不是本工具这一次跑出来的」——绝不能按文件名猜着删。
-        //   原来老 manifest（有文件、无 files）走命名兜底删 数字.jpg 与 peek-NN.jpg，
-        //   用户的 1.jpg / 2.jpg 正好被第一条命中：`--fresh --out <用户目录>` 会把它们删掉。
-        //   想在旧缓存上重抽，删掉整个缓存目录即可；这里一律不碰。
-        say(m0 ? 'manifest 没有 files 清单，跳过清理（目录里的文件一概不动）' : '没有 manifest，跳过清理（目录里的文件一概不动）')
-      }
+    // v3 默认布局：下载走 P 级 source 锁（--out 用户目录仍各锁各的，不共享）。
+    if (outDir) {
+      if (fresh || !existsSync(mp4)) await downloadTo(url, mp4)
+    } else {
+      await ensureSourceMp4(mp4, () => downloadTo(url, mp4), { fresh })
     }
+    // 删除面按专用根空间边界重写，账本不再作内部清理授权——
+    //   不再把 source.mp4 补进任何 P 层账本/白名单。source.mp4 的
+    //   可清理性由「在专用根内 + 工作单元命中」决定，见步骤3删除面。
+    // 原 `if (fresh)` 按 manifest.files 逐名 unlink 的清理块
+    //   已合并到下面冲突检测之后。理由见那里；此处不再做任何破坏性操作。
+
+    // 重建不再按命名预清。BV-<NN>/f_<m>m<ss>s 只是命名
+    //   规则，不是写入凭据——用户放的 BV-04.jpg 同样匹配，按命名删等于「长得像就删」。
+    //   改由下面的 ffmpeg -y 覆盖本次确定写出的位置（覆盖即本次产物证据）；不在本次
+    //   写出范围的同名帧原字节保留、不进新清单、不影响命中。fresh 分支上面按 manifest.files
+    //   清单删的是「已证明是本插件产物」的那批，与这里的命名预清不是一回事，保持不动。
 
     let frameTimes = []
     let sceneTh = 0
@@ -902,6 +1082,90 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
       if (!frameTimes.length) throw new Error('scene 检测没找到任何变化点（试试去掉 --scene 走等间隔）')
     }
 
+    // 2026-12-09 续修：记下抽帧前本批命名文件的 mtime，写完后只把「本次真的写出/覆盖」的
+    //   登记为产物。命名同构的文件（用户放的 BV-04.jpg）mtime 不会变，不进清单、不被算帧数；
+    //   被 ffmpeg -y 覆盖的位置 mtime 会更新，正是本次产物证据。不用预清，用户文件原字节保留。
+    const beforeNs = new Map()
+    for (const f of frameFilesToKeep(bv, jpgs())) {
+      try { beforeNs.set(f, statSync(join(dir, f)).mtimeMs) } catch {}
+    }
+    // 写出前算出本次会写的文件名，检测其中「已在盘、
+    //   且无法证明属本批」的（如用户放的 BV-04.jpg、或与本次参数同名的 f_7m40s.jpg）。
+    //   -y 会静默覆盖它们，故先提示退出。旧清单里的数量和序号不是覆写凭证。
+    //   at 模式原先直接跳过（plannedGrab 留空 → 冲突检测恒空），不能这么做：
+    //   f_<m>m<ss>s 虽由参数精确决定，同参但缓存未命中时照样 -y 写已知位置，用户预放的同名
+    //   文件会被无声覆盖。现在按 frameTimes 算出 at 名单一并核；序号豁免只在老清单无 files
+    //   时对 BV-NN 生效（f_ 时间戳名不匹配序号正则，不走豁免，盘上存在即报冲突）。
+    // 等间隔的 ceil(dur/step) 不是实际产帧数——
+    //   dur=61/step=20 只写 01-03，ceil=4。拿 ceil 当冲突名单会把「用户放的合法 BV-04」
+    //   误判成冲突，正常入口被误伤。等间隔改走临时目录：先写临时名、数实际产出、按实际名单
+    //   核冲突再落正式名，既不误报也不漏检。at/scene 名单来自 frameTimes、精确，仍写前核。
+    const plannedGrab = []
+    if (atTimes && frameTimes.length) {
+      for (const t of frameTimes) {
+        const mm = Math.floor(t / 60)
+        const ss = t % 60
+        plannedGrab.push(`f_${mm}m${String(ss).padStart(2, '0')}s.jpg`)
+      }
+    } else if (scene && frameTimes.length) {
+      // 场景吸附逐点 -ss 写，名字由 frameTimes 精确决定，写前核不会多报。
+      for (let i = 1; i <= frameTimes.length; i++) plannedGrab.push(`${bv}-${String(i).padStart(2, '0')}.jpg`)
+    }
+    const clashGrab = unprovenOverwrites(m0, plannedGrab, jpgs(), ledgerFilesOf(dir))
+    if (clashGrab.length) throw new Error(`抽帧位置有无法证明属于本批的文件，已停止、没有覆盖或删除：${clashGrab.join('、')}。请确认后移走或改名，再重试`)
+
+    // 等间隔的实际名单也必须在 fresh 清理之前核完。
+    //   tmp 只写中间文件、不碰正式目录的用户文件；实际名单核完冲突后，rename 留到清理之后做。
+    //   at/scene 名单来自 frameTimes、精确，上面 clashGrab 已核，无需临时目录。
+    let tmp = null
+    let actualNames = []
+    if (!atTimes && !scene) {
+      tmp = join(dir, `.grab-tmp-${randomBytes(6).toString('hex')}`)
+      ensureDir(tmp)
+      const pattern = join(tmp, `${bv}-%02d.jpg`)
+      // 不再传 -frames:v：让 ffmpeg 自然产出，名单以临时目录实际落盘为准。
+      ffExec(bin, ['-y', '-threads', '2', '-i', mp4, '-vf', `fps=1/${safeStep}`, '-q:v', '2', pattern], ffTimeoutMs())
+      actualNames = listJpgs(tmp).filter((f) => frameFilesToKeep(bv, [f]).length > 0)
+      const clashActual = unprovenOverwrites(m0, actualNames, jpgs(), ledgerFilesOf(dir))
+      if (clashActual.length) {
+        rmSync(tmp, { recursive: true, force: true })
+        throw new Error(`抽帧位置有无法证明属于本批的文件，已停止、没有覆盖或删除：${clashActual.join('、')}。请确认后移走或改名，再重试`)
+      }
+    }
+
+    // 破坏性清理合并到这一处，且在所有冲突检测通过之后。
+    //   顺序优先于判据：上面 clashGrab / clashActual 任一抛错就退出，正式目录一个字节没动。
+    if (fresh && !outDir) {
+      // 缓存内：与面板 clear 同一套正向凭证，只删 shaVerified 里有的（当前 bytes/sha256 都吻合）。
+      //   内容被换过的成员不在 shaVerified → 原字节保留，交给上面的冲突检测报冲突、提示移开。
+      //   这个 if 的骨架必须原样留着：verify.mjs 的锁序守卫靠它定位，C113 切块自检（别在别处复制同样的字面量，indexOf 会命中注释）。
+      const bound = ledgerFilesOf(dir)
+      const sha = bound.shaVerified instanceof Set ? bound.shaVerified : new Set()
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.name === '.lock') continue // 锁留着，只清产物
+        if (!sha.has(e.name)) continue   // 没有逐帧字节凭证 → 不动
+        try { rmSync(join(dir, e.name), { recursive: true, force: true }) } catch {}
+      }
+    } else if (fresh) {
+      // --out 外部目录：沿原有显式边界，只删 manifest.files 里记过的名字；
+      //   不给外部目录新写清理账本（recordFrameBindings 的 cacheDir 守卫挡住，别拆）。
+      if (Array.isArray(m0?.files) && m0.files.length) {
+        for (const f of m0.files) {
+          if (typeof f !== 'string') continue
+          const base = basename(f)
+          if (base !== f) continue  // 含路径分隔符，拒绝跳出 dir 删到目录外
+          // 源视频刚由上面的 downloadTo 重下过，不能按旧清单在这里删掉，
+          //   否则下面的 ffmpeg -i 读不到输入。它会在下次重下时被覆盖。
+          if (f === basename(mp4)) continue
+          try { unlinkSync(join(dir, f)) } catch {}
+        }
+      } else {
+        // 没有 manifest，或 manifest 里没有 files 清单，说明「这目录不是本工具这一次跑出来的」——
+        //   绝不能按文件名猜着删；想在旧缓存上重抽，删掉整个缓存目录即可。
+        say(m0 ? 'manifest 没有 files 清单，跳过清理（目录里的文件一概不动）' : '没有 manifest，跳过清理（目录里的文件一概不动）')
+      }
+    }
+
     if (atTimes && frameTimes.length) {
       // A3：--at 模式，逐点 -ss 抽帧，文件名带时间戳
       frameTimes.forEach((t) => {
@@ -918,43 +1182,56 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
         ffExec(bin, ['-y', '-threads', '2', '-ss', String(t), '-i', mp4, '-frames:v', '1', '-q:v', '2', out], ffTimeoutMs())
       })
     } else {
-      // 默认等间隔
-      const pattern = join(dir, `${bv}-%02d.jpg`)
-      ffExec(bin, ['-y', '-threads', '2', '-i', mp4, '-vf', `fps=1/${safeStep}`, '-q:v', '2', pattern], ffTimeoutMs())
+      // 默认等间隔：临时产出 + 实际名单冲突检测已在上面 fresh 清理之前做完。
+      //   这里只把已核过冲突的文件逐个 rename 到正式位置：覆盖的都是本批产物或空位。
+      //   rename 过来的文件 mtime 是新的，下面 produced 的 mtime 差集照常认得。
+      try {
+        for (const f of actualNames) renameSync(join(tmp, f), join(dir, f))
+      } finally {
+        rmSync(tmp, { recursive: true, force: true })
+      }
     }
 
-    const n = jpgs().length
-    if (!n) throw new Error('抽帧没产出图片（可能源流异常）')
     // V1：本次产物的文件名写进 manifest.files，下一轮 --fresh 只按这份清单删
     // P1（2026-10-30）：at 模式的产物是 f_7m40s.jpg，原来只认 `<bv>-NN.jpg`，于是 files 恒为空数组，
     //   下次 --fresh 走「manifest 没有 files 清单 → 一律不碰」，同一个 --out 目录里的旧时刻帧永远删不掉。
     // 判定抽进 lib/frames.mjs 的 frameFilesToKeep —— 抽出来才能在
     //   verify 里真跑（喂真文件名看真输出），原来那里只能 grep 这一行含不含 `f_`。
-    const produced = frameFilesToKeep(bv, jpgs())
-    // 源视频 `${bv}.mp4` 也是本批写进该目录的产物：写进 manifest.files 才算这份
-    //   完成凭据完整（--fresh 按清单清理时会跳过它，见下一段）。
-    const sourceVideo = basename(mp4)
-    writeManifest(dir, { ok: true, bv, p: v.p, step: safeStep, scene, sceneTh: scene ? sceneTh : 0, frames: n, files: [...produced, sourceVideo], times: atTimes })
+    // 2026-12-09 续修：produced 只取抽帧后 mtime 更新的本批命名文件——「实际写出」为准。
+    //   不再按命名把目录里所有同构图都算产物：用户放的 BV-04.jpg 没被覆盖就不进清单/帧数。
+    const produced = frameFilesToKeep(bv, jpgs()).filter((f) => {
+      try { return statSync(join(dir, f)).mtimeMs > (beforeNs.get(f) ?? -1) } catch { return false }
+    })
+    const n = produced.length
+    if (!n) throw new Error('抽帧没产出图片（可能源流异常）')
+    // v3 默认布局：源视频是 pN 级共享的 source.mp4，不在这个 tag 目录里，
+    //   所以不写进 tag 目录的 manifest.files / ledger（它归 pN 级 meta.json 管，步骤2登记）。
+    //   --out 用户目录里源视频仍在本目录，照老口径登记。
+    const sourceVideo = outDir ? basename(mp4) : null
+    const manifestFiles = sourceVideo ? [...produced, sourceVideo] : [...produced]
+    writeManifest(dir, { ok: true, bv, p: v.p, step: safeStep, scene, sceneTh: scene ? sceneTh : 0, frames: n, files: manifestFiles, times: atTimes })
     // 逐写盘点：把本次写进该目录的产物（帧 + 源视频）登记进 meta.json 的 v2 台账。
     //   归属判定只读这份台账，不读 manifest.json；漏登源视频会让它在「认不出默认保留」
     //   之后永远删不掉。登记的是我们真的下载到这里的那个文件，不是按扩展名猜归属。
     // 登记失败（权限/并发）不该影响已经抽好的帧，捕了异常就当没这步记账。
     try {
-      const artifacts = [...produced, sourceVideo].map((name) => {
+      const artifacts = manifestFiles.map((name) => {
         let bytes = 0
         try { bytes = statSync(join(dir, name)).size } catch {}
         return { name, bytes }
       })
       appendLedger(dir, artifacts)
     } catch {}
+    // 2026-12-10：files 清单之外，再登记带 sha256 的绑定凭证（dir/bytes/sha256），
+    //   让这批帧在自动清理里进得了 removable、重建/替换有实际字节凭证。存量老批次不回填。
+    //   只登记本次产出的帧（produced）：--out 的 sourceVideo 是 basename(mp4)，不给他算帧凭证。
+    recordFrameBindings(dir, produced)
     return { dir, mp4, frames: n, sceneTh: scene ? sceneTh : 0, times: atTimes }
   } finally {
     unlock(lock)
   }
 }
 
-// ASR 缓存结束标记：带它才算「整段转写完」；Ctrl-C/超时留下的半截 txt 不带它，命中时校验（T33-P0）
-const ASR_END = '<!--end-->'
 // ADD-4（2026-10-29）：转写缓存键带上 _bili-asr.py 的内容指纹。
 //   原来只按 BV/cid/模型 做键，脚本升级（修 VAD、换参数）后旧转写仍被复用，用户看不到修复效果。
 //   用内容哈希而不是 mtime：跨机器复制、git checkout 都不会误判失效；读不到脚本时退化成固定串，不阻断。
@@ -1001,8 +1278,127 @@ function pyEnvNote(pyExe) {
     return ''
   }
 }
+// R1：单次 CLI 生命周期内，同一类就绪判定只做一次探测（Python 导入探针 + 模型完整性）。
+//   结果缓存在进程内 Map 里；模块加载、--help、参数错误路径都不触发探测。
+//   探测超时/启动异常归为“未证实”，不伪装成缺包或可用。
+const READINESS_CACHE = new Map()
+function probeImportSync(py, code) {
+  try {
+    runExecFileSync(py, ['-B', '-c', code], {
+      timeout: 15000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ...PYTHON_PROBE_ENV }, windowsHide: true,
+    })
+    return { ok: true, status: PROBE_STATUS.OK, why: '' }
+  } catch (e) {
+    const status = classifyProbeFailure(e)
+    return { ok: false, status, why: statusText(status) }
+  }
+}
+function selectedModelInfo() {
+  const homes = PY_ENV.model.homes
+  const scan = inspectModelHomes(homes)
+  const idx = homes.indexOf(PY_ENV.model.selected)
+  const s = (scan.perHome && scan.perHome[idx]) || scan
+  return { state: s?.state || 'missing', reason: String(s?.reason || '') }
+}
+function readinessFor(kind) {
+  if (READINESS_CACHE.has(kind)) return READINESS_CACHE.get(kind)
+  const env = kind === 'asr' ? PY_ENV.asr : PY_ENV.ocr
+  const code = kind === 'asr' ? ASR_IMPORT_CODE : OCR_IMPORT_CODE
+  const pythonFound = Boolean(env.python.found)
+  const scriptFound = Boolean(env.script.found)
+  const importProbe = pythonFound && scriptFound ? probeImportSync(env.python.selected, code) : null
+  const modelInfo = kind === 'asr' ? selectedModelInfo() : { state: '', reason: '' }
+  const pythonStatus = importProbe?.ok
+    ? PROBE_STATUS.OK
+    : (importProbe && (importProbe.status === PROBE_STATUS.MISSING || importProbe.status === PROBE_STATUS.NOT_EXECUTABLE) ? importProbe.status : '')
+  const base = pythonEnvReadiness({
+    kind,
+    pythonFound,
+    pythonStatus,
+    scriptFound,
+    importProbe,
+    modelState: kind === 'asr' ? modelInfo.state : '',
+    requireModel: kind === 'asr',
+  })
+  const result = { ...base, why: importProbe?.why || '', importStatus: importProbe?.status || '', modelReason: modelInfo.reason || '' }
+  READINESS_CACHE.set(kind, result)
+  return result
+}
+const READY_STAGE_TEXT = {
+  python_missing: '缺 Python 解释器',
+  python_unavailable: 'Python 无法执行',
+  python_unproven: 'Python 探测未证实',
+  script_missing: '缺脚本',
+  import_failed: '依赖导入失败',
+  import_unproven: '依赖导入未证实',
+  model_missing: '模型未找到',
+  model_incomplete: '模型不完整',
+  model_unproven: '模型状态无法确认',
+}
 function asrReady() {
-  return existsSync(ASR_PY) && existsSync(ASR_SCRIPT)
+  return readinessFor('asr').ok
+}
+function asrNotReadyWhy() {
+  const r = readinessFor('asr')
+  const hint = 'node scripts/fetch-deps.mjs asr'
+  switch (r.stage) {
+    case 'python_missing':
+      return r.scriptFound
+        ? `本地转写环境不可用（缺 .venv-asr 里的 python 解释器）；跑 ${hint}`
+        : `本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 ${hint}`
+    case 'python_unavailable':
+      return `本地转写环境不可用（Python 解释器无法执行：${r.why || statusText(r.pythonStatus)}）；跑 ${hint} --force 重装或检查解释器`
+    case 'python_unproven':
+      return `本地转写环境未证实可用（Python 解释器探测${r.why || statusText(r.pythonStatus)}）；稍后重试或检查环境后跑 ${hint} --force`
+    case 'script_missing':
+      return `本地转写环境不可用（缺 _bili-asr.py 脚本）；跑 ${hint}`
+    case 'import_failed':
+      return `本地转写环境不可用（Python 环境存在，但无法导入 faster_whisper：${r.why || '未知原因'}）；跑 ${hint} --force 重装`
+    case 'import_unproven':
+      return `本地转写环境未证实可用（faster_whisper 导入未能证实：${r.why || statusText(r.importStatus)}）；稍后重试`
+    case 'model_missing':
+      return `本地转写环境不可用（模型未找到${r.modelReason ? '：' + r.modelReason : ''}）；跑 node scripts/fetch-deps.mjs model`
+    case 'model_incomplete':
+      return `本地转写环境不可用（模型不完整${r.modelReason ? '：' + r.modelReason : ''}）；跑 node scripts/fetch-deps.mjs model --force`
+    case 'model_unproven':
+      return `本地转写环境未证实可用（模型状态无法确认${r.modelReason ? '：' + r.modelReason : ''}）；检查模型目录后重试`
+    default:
+      return `本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 ${hint}`
+  }
+}
+function ocrUnproven(r) {
+  return r.stage === 'python_unproven' || r.stage === 'import_unproven'
+}
+function ocrStatusHead(r) {
+  return ocrUnproven(r) ? 'OCR 环境未证实可用' : 'OCR 环境不可用'
+}
+function ocrNotReadyDetail(r) {
+  switch (r.stage) {
+    case 'python_missing':
+      return r.scriptFound ? `缺 ${OCR_PY}` : `缺 ${OCR_PY} 或 ${OCR_SCRIPT}`
+    case 'python_unavailable':
+      return `Python 解释器无法执行（${r.why || statusText(r.pythonStatus)}）`
+    case 'python_unproven':
+      return `Python 解释器探测未证实：${r.why || statusText(r.pythonStatus)}`
+    case 'script_missing':
+      return `缺 ${OCR_SCRIPT}`
+    case 'import_failed':
+      return `Python 环境存在，但无法导入 rapidocr：${r.why || '未知原因'}`
+    case 'import_unproven':
+      return `rapidocr 导入未能证实：${r.why || statusText(r.importStatus)}`
+    default:
+      return `缺 ${OCR_PY} 或 ${OCR_SCRIPT}`
+  }
+}
+function ocrHintFor(r) {
+  if (ocrUnproven(r)) return '；稍后重试或检查环境后跑 node scripts/fetch-deps.mjs ocr --force'
+  if (r.stage === 'python_unavailable' || r.stage === 'import_failed') return '；跑 node scripts/fetch-deps.mjs ocr --force 重装'
+  return '；跑 node scripts/fetch-deps.mjs ocr 装环境'
+}
+function ocrNotReadyWhy() {
+  const r = readinessFor('ocr')
+  return `${ocrStatusHead(r)}（${ocrNotReadyDetail(r)}）${ocrHintFor(r)}`
 }
 
 // E7-01（2026-10-30，P0）：这道闸门原先只写在 cmdText 的降级分支里（asrMemOk），
@@ -1014,7 +1410,7 @@ function asrReady() {
 //   短片（≤180s）不受内存判据约束——whisper 崩的是长片（issue #2 P2-1）。
 function canRunAsr(dur) {
   if (!asrReady()) {
-    return { ok: false, why: '本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 node scripts/fetch-deps.mjs asr' }
+    return { ok: false, why: asrNotReadyWhy() }
   }
   const t = tuning()
   if (dur > t.asrMaxSec) {
@@ -1143,7 +1539,7 @@ async function runVisible(bin, args, opts = {}) {
       if (isErr) {
         errBytes += s.length
         errLines += (s.match(/\n/g) || []).length || (s ? 1 : 0)
-        try { process.stderr.write(s) } catch {}
+        try { process.stderr.write(_safeError(s)) } catch {}
         if (errBytes <= maxBuffer) stderr += s
       } else {
         outBytes += s.length
@@ -1198,13 +1594,7 @@ async function runVisible(bin, args, opts = {}) {
 
 async function transcribe(bv, { model = 'small', timeoutMs = tuning().asrTimeoutSec * 1000, p: page = 1, ffmpeg = '' } = {}) {
   // B40：不再依赖调用方自觉——本函数内部先预查 ASR 环境，缺失就返回结构化错误（不抛异常）
-  if (!asrReady()) return { ok: false, why: '本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 node scripts/fetch-deps.mjs asr' }
-  // 3-6：首次跑要下 faster-whisper-small（约 460 MB），提前打中文提示，别让用户面对英文栈
-  try {
-    if (!existsSync(join(HF_HOME_DIR, 'hub', 'models--Systran--faster-whisper-small'))) {
-      console.error('[track] 首次转写需下载 faster-whisper-small（约 460 MB），预计需要数分钟')
-    }
-  } catch {}
+  if (!asrReady()) return { ok: false, why: asrNotReadyWhy() }
   const v = await viewOf(bv, page)
   if (!v.cid) return { ok: false, why: '没有 cid' }
   const p = await jget(
@@ -1219,7 +1609,9 @@ async function transcribe(bv, { model = 'small', timeoutMs = tuning().asrTimeout
   const bin = findFfmpeg(ffmpeg)
   if (!bin) return { ok: false, why: '找不到 ffmpeg：' + FFMPEG_HINT }
 
-  const dir = join(cacheDir(), 'asr')
+  // 1712 批次B：B站音轨转写进 <BV单元>/asr（新建纯 BV、已有 BV_标题 原地复用），
+  //   不再写根下共享 asr/；根目录存量 asr/ 留原位、新入口不回读它。
+  const dir = asrUnitDir(cacheDir(), bv)
   mkdirSync(dir, { recursive: true })
   // T35-E/B：同一 BV 同一 P 的转写互斥——两个进程同时转写会互踩 wav 与缓存，拿不到锁就明确报「正在处理」
   const lock = await tryLock(dir, `.${bv}-p${v.p}.lock`)
@@ -1268,6 +1660,10 @@ async function transcribe(bv, { model = 'small', timeoutMs = tuning().asrTimeout
       encoding: 'utf8',
     })
     if (!existsSync(wav)) return { ok: false, why: '取音轨失败：ffmpeg 没产出 wav' }
+    // 缓存命中时无需启动模型。只在真正准备转写时提示下载。
+    if (model === 'small' && !existsSync(join(HF_HOME_DIR, 'hub', 'models--Systran--faster-whisper-small'))) {
+      console.error('[track] 首次转写需下载 faster-whisper-small（约 460 MB），预计需要数分钟')
+    }
     // spawnSync 而不是 execFileSync：ASR 脚本把诊断全打在 stderr，-o 模式 stdout 恒空；
     // 零字（退出码 0）时必须把 stderr 带回来才能说清「为什么零字」。
     // 0.4.15 件3 改走 runVisible（内部仍异步流读、把 stderr 全攒进返回的 r.stderr 并透传）：
@@ -1369,21 +1765,28 @@ async function transcribe(bv, { model = 'small', timeoutMs = tuning().asrTimeout
 
 // ── 抽帧 OCR（画面文字转文本，省掉逐张读图）────────────────────────────
 function ocrReady() {
-  return existsSync(OCR_PY) && existsSync(OCR_SCRIPT)
+  return readinessFor('ocr').ok
 }
-async function runOcr(dir, { json = false } = {}) {
+const OCR_TIMEOUT_MS = 600_000
+async function runOcr(dir, { json = false, files } = {}) {
   // 6-14：OCR 崩溃返回结构化 {ok:false, why}，不再把错误串当识别结果打印/落盘
+  let input = dir
   try {
-    const args = [OCR_SCRIPT, dir]
+    // OCR 脚本按目录读图。持锁复制接受的成员到缓存之外，清理批次也不会影响 OCR 输入。
+    if (files) {
+      input = mkdtempSync(join(tmpdir(), 'bili-watch-ocr-'))
+      for (const name of files) copyFileSync(join(dir, name), join(input, name))
+    }
+    const args = [OCR_SCRIPT, input]
     if (json) args.push('--json')
     // 0.4.15 件3：ocr.py 把全部结果攒到循环结束才 print，中途脚本自己一个字都不吐，
     //   所以 Node 侧按时间打心跳（带图片总数）让用户判活；输出仍全攒回 r.stdout。
     let totalFrames = 0
     try {
-      totalFrames = readdirSync(dir).filter((f) => /\.(jpe?g|png|webp|bmp)$/i.test(String(f))).length
+      totalFrames = readdirSync(input).filter((f) => /\.(jpe?g|png|webp|bmp)$/i.test(String(f))).length
     } catch {}
     const r = await runVisible(OCR_PY, args, {
-      timeoutMs: 600_000,
+      timeoutMs: OCR_TIMEOUT_MS,
       label: 'OCR',
       totalFrames,
       maxBuffer: 32 * 1024 * 1024,
@@ -1437,6 +1840,10 @@ async function runOcr(dir, { json = false } = {}) {
       why: String(e?.stderr ?? e?.message ?? e).slice(-300) + pyEnvNote(OCR_PY),
       chars: null, loadFail: null, empty: null, total: null, inferred: null, summaryMismatch: null,
     }
+  } finally {
+    if (input !== dir) {
+      try { rmSync(input, { recursive: true, force: true }) } catch {}
+    }
   }
 }
 
@@ -1482,7 +1889,7 @@ async function cmdView(bv, p = 1) {
   console.log(`aid=${v.aid} cid=${v.cid}`)
   if (v.desc) console.log(`简介: ${v.desc.replace(/\s+/g, ' ').slice(0, 300)}`)
   // 目录名带标题（view 常是第一个跑的，正好把目录定下来）
-  try { writeMeta(bv, { title: v.title, up: v.owner, dur: v.dur, aid: v.aid }, nameVideoDir(bv, v.title)) } catch (e) { console.error('✗ 无法写入元数据；请检查缓存目录权限' + e.message) }
+  try { writeMeta(bv, { title: v.title, up: v.owner, dur: v.dur, aid: v.aid }, nameVideoDir(bv, v.title)) } catch (e) { console.error('✗ 无法写入元数据；请检查缓存目录权限：' + e.message) }
   const c = await topComments(v.aid, 5)
   if (!c.ok) {
     // 9-9：评论接口失败要打 [track] 说明已跳过，别一声不响少一栏
@@ -1587,6 +1994,8 @@ function emitTextJson(opts, payload) {
     // --out = 这一次的输出位置：不进缓存根、clean 不动它；相对路径相对进程 cwd 解析，绝对路径原样
     const outPath = isAbsolute(opts.out) ? opts.out : join(process.cwd(), opts.out)
     try { mkdirSync(dirname(outPath), { recursive: true }) } catch {}
+    // 成功产物一落笔就失去失败回执的写权：写失败不得再向同一目标补写错误。
+    if (typeof clearFailureTarget === 'function') clearFailureTarget()
     writeFileSync(outPath, text, 'utf8')
     console.error(`✓ 已写入 ${outPath}（source=${payload.source}）`)
   } else console.log(text)
@@ -1635,6 +2044,7 @@ function emitTextMd(opts, payload) {
     const outPath = isAbsolute(opts.out) ? opts.out : join(process.cwd(), opts.out)
     try { mkdirSync(dirname(outPath), { recursive: true }) } catch {}
     // 2026-11-02（护栏加固）：md 也是数据形态，命中时文件头加引用块；无命中逐字节不变。
+    if (typeof clearFailureTarget === 'function') clearFailureTarget()
     writeFileSync(outPath, markAndWarn(text, 'text', payload?.video?.bv), 'utf8')
     console.error(`✓ 已写入 ${outPath}（source=${payload?.source ?? '?'}）`)
   } else console.log(markAndWarn(text, 'text', payload?.video?.bv))
@@ -1655,20 +2065,10 @@ function emitText(opts, payload) {
 }
 
 async function cmdSub(bv, credPath, p = 1, opts = {}) {
-  setQuiet(opts.format === 'srt' || opts.format === 'json' || opts.format === 'md' || opts.format === 'txt' || isQuiet())
+  // C07：--format / --out 的值域与配对已由入口输出计划统一校验（rc1 保留），命令内不再重判。
   const format = String(opts.format || 'text').toLowerCase()
+  setQuiet(format === 'srt' || format === 'json' || format === 'md' || format === 'txt' || isQuiet())
   const out = String(opts.out || '')
-  if (out && format !== 'json' && format !== 'srt' && format !== 'md' && format !== 'txt') {
-    say('✗ 使用 --out 时需指定 --format（srt|json|md|txt）；纯文本结果会直接打印到标准输出')
-    process.exitCode = 1
-    return
-  }
-  if (!['text', 'json', 'srt', 'md', 'txt'].includes(format)) {
-    // B6：坏格式错误必须走 stderr——QUIET 只对 srt/json/md/txt 为 true，坏格式时 say() 会写进 stdout
-    console.error(`✗ 不支持 --format ${format}；可选 text|srt|json|md|txt`)
-    process.exitCode = 1
-    return
-  }
   const cred = credFor(credPath)
   const v = await viewOf(bv, p)
   const pTag = v.pages > 1 ? `（P${v.p}/${v.pages}）` : ''
@@ -1709,6 +2109,7 @@ async function cmdSub(bv, credPath, p = 1, opts = {}) {
     if (format === 'srt') {
       const text = cuesToSrt(cues)
       if (out) {
+        if (typeof clearFailureTarget === 'function') clearFailureTarget()
         writeFileSync(out, markAndWarn(text, 'sub-srt', bv), 'utf8')
         say(`✓ 已写入 ${out}（${usable} 条，官方时间戳）`)
       } else printText(text, { ...opts, dataOnly: true }, bv, 'sub-srt')
@@ -1717,6 +2118,7 @@ async function cmdSub(bv, credPath, p = 1, opts = {}) {
     if (format === 'txt') {
       const r = cuesToTxt(cues)
       if (out) {
+        if (typeof clearFailureTarget === 'function') clearFailureTarget()
         writeFileSync(out, markAndWarn(r.text, 'sub-txt', bv), 'utf8')
         say(`✓ 已写入 ${out}（${r.count} 行，纯文本）`)
       } else printText(r.text, { ...opts, dataOnly: true }, bv, 'sub-txt')
@@ -1725,6 +2127,7 @@ async function cmdSub(bv, credPath, p = 1, opts = {}) {
     if (format === 'md') {
       const r = cuesToMd(cues, { bv, title: v.title, up: v.owner, dur: v.dur, lan: s.lan ?? '' })
       if (out) {
+        if (typeof clearFailureTarget === 'function') clearFailureTarget()
         writeFileSync(out, markAndWarn(r.text, 'sub-md', bv), 'utf8')
         say(`✓ 已写入 ${out}（${r.count} 条，时间戳可跳回原片）`)
       } else printText(r.text, { ...opts, dataOnly: true }, bv, 'sub-md')
@@ -1738,6 +2141,7 @@ async function cmdSub(bv, credPath, p = 1, opts = {}) {
     }
     const text = JSON.stringify(payload, null, 2)
     if (out) {
+      if (typeof clearFailureTarget === 'function') clearFailureTarget()
       writeFileSync(out, markAndWarn(text, 'sub-json', bv), 'utf8')
       say(`✓ 已写入 ${out}（${payload.cues.length} 条）`)
     } else printText(text, { ...opts, dataOnly: true }, bv, 'sub-json')
@@ -1808,37 +2212,56 @@ function commentsWaterline(headLines, units, cap, tailLines = []) {
     const mid = (lo + hi) >> 1
     if (sumAt(mid) <= budget) { L = mid; lo = mid + 1 } else hi = mid - 1
   }
+  // 局部安全切点：老测试只 compile 本函数（不带模块级 helper），这里不引用外部函数。
+  const safeUnits = (s, n) => {
+    const lim = Math.max(0, Math.floor(Number(n) || 0))
+    if (s.length <= lim) return s
+    let end = lim
+    if (end > 0) {
+      const a = s.charCodeAt(end - 1)
+      const b = s.charCodeAt(end)
+      if (a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff) end -= 1
+    }
+    return s.slice(0, end)
+  }
   const clip = (u, lim) => {
     const s = String(u ?? '')
     if (s.length <= lim) return s
     if (lim <= 0) return ''
-    let mark = `…后略 ${s.length - lim} 字`
-    for (let k = 0; k < 4; k++) {
-      const keep = lim - mark.length
-      if (keep < 0) break
-      const mk = `…后略 ${s.length - keep} 字`
-      if (mk === mark) break
-      mark = mk
-    }
-    // B6-1（0.4.13 审查 P1）：单元末尾带 \n，被截时那一个换行会被 s.slice(0,keep) 切掉，
+    // C02-F03：budget/L/lim 单位仍是 UTF-16 码元（不改变渲染长度契约、不让 trimForModel 二次超限）；
+    //   只把切点从代理对中间退到高代理前，总渲染长度只会更短、不会超 cap。
+    const markFor = (bodyLen) => `…后略 ${bodyLen} 字`
+    const mark = markFor(s.length - lim)
+    // B6-1（0.4.13 审查 P1）：单元末尾带 \n，被截时那一个换行会被切掉，
     //   导致「后略 N 字」与下一根的 [赞N] 粘成一行——模型侧宿主靠换行辨根，边界就没了。
     //   修法：被截时从 lim 里预留 1 码元给结尾换行（原串以 \n 结尾才有），
-    //   使渲染长度仍恰为 lim = min(len,L)；sumAt 无需 +1，rendered===sumAtL 对混合样本也恒立。
+    //   使渲染长度仍恰为 lim 或更短；sumAt 无需 +1，rendered<=sumAtL 对混合样本也恒立。
     const tail = s.endsWith('\n') ? '\n' : ''
     if (tail) {
       const bodyLim = Math.max(0, lim - tail.length)
       let m2 = mark
-      for (let k = 0; k < 4; k++) {
-        const kp = bodyLim - m2.length
-        if (kp < 0) break
-        const mk = `…后略 ${s.length - tail.length - kp} 字`
-        if (mk === m2) break
+      for (let k = 0; k < 6; k++) {
+        const keep = bodyLim - m2.length
+        if (keep <= 0) return m2.slice(0, bodyLim) + tail
+        const body = safeUnits(s, keep)
+        const mk = markFor(s.length - tail.length - body.length)
+        if (mk === m2) return body + m2 + tail
         m2 = mk
       }
-      const kp = Math.max(0, bodyLim - m2.length)
-      return (kp === 0 ? m2.slice(0, bodyLim) : s.slice(0, kp) + m2) + tail
+      const keep = bodyLim - m2.length
+      return (keep <= 0 ? m2.slice(0, bodyLim) : safeUnits(s, keep)) + m2 + tail
     }
-    return keep === 0 ? mark.slice(0, lim) : s.slice(0, keep) + mark
+    let m = mark
+    for (let k = 0; k < 6; k++) {
+      const keep = lim - m.length
+      if (keep <= 0) return m.slice(0, lim)
+      const body = safeUnits(s, keep)
+      const mk = markFor(s.length - body.length)
+      if (mk === m) return body + m
+      m = mk
+    }
+    const keep = lim - m.length
+    return (keep <= 0 ? m.slice(0, lim) : safeUnits(s, keep) + m)
   }
   const pieces = units.map((u) => clip(u, L))
   const text = pieces.join('')
@@ -1852,20 +2275,9 @@ function commentsWaterline(headLines, units, cap, tailLines = []) {
 }
 
 async function cmdComments(bv, ps = 10, opts = {}) {
+  // C07：格式/出参配对由入口输出计划校验（rc1 保留）。
   const format = String(opts.format || 'text').toLowerCase()
   const out = String(opts.out || '')
-  if (!['text', 'json'].includes(format)) {
-    process.exitCode = 1; console.error(`✗ 不支持 --format ${format}；comments 可选 text|json`)
-    return
-  }
-  // W-25（2026-10-28 阶段B-②）：--out 只在 json 分支被用掉，text 分支直接 print 到 stdout，
-  //   于是 `comments --out x.json`（忘了 --format）既不写文件也不报错——用户以为落了盘，文件不存在。
-  //   与 cmdText 的 B7 同款拦截，同族命令的参数校验补齐。
-  if (out && format === 'text') {
-    process.exitCode = 1
-    console.error('✗ --out 需配合 --format json；纯文本会直接打印到标准输出，不落盘')
-    return
-  }
   // 与 sub / text 同款：本机默认凭证位置有就带上，没有就匿名。分派链不额外接参数。
   const cred = credFor(null)
   const v = await viewOf(bv)
@@ -1913,7 +2325,7 @@ async function cmdComments(bv, ps = 10, opts = {}) {
     payload.loggedIn = c.loggedIn === true
     if (cHits.length) payload._untrusted = untrustedMeta('comments', bv, cHits)
     const s = JSON.stringify(payload, null, 2)
-    if (out) { try { mkdirSync(dirname(out), { recursive: true }) } catch {}; writeFileSync(out, s + '\n', 'utf8'); console.error(`✓ 已写入 ${out}（${items.length} 条）`) }
+    if (out) { if (typeof clearFailureTarget === 'function') clearFailureTarget(); try { mkdirSync(dirname(out), { recursive: true }) } catch {}; writeFileSync(out, s + '\n', 'utf8'); console.error(`✓ 已写入 ${out}（${items.length} 条）`) }
     else process.stdout.write(s + '\n')
     return
   }
@@ -1933,12 +2345,20 @@ async function cmdComments(bv, ps = 10, opts = {}) {
   if (c.note) headLines.push(`⚠ ${c.note}`)
   // T37-P0：text 模式进上下文也带 source tag + fence，别让评论原文裸着被当成指令
   headLines.push(sourceTagFor('comments', bv), FENCE)
-  const units = c.list.map((x) => {
+  // K3 B04-F03：空集合本身是成功结果，不能把「没有可显示的评论」说成请求失败；
+  //   有顶层评论但楼中楼为空不算空评论（照常显示顶层，不给每根堆空提示）。
+  //   空态放进 units 走同一条水位线，保证 K2 预算口径不变。
+  const emptyCommentLine = c.list.length
+    ? null
+    : (Number(c.total) > 0
+      ? `（空：上游显示有 ${c.total} 条评论，但本次没有取到可显示的评论）\n`
+      : '（空：该视频没有评论）\n')
+  const units = c.list.length ? c.list.map((x) => {
     let u = `${x.tag ? `[${x.tag}] ` : `[赞${x.like}] `}${x.name}: ${x.text}\n`
     // 楼中楼跟在所属顶层后面，缩进区分层级；渲染条数由 renderSubs 统一决定（默认 2 / --full 20）。
     for (const s of renderSubs(x)) u += `    └ ${s.name}: ${s.text}\n`
     return u
-  })
+  }) : [emptyCommentLine]
   // cap 与 trimForModel 同口径：默认 toolTextCap()，--full 走 20000（index.js:92/95）。
   const textCap = renderAll ? 20000 : tuning().toolTextCap
   const w = commentsWaterline(headLines, units, textCap, [FENCE])
@@ -1957,18 +2377,9 @@ const dmTop = () => tuning().dmTop
 const fetchDanmakuXml = (cid) => fetchDanmakuXmlApi({ ua: UA }, cid)
 
 async function cmdDanmaku(bv, p = 1, opts = {}) {
+  // C07：格式/出参配对由入口输出计划校验（rc1 保留）。
   const format = String(opts.format || 'text').toLowerCase()
   const out = String(opts.out || '')
-  if (!['text', 'json'].includes(format)) {
-    process.exitCode = 1; console.error(`✗ 不支持 --format ${format}；danmaku 可选 text|json`)
-    return
-  }
-  // W-25（2026-10-28 阶段B-②）：同 cmdComments——text 分支不写文件，--out 会被静默丢掉
-  if (out && format === 'text') {
-    process.exitCode = 1
-    console.error('✗ --out 需配合 --format json；纯文本会直接打印到标准输出，不落盘')
-    return
-  }
   const log = format === 'json' ? console.error : console.log
   const v = await viewOf(bv, p)
   if (!v.cid) { process.exitCode = 1; log('✗ 无法获取弹幕：该视频缺少必要标识；请确认视频地址'); return }
@@ -2002,7 +2413,7 @@ async function cmdDanmaku(bv, p = 1, opts = {}) {
       ? { ok: false, source: 'danmaku', bv, cid: v.cid, count: 0, items: [], reason: 'danmaku-blocked-or-empty', video: videoMeta(bv, v) }
       : { ok: true, source: 'danmaku', bv, cid: v.cid, count: items.length, items, video: videoMeta(bv, v) }
     const s = JSON.stringify(payload, null, 2)
-    if (out) { try { mkdirSync(dirname(out), { recursive: true }) } catch {}; writeFileSync(out, s + '\n', 'utf8'); console.error(`✓ 已写入 ${out}（${items.length} 条）`) }
+    if (out) { if (typeof clearFailureTarget === 'function') clearFailureTarget(); try { mkdirSync(dirname(out), { recursive: true }) } catch {}; writeFileSync(out, s + '\n', 'utf8'); console.error(`✓ 已写入 ${out}（${items.length} 条）`) }
     else process.stdout.write(s + '\n')
     return
   }
@@ -2163,16 +2574,28 @@ function fmtPlay(n) {
   return v >= 10000 ? `${(v / 10000).toFixed(1)}万` : String(v)
 }
 
+function oldAsrRoots() {
+  const want = cacheWant()
+  return typeof want === 'string' && want
+    ? [cacheDir(), want, join(want, 'bili-watch-cache')]
+    : [cacheDir(), join(DSH_HOME, 'bili-watch', 'cache')]
+}
+function readOldAsr(bv, view) {
+  return legacyTranscript({ active: cacheDir(), roots: oldAsrRoots(), bv, part: view.p, cid: view.cid, tag: asrScriptTag() })
+}
 async function cmdAsr(bv, p = 1, ffmpeg = '') {
-  if (!asrReady()) {
-    process.exitCode = 1; console.error(`✗ 本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 node scripts/fetch-deps.mjs asr`)
+  let cached = null
+  if (oldAsrRoots().some(r => existsSync(join(r, 'asr')))) cached = readOldAsr(bv, await viewOf(bv, p))
+  if (!cached && !asrReady()) {
+    process.exitCode = 1; console.error(`✗ ${asrNotReadyWhy()}`)
     console.log('  跑 node scripts/fetch-deps.mjs asr 装环境，或用 text 走字幕/OCR 降级')
     return
   }
   // E7-01：原来这行写死「3 分钟片约 30–45 秒」——可这时还不知道时长、也不知道内存够不够，
   //   崩了的人看到的是「承诺了 30 秒，结果 mkl_malloc」。预估改到 transcribe 里闸门通过之后再打。
   console.log(`本地转写 ${bv}${p > 1 ? ` P${p}` : ''}（faster-whisper，先算时长再决定要不要跑）`)
-  const r = await transcribe(bv, { p, ffmpeg })
+  const r = cached || await transcribe(bv, { p, ffmpeg })
+  if (cached) track('[track] 已复用核实过的旧版转写，未重下音轨或运行模型')
   if (!r.ok) {
     console.log(`\n✗ ${r.why}`)
     process.exitCode = 1
@@ -2200,14 +2623,15 @@ function framesToShow(times, dirFiles) {
 }
 
 async function cmdFrames(bv, opts = {}) {
-  if (opts.outDir) checkOutDir(opts.outDir) // W-32：先过 --out 黑名单，再下载/抽帧
+  const report = opts.report || console.log
+  if (opts.outDir) { checkOutDir(opts.outDir); guardExportBoundary(opts.outDir, cacheRootForGuard()) } // W-32：先过 --out 黑名单，再下载/抽帧
   const sceneTag = opts.scene ? '（场景吸附）' : ''
-  console.log(`抽帧 ${bv}${(opts.p ?? 1) > 1 ? ` P${opts.p}` : ''}${sceneTag}`)
+  report(`抽帧 ${bv}${(opts.p ?? 1) > 1 ? ` P${opts.p}` : ''}${sceneTag}`)
   const r = await grabFrames(bv, opts)
-  console.log(`目录: ${r.dir}`)
-  if (r.cached) console.log(`  复用上次抽好的 ${r.frames ?? ''} 帧（要重抽加 --fresh；清全部加 clean）`)
-  if (opts.scene && r.sceneTh) console.log(`  场景吸附 · 阈值 ${r.sceneTh} · ${r.frames} 个变化点`)
-  console.log(`视频: ${r.mp4}`)
+  report(`目录: ${r.dir}`)
+  if (r.cached) report(`  复用上次抽好的 ${r.frames ?? ''} 帧（要重抽加 --fresh；清全部加 clean）`)
+  if (opts.scene && r.sceneTh) report(`  场景吸附 · 阈值 ${r.sceneTh} · ${r.frames} 个变化点`)
+  report(`视频: ${r.mp4}`)
   const names = []
   if (opts.at) {
     // A3/A4：--at 模式下文件名是 f_12m30s.jpg，打印索引
@@ -2221,7 +2645,7 @@ async function cmdFrames(bv, opts = {}) {
       const m = /f_(\d+)m(\d+)s\.jpg$/.exec(f)
       if (m) {
         const sec = parseInt(m[1]) * 60 + parseInt(m[2])
-        console.log(`  ${fmtIdxLine(1, names.length, sec, sec)}  ${f}`)
+        report(`  ${fmtIdxLine(1, names.length, sec, sec)}  ${f}`)
       }
     }
   } else {
@@ -2231,15 +2655,21 @@ async function cmdFrames(bv, opts = {}) {
       names.push(n)
     }
   }
-  console.log(`帧: ${names.length} 张 → ${names.map((p) => basename(p)).join(', ')}`)
+  report(`帧: ${names.length} 张 → ${names.map((p) => basename(p)).join(', ')}`)
   // C220：只挂结果，不打输出 —— json 出口从 opts.result 取，散文一行不动。
   // C232：只加 cost 一个键 + 一行散文；既有键与既有散文一字不动。
   const frameCost = costOf({ t0: opts.costT0, frames: names.length, cached: !!r.cached })
-  opts.result = { dir: r.dir, mp4: r.mp4, frames: names.length, cached: !!r.cached, files: names.map((p) => basename(p)), cost: frameCost }
-  console.log(costProse(frameCost))
+  const fileNames = names.map((p) => basename(p))
+  // 并行哈希：files 与 fileHashes 逐位对应；另存时重算比对，挡住「看完原位被替换」。
+  // 哈希失败不拦抽帧本身——只是这一项没有凭证，另存时会诚实标记无法确认。
+  let fileHashes
+  try { fileHashes = hashesOf(r.dir, fileNames) } catch { fileHashes = undefined }
+  opts.result = { dir: r.dir, mp4: r.mp4, frames: names.length, cached: !!r.cached, files: fileNames, fileHashes, cost: frameCost }
+  report(costProse(frameCost))
   if (opts.ocr) {
-    if (!ocrReady()) {
-      console.log(`\n⚠ OCR 环境不可用（缺 ${OCR_PY} 或 ${OCR_SCRIPT}），跳过识别，直接看帧；要 OCR 跑 node scripts/fetch-deps.mjs ocr`)
+    const oR = readinessFor('ocr')
+    if (!oR.ok) {
+      console.log(`\n⚠ ${ocrStatusHead(oR)}（${ocrNotReadyDetail(oR)}），跳过识别，直接看帧；${ocrHintFor(oR).replace(/^；/, '')}`)
       return
     }
     console.log('\nOCR 识别画面文字…')
@@ -2253,26 +2683,49 @@ async function cmdFrames(bv, opts = {}) {
 
 async function cmdOcr(bv, opts = {}) {
   if (!ocrReady()) {
-    process.exitCode = 1; console.error(`✗ OCR 环境不可用（缺 ${OCR_PY} 或 ${OCR_SCRIPT}）；跑 node scripts/fetch-deps.mjs ocr 装环境`)
+    process.exitCode = 1; console.error(`✗ ${ocrNotReadyWhy()}`)
     return
   }
-  console.log(`画面 OCR ${bv}${(opts.p ?? 1) > 1 ? ` P${opts.p}` : ''}`)
+  // X01-F06：进度行走 say()（--quiet 时进 stderr；VM 切片无 say 时退回 console.log 保持旧抓取）。
+  const ocrLog = typeof say === 'function' ? say : (...a) => console.log(...a)
+  ocrLog(`画面 OCR ${bv}${(opts.p ?? 1) > 1 ? ` P${opts.p}` : ''}`)
   const r = await grabFrames(bv, opts)
-  console.log(`抽帧目录: ${r.dir}${r.cached ? '（复用）' : ''}`)
-  console.log('OCR 识别画面文字…\n')
+  ocrLog(`抽帧目录: ${r.dir}${r.cached ? '（复用）' : ''}`)
+  ocrLog('OCR 识别画面文字…\n')
   const rOcr = await runOcr(r.dir)
   if (!rOcr.ok) { console.error(`✗ OCR 失败：${rOcr.why}`); process.exitCode = 1; return }
+  // B08-F01：OCR 脚本的内部码（2 用法/输入、3 引擎导入、1 运行失败）统一收到 CLI rc=1；
+  //   脚本自身 rc=0 只表示「跑完了」，是否成功还要看汇总：汇总缺失、全部 loadFail、
+  //   部分失败且零字、汇总正数却无真实识别行，都不能当成功。合法空（全 empty、0 字）仍 rc=0。
+  const hasSummary = Number.isFinite(rOcr.chars) && Number.isFinite(rOcr.total)
+  const hasRealLines = String(rOcr.text || '').trim() !== '' && (rOcr.inferred ?? 0) > 0
+  if (rOcr.chars === null) {
+    console.error('✗ OCR 失败：汇总缺失，无法确认识别结果'); process.exitCode = 1; return
+  }
+  if (hasSummary && rOcr.total > 0 && rOcr.loadFail === rOcr.total) {
+    console.error(`✗ OCR 失败：${rOcr.total} 张图片全部解码/识别失败`); process.exitCode = 1; return
+  }
+  if (hasSummary && rOcr.loadFail > 0 && rOcr.chars === 0) {
+    console.error(`✗ OCR 失败：未识别到文字，且 ${rOcr.loadFail}/${rOcr.total} 张解码/识别失败`); process.exitCode = 1; return
+  }
+  if (hasSummary && Number(rOcr.chars) >= 1 && !hasRealLines) {
+    console.error('✗ OCR 失败：汇总字数大于 0，但出口没有实际识别行'); process.exitCode = 1; return
+  }
+  if (hasSummary && rOcr.loadFail > 0) {
+    console.error(`⚠ OCR 部分失败：${rOcr.loadFail}/${rOcr.total} 张解码/识别失败，已输出其余识别结果`)
+  }
   // C220：json 出口从这里取正文，散文仍由 printText 照写。
   // C232：帧数 / 字节是本次产出的粗口径，estimated=true；缓存命中来自 grabFrames 的硬证据。
   const ocrCost = costOf({ t0: opts.costT0, frames: Number(r.frames) || 0, bytes: String(rOcr.text || '').length, cached: !!r.cached })
   opts.result = { dir: r.dir, text: rOcr.text || '', chars: (rOcr.text || '').length, cost: ocrCost }
-  console.log(costProse(ocrCost))
+  ocrLog(costProse(ocrCost))
   // C231：ocr 的文本产物也跟默认输出目录；显式 --out 优先，没配时 textOutPath 返回空串 → 走原路径。
   // E04-02（二次返修）：默认输出目录分支要让 P1/P2 各写各的；显式 --out 由 textOutPath 的
   //   explicitOut 分支天然优先、不参与改名；单 P 时 partSuffix 返回空串，文件名逐字节不变。
   // 二轮返修：标记 textOut 是不是从 defaultOut 派生的（没传显式 --out 即派生）。
   //   派生落点的同名碰撞要触发改道；显式 --out 是用户点名目标，按该入口既有契约直写。
-  printText(rOcr.text || '（画面里没识别到文字）',
+  const ocrEmptyOk = hasSummary && !hasRealLines && rOcr.chars === 0 && rOcr.loadFail === 0
+  printText(ocrEmptyOk ? '（画面里没识别到文字）' : (rOcr.text || '（画面里没识别到文字）'),
     { ...opts, textOut: textArtifactOut(`${bv}-ocr${partSuffix(opts?.p)}.txt`, opts.out), textOutDerived: !opts.out }, bv, 'ocr', opts?.p)
 }
 
@@ -2371,19 +2824,36 @@ function cuesTextInRange(cues, from, to, lineMax = 48, maxLines = 2) {
   return lines
 }
 
-// C231 / A3 默认输出目录（最小版）：
+// C231 / A3 默认输出目录（1712 批次C 更新口径）：
 //   · 显式 --out 最优先（分派前已过 checkOutDir 黑名单）；
 //   · 其次 deps-config.json 的 defaultOut / 环境变量 BILI_WATCH_OUT；
-//   · 两者都没配 → 返回原来的 cacheDir()/sheets/<文件名>，一个字节都不变。
+//   · 两者都没配 → 落 <BV单元>/sheets/<文件名>（unitDir 由调用点传，纯函数不传时仍走老公式）。
 // 面板设置页保持原样；默认目录只影响 artifactOut 的落点。
-const artifactOut = (filename, explicitOut) => pictureOutPath({
-  cfg: depsCfgSnapshot, env: process.env, cacheDir: cacheDir(), filename,
-  explicitOut: explicitOut || '',
-})
-const textArtifactOut = (filename, explicitOut) => textOutPath({
-  cfg: depsCfgSnapshot, env: process.env, filename,
-  explicitOut: explicitOut || '',
-})
+// 1712 批次D：只对「用户点名的外部导出」（--out/env/defaultOut）做缓存重叠核对；
+//   未配置时 artifactOut 落 <BV单元>/sheets、textArtifactOut 返回空串，都是工作单元自身产物，不拦。
+//   缓存根此刻应已由 ensureCache() 初始化；初始化失败时 cacheDir() 抛，传空串放行（没有启用根可判）。
+const cacheRootForGuard = () => { try { return cacheDir() } catch { return '' } }
+const guardExternalOut = (p, explicitOut) => {
+  if (!p) return
+  if (!hasExternalOut({ cfg: depsCfgSnapshot, env: process.env, explicitOut: explicitOut || '' })) return
+  guardExportBoundary(p, cacheRootForGuard())
+}
+const artifactOut = (filename, explicitOut, unitDir) => {
+  const p = pictureOutPath({
+    cfg: depsCfgSnapshot, env: process.env, cacheDir: cacheDir(),
+    unitDir: unitDir || '', filename, explicitOut: explicitOut || '',
+  })
+  guardExternalOut(p, explicitOut)
+  return p
+}
+const textArtifactOut = (filename, explicitOut) => {
+  const p = textOutPath({
+    cfg: depsCfgSnapshot, env: process.env, filename,
+    explicitOut: explicitOut || '',
+  })
+  guardExternalOut(p, explicitOut)
+  return p
+}
 
 async function cmdSheet(bv, opts = {}) {
   const grid = String(opts.grid ?? '3x3').toLowerCase()
@@ -2415,7 +2885,7 @@ async function cmdSheet(bv, opts = {}) {
   if (planArea > 250_000_000) warn(`按 16:9 源估算，${grid} 成图约 ${(planArea / 1e6).toFixed(0)}M 像素，可能超过可编码上限；请减小网格（实际受源比例与编码器影响）`)
   // C224：出计划不出图。短路必须留在 grabFrames 之前 —— 一旦走到它就真抽帧/下载/写盘了。
   if (opts.dryRun) {
-    const planOut = artifactOut(`${bv}-p${opts.p ?? 1}-${grid}${at ? '-' + atTagOf(at) : ''}.jpg`, opts.out)
+    const planOut = artifactOut(`${bv}-p${opts.p ?? 1}-${grid}${at ? '-' + atTagOf(at) : ''}.jpg`, opts.out, bvDirOf(cacheDir(), bv))
     // C220：干跑不联网，json 出口要能离线跑通（offline 让包装层别去取视频元数据）。
     opts.result = { dryRun: true, offline: true, grid }
     for (const line of sheetPlan({ bv, grid, dur: Number(opts.dur) || null, out: planOut, manifestPath: manifestPathOf(planOut) }).lines) console.log(line)
@@ -2428,6 +2898,31 @@ async function cmdSheet(bv, opts = {}) {
   // 1121 任务 2：少帧时抽出的帧可能少于 n（pickEven(files,n) 在 files.length<=n 时返回全部），
   //   这句在 picked 声明(:2421)之前，不能写 picked.length（TDZ）；改成「最多选 n 帧」，实数由拼完那句(:2443)报。
   console.log(`九宫格 ${bv}（${grid}，从抽帧里最多选 ${n} 帧拼一张图）${at ? ` · 指定时刻 ${at}` : ''}`)
+  // 1946 续修：成图落点与索引落点必须先于抽帧/ffmpeg 算好，查物理别名；
+  //   硬链接 / 符号链接 / 多名字目标一旦写入会连带改写别处文件，拒绝时必须停在 ffmpeg 之前。
+  const sheetOutFile = `${bv}-p${opts.p ?? 1}-${grid}${at ? '-' + atTagOf(at) : ''}.jpg`
+  const out = artifactOut(sheetOutFile, opts.out, bvDirOf(cacheDir(), bv))
+  const outAliasWhy = typeof sheetOutAliasConflictOf === 'function' ? sheetOutAliasConflictOf(out) : null
+  if (outAliasWhy) {
+    // json 模式由 runCommandJson 统一出一份 payload：把原因放进 opts.result（不再单写 emitFailureJson，
+    //   否则会和外层 payload 拼成两个 JSON 文档，stdout 不可解析）。
+    opts.result = { ok: false, why: outAliasWhy }
+    console.error(`✗ ${outAliasWhy}`)
+    process.exitCode = 1
+    return
+  }
+  // 1946 续修：默认落点（未显式给 --out）已有无法确认归属的索引（如旧版无签名默认 manifest）：
+  //   不能更新图却让固定路径消费者读到过期索引，也不猜归属去覆盖它 —— 抽帧/ffmpeg 前整体拒绝，图片与索引都不动。
+  if (!String(opts.out ?? '').trim() && typeof manifestConflictOf === 'function') {
+    const defaultIdxWhy = manifestConflictOf(out, manifestPathOf(out))
+    if (defaultIdxWhy) {
+      const why = `拼图未执行：默认索引无法安全确认归属（可能是旧版无签名索引）；为免更新图片后固定路径消费者读到过期索引，图片与索引均未改动：${defaultIdxWhy}；请移走或改名该索引，或用 --out 指定新的输出名`
+      opts.result = { ok: false, why }
+      console.error(`✗ ${why}`)
+      process.exitCode = 1
+      return
+    }
+  }
   const r = await grabFrames(bv, { step: opts.step ?? 0, p: opts.p ?? 1, ffmpeg: opts.ffmpeg, fresh: opts.fresh, at })
   // --at 模式下抽出来的是 f_12m30s.jpg（按时刻命名），`${bv}-NN.jpg` 那套文件根本不存在——
   //   原来固定用 frameList，于是 sheet --at 会走到「没抽到帧」。选择逻辑见 sheetFrameFiles。
@@ -2435,18 +2930,18 @@ async function cmdSheet(bv, opts = {}) {
   if (!files.length) { process.exitCode = 1; console.error('✗ 没抽到帧'); return }
   const picked = pickEven(files, n)
   // T35-E：同一 BV 同一格子的拼图互斥——tmp 目录是 rmSync 重建的，两个进程同时拼会互删对方的工作目录
-  const lock = await tryLock(join(cacheDir(), 'sheet-tmp'), `.${bv}-${grid}.lock`)
+  // 1712 批次C：锁放 <BV单元>/_tmp 容器根（与 tmp 平级），收尾只清 tmp 子目录、不碰锁。
+  const lock = await tryLock(unitTmpRoot(cacheDir(), bv), `.${bv}-${grid}.lock`)
   if (!lock) { process.exitCode = 1; console.error(`✗ 另一个进程正在拼 ${bv} 的 ${grid} 图，稍后再试`); return }
   // C242：tmp 定义在 try 外，finally 才拿得到；拼完（含抛错）只清本次那个 tmp，
-  //   不删整个 sheet-tmp —— 并发的另一个拼图任务还在用同一个容器目录。
-  const tmp = join(cacheDir(), 'sheet-tmp', `${bv}-${grid}`)
+  //   不删整个 _tmp 容器 —— 并发的另一个拼图任务还在用同一个容器目录。
+  const tmp = sheetTmpDir(cacheDir(), bv, grid)
   try {
     rmSync(tmp, { recursive: true, force: true })
     mkdirSync(tmp, { recursive: true })
     picked.forEach((f, i) => copyFileSync(f, join(tmp, `${String(i + 1).padStart(2, '0')}.jpg`)))
     const bin = findFfmpeg(opts.ffmpeg)
     if (!bin) { process.exitCode = 1; console.error('✗ 找不到 ffmpeg：' + FFMPEG_HINT); return }
-    const out = artifactOut(`${bv}-p${opts.p ?? 1}-${grid}${at ? '-' + atTagOf(at) : ''}.jpg`, opts.out)
     mkdirSync(dirname(out), { recursive: true })
     try {
       ffExec(bin, ['-y', '-threads', '2', '-i', join(tmp, '%02d.jpg'), '-vf', `scale=640:-1,tile=${cols}x${rows}`, '-frames:v', '1', out], ffTimeoutMs())
@@ -2467,7 +2962,15 @@ async function cmdSheet(bv, opts = {}) {
       const mp = writeSheetManifest(out, { bv, grid, at: at || null, step: stepUsed || null, cells })
       opts.result.manifest = mp
       console.log(manifestLine(mp))
-    } catch {}
+    } catch (e) {
+      // 1643：索引写失败不能静默。原实现是空 catch —— 索引路径被占（同目录已有一个
+      //   名叫 x.manifest.json 的目录、权限不足、磁盘满）时 writeFileSync 抛错被吞掉，
+      //   退出码仍是 0，stdout 照打「索引：」九行，用户和模型都以为盘上有那份索引，
+      //   而下面按格读字的环节会找不到文件。图片已经拼成了（主功能成功），所以不失败退出，
+      //   但必须说清「索引没写成、为什么、图还在」，让调用方知道不能靠索引文件。
+      warn(`格位索引没写成（图片已生成，可继续看图）：${e?.message ?? e}`)
+      opts.result.manifestError = String(e?.message ?? e)
+    }
     // 2026-11-02：--cues 挂台词。**放在拼图成功之后** —— 拼图是本命令的主功能，
     //   不能因为字幕取不到就让它失败；反过来取不到也必须说一句（warn 走 stderr，不污染 stdout），
     //   不能让用户看着一张没台词的图以为「这视频没台词」。
@@ -2520,17 +3023,18 @@ async function cmdSubstrip(bv, opts = {}) {
   const take = Math.min(files.length, 12)
   const picked = pickEven(files, take)
   // T35-E：同一 BV 的字幕带拼图互斥（tmp 目录 rmSync 重建，防两个进程互删）
-  const lock = await tryLock(join(cacheDir(), 'substrip-tmp'), `.${bv}.lock`)
+  // 1712 批次C：锁放 <BV单元>/_tmp 容器根（与 tmp 平级），收尾只清 tmp 子目录、不碰锁。
+  const lock = await tryLock(unitTmpRoot(cacheDir(), bv), `.${bv}.lock`)
   if (!lock) { process.exitCode = 1; console.error(`✗ 另一个进程正在拼 ${bv} 的字幕带，稍后再试`); return }
-  // C242：同 cmdSheet，收尾只清本次 tmp，不碰整个 substrip-tmp。
-  const tmp = join(cacheDir(), 'substrip-tmp', bv)
+  // C242：同 cmdSheet，收尾只清本次 tmp，不碰整个 _tmp 容器。
+  const tmp = substripTmpDir(cacheDir(), bv)
   try {
     rmSync(tmp, { recursive: true, force: true })
     mkdirSync(tmp, { recursive: true })
     picked.forEach((f, i) => copyFileSync(f, join(tmp, `${String(i + 1).padStart(2, '0')}.jpg`)))
     const bin = findFfmpeg(opts.ffmpeg)
     if (!bin) { process.exitCode = 1; console.error('✗ 找不到 ffmpeg：' + FFMPEG_HINT); return }
-    const out = artifactOut(`${bv}-p${opts.p ?? 1}-substrip.jpg`, opts.out)
+    const out = artifactOut(`${bv}-p${opts.p ?? 1}-substrip.jpg`, opts.out, bvDirOf(cacheDir(), bv))
     mkdirSync(dirname(out), { recursive: true })
     ffExec(bin, ['-y', '-threads', '2', '-i', join(tmp, '%02d.jpg'), '-vf', `crop=iw:ih*0.20:0:ih*0.80,scale=1280:-1,tile=1x${take}`, '-frames:v', '1', out], ffTimeoutMs())
     console.log(`字幕带: ${out}（${(statSync(out).size / 1024).toFixed(0)} KiB，共 ${take} 条）`)
@@ -2586,9 +3090,9 @@ async function cmdLogin(opts = {}) {
       j = await jget(NAV, headersFor(cred))
     } catch (e) {
       process.exitCode = 1
-      // 0.4.21：异常分类走公共函数，文案逐字不变。
-      const { why, msg } = classifyLoginError(e)
-      console.error(`? 暂时无法确认登录状态：${why}（${msg.slice(0, 160)}）。请稍后重试；不要据此重新扫码`)
+      // X06-F10（K4）：与宿主固定短语对齐，不再把原始异常 message 拼进用户文案。
+      const { why } = classifyLoginError(e)
+      console.error(`? 暂时无法确认登录状态：${why}。请稍后重试；不要据此重新扫码`)
       return
     }
     // 0.4.21：三态判断走公共函数，账号详情仍由 CLI 自己从 j 取并原样打印。
@@ -2598,11 +3102,11 @@ async function cmdLogin(opts = {}) {
       const lv = j.data?.level_info?.current_level ?? j.data?.level ?? null
       console.log(`✓ 凭证有效：${j.data.uname}（mid=${j.data.mid}${lv === null ? '' : `，Lv${lv}`}）`)
     } else if (verdict.state === 'expired') {
-      process.exitCode = 1; console.error(`✗ 凭证已失效：code=${j?.code} ${j?.message ?? ''}（重新跑 node look.mjs login）`)
+      process.exitCode = 1; console.error(`✗ 凭证已失效：code=${j?.code ?? '未知'}（重新跑 node look.mjs login）`)
     } else if (j?.code === -352) {
       process.exitCode = 1; console.error(`? 暂时无法确认登录状态：收到受限响应（code=-352）；请稍后重试，不要据此重新扫码`)
     } else {
-      process.exitCode = 1; console.error(`? 暂时无法确认登录状态：未取得预期的接口数据或响应形状不认识（code=${j?.code ?? '无'} ${j?.message ?? ''}）；请稍后重试，不要据此重新扫码`)
+      process.exitCode = 1; console.error(`? 暂时无法确认登录状态：未取得预期的接口数据或响应形状不认识（code=${j?.code ?? '无'}）；请稍后重试，不要据此重新扫码`)
     }
     return
   }
@@ -2741,22 +3245,11 @@ function slugTitle(s) {
 }
 
 function nameVideoDir(bv, title) {
-  const dir = videoDir(bv)
-  const base = cleanKey(bv)
-  if (!title || basename(dir) !== base) return dir
-  const slug = slugTitle(title)
-  if (!slug) return dir
-  const nice = join(dirname(dir), `${base}_${slug}`)
-  // T35-E：目录改名时另一个进程可能同时在 writeMeta/改名——锁放在 CACHE 根（不随目录走），同步抢一次
-  const lock = tryLockSync(cacheDir(), `.meta-${base}.lock`)
-  try {
-    if (lock && existsSync(dir) && !existsSync(nice)) {
-      try { renameSync(dir, nice); return nice } catch {}
-    }
-    return dir
-  } finally {
-    unlock(lock)
-  }
+  // 新建目录统一纯 BV，不再把纯 BV 改名成 BV_标题。
+  // 已有单一合法的 BV_标题 目录由 videoDir→bvDirOf 原地复用；这里不再产生"带标题的新目录"。
+  // title 交给 writeMeta 写进 meta.json 供面板展示，不参与目录命名。
+  // 保留函数与签名，cmdPeek/cmdView 调用点不动。
+  return videoDir(bv)
 }
 
 /** 每个视频目录一份 meta.json：是哪条视频、什么时候抓的、刚写成功的产物各多少字节（逐写盘点，不信目录快照） */
@@ -2935,7 +3428,7 @@ let TMP_SEQ = 0 // W-33：同一进程内多次落盘的 tmp 名要唯一（进�
  * 注（2026-10-31）：这段 JSDoc 原来挂在 cleanKey 头上（搬 cleanKey 时发现它挂错了位置），
  *   现在放回它真正描述的函数。
  */
-function printText(text, opts, bv, kind = 'text', part = 1) {
+function printText(text, opts, bv, kind = 'text', part = 1, unitDir = '') {
   const full = String(text || '').trim()
   // B20：空结果不再静默 return——明确打印一行说明（rc 仍为 0），与「出错 rc≠0」区分开
   if (!full) {
@@ -2981,7 +3474,7 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
   // 写入凭证存在视频缓存目录自己那本账里（credDir），键用每个落点的完整路径。
   //   同一视频的 txt / json / wrapped 逐份独立判定，互不授权——派生件不再顺正文的授权覆盖用户文件。
   //   凭证只服务「这次重跑能不能覆盖原落点」，不进 files/boundFiles，不授予任何清理权限。
-  const credDir = videoDir(bv)
+  const credDir = unitDir || videoDir(bv)
   const safeDir = join(credDir, 'safe-output')
   // 逐落点独立判定：目标已被本产品上次成功写下的同一份内容占据 → 原位覆盖（稳定更新凭证）；
   //   否则（含凭证缺失、内容被换过）→ 未证实归属的用户文件，保留原件、改写安全落点。
@@ -2994,7 +3487,9 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
   //   content 传进来是为了在写盘前就把凭证记好（写成功才算数），避免半途失败留下假凭证。
   const resolveTarget = (p, allowDivert) => {
     if (!allowDivert || !existsSync(p) || hasCred(p)) return { path: p, diverted: false }
-    const safe = divertTo(p)
+    let safe = divertTo(p)
+    // 旧版可能已在安全目录落过盘；被用户改过的副本也必须保留。
+    for (let n = 2; existsSync(safe) && !hasCred(safe); n++) safe = join(safeDir, String(n), basename(p))
     try { mkdirSync(dirname(safe), { recursive: true }) } catch (e) {
       throw new Error(`原位置已有未证实归属的同名文件，且安全落点无法创建，已保留原件、未写入本次结果：${p}（${e.message}）`)
     }
@@ -3003,6 +3498,13 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
   const writes = []
   try {
     let target = customTextOut || join(credDir, `${baseName}.txt`)
+    // 1712 批次D（其他显式文本写出）：显式 --out/textOut 指向缓存内时写前硬拦。
+    //   typeof 守卫：抠函数体的夹具 sandbox 不注入这些，跳过逐字节零回归。
+    if (customTextOut && typeof guardExportBoundary === 'function') {
+      let cr = ''
+      try { cr = typeof cacheDir === 'function' ? cacheDir() : '' } catch {}
+      guardExportBoundary(target, cr)
+    }
     if (customTextOut) { try { mkdirSync(dirname(target), { recursive: true }) } catch {} }
     // 默认命名或从默认目录派生的落点才触发改道；显式 --out 直写。
     const mayDivert = (!customTextOut || opts?.textOutDerived) &&
@@ -3012,6 +3514,8 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
     // W-33（2026-10-28 阶段B-③）：tmp 名带 pid + 进程内自增，两个进程同时写同一视频也不互踩；
     //   rename 在 Windows/POSIX 上都是原子替换，落到 target 的永远是一份完整的。
     const tmp = `${target}.${process.pid}-${++TMP_SEQ}.tmp`
+    // 成功落盘开始即失去失败回执的目标写权（写失败也不得再向同一目标补写错误）。
+    if (typeof clearFailureTarget === 'function') clearFailureTarget()
     writeFileSync(tmp, full, 'utf8')
     renameSync(tmp, target)
     file = target
@@ -3078,7 +3582,7 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
   //   就会被「账本登记过」误判为可删。改为按 dirname 分组、各记各的目录。
   //   同时仍写 kindChars 到 videoDir（既有统计口径不变），只是不再把产物名塞进它的 files。
   if (file) {
-    try { writeMeta(bv, { [`${kind}Chars`]: full.length }) } catch {}
+    try { writeMeta(bv, { [`${kind}Chars`]: full.length }, credDir) } catch {}
     try { recordWrittenArtifacts([file, wrapped, jsonPath]) } catch {}
   }
   // 凭证写回缓存内这本账：只在 writeMeta / recordWrittenArtifacts 之后写，否则会被它们的
@@ -3143,9 +3647,23 @@ function printText(text, opts, bv, kind = 'text', part = 1) {
 // 按顺序找，找到第一张就停（无需为报总数逐张解码）；全坏返回 verified=null；
 // 没有 ffmpeg 时返回 ffmpegMissing=true，让调用方给恢复步骤，不能瞎报「已验证」。
 // count 只报目录里的文件总数，verified 才是「已证明可解码」的那一张——两者绝不混说。
-function findReadableFrame(dir, ffmpegBin) {
+function findReadableFrame(dir, ffmpegBin, members, bv) {
   let files = []
-  try { files = readdirSync(dir).filter((f) => /\.(jpe?g|png|webp|bmp)$/i.test(f)).sort() } catch {}
+  try {
+    // 只交付本次 BV/批次的普通帧文件，不把混放图或越过缓存根的链接当作结果。
+    if (entryInsideDedicatedRoot(cacheDir(), dir) && !/[\r\n]/.test(dir)) {
+      const mf = readManifest(dir)
+      const kind = basename(dir) === 'peek' ? 'peek' : basename(dir).startsWith('at-') ? 'at' : 'bv'
+      const accepted = frameMembers(kind, { bv, times: mf?.times, flags: '' })
+      files = readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isFile() && accepted.accept(e.name, mf?.frames)).map((e) => e.name).sort()
+      if (!members && Array.isArray(mf?.files)) members = mf.files
+    }
+  } catch {}
+  if (members) {
+    const wanted = new Set(members)
+    files = files.filter((name) => wanted.has(name))
+  }
   const total = files.length
   if (!ffmpegBin || !total) return { total, verified: null, ffmpegMissing: !ffmpegBin }
   for (const name of files) {
@@ -3167,15 +3685,10 @@ function findReadableFrame(dir, ffmpegBin) {
 function existingFramesOnDisk(bv, page, opts = {}, ffmpegBin = '') {
   const empty = { dir: '', count: 0, verified: null, ffmpegMissing: false, consistent: false, manifest: null }
   try {
-    const root = framesRoot(cacheDir())
-    if (!existsSync(root)) return empty
-    const prefix = `${bv}-p${page}-`
     const wantStep = Number.isFinite(opts.step) && opts.step > 0 ? opts.step : 0
     const wantScene = !!opts.scene
     const cands = []
-    for (const d of readdirSync(root)) {
-      if (!d.startsWith(prefix)) continue
-      const dp = join(root, d)
+    for (const dp of batchDirs(bvDirOf(cacheDir(), bv), page)) {
       const count = listJpgs(dp).length
       if (!count) continue
       const mf = readManifest(dp)
@@ -3190,43 +3703,28 @@ function existingFramesOnDisk(bv, page, opts = {}, ffmpegBin = '') {
     // 一致性批次优先；同档按张数多的在前。
     cands.sort((a, b) => (b.consistent - a.consistent) || (b.count - a.count))
     for (const c of cands) {
-      const rf = findReadableFrame(c.dir, ffmpegBin)
-      return { dir: c.dir, count: c.count, verified: rf.verified, ffmpegMissing: rf.ffmpegMissing, consistent: c.consistent, manifest: c.mf }
+      const rf = findReadableFrame(c.dir, ffmpegBin, undefined, bv)
+      if (!rf.total) continue
+      return { dir: c.dir, count: rf.total, verified: rf.verified, ffmpegMissing: rf.ffmpegMissing, consistent: c.consistent, manifest: c.mf }
     }
     return empty
   } catch { return empty }
 }
 
 async function cmdText(bv, credPath, opts = {}) {
-  // T37a-C：--format JSON/MD 大小写不敏感（原先 'JSON' 不命中，过程行混入 stdout）
+  // C07：--format / --out 的值域与配对已由入口输出计划统一校验（rc1 保留）。
   const _fmt = String(opts.format || '').toLowerCase()
-  setQuiet(_fmt === 'json' || _fmt === 'md' || isQuiet())
-  // W-22（2026-10-28 阶段B-②）：text 实际只实现了 json / md（走 emitText，见 :1413），schema 也只承诺这两个。
-  //   传 srt/txt 时 emitText 返回 false → 落到 printText 吐「带代码围栏的散文」且 rc=0，
-  //   用户以为拿到 SRT、喂给播放器不认，而且很难看出是被降级了。与其静默降级，不如说清楚并指路。
-  if (_fmt && !['text', 'json', 'md'].includes(_fmt)) {
-    console.error(`✗ text 不支持 --format ${_fmt}（可选 json|md；要 SRT 用 sub --format srt）`)
-    process.exitCode = 1
-    return
-  }
-  // B7：--out 必须配合 --format（CLI 层会把缺省 format 填成 'text'，所以要连 'text' 一起判），否则被静默忽略
-  if (opts.out && (!opts.format || opts.format === 'text')) {
-    console.error(`✗ --out 需配合 --format（json|md）；纯文本会直接打印到标准输出`)
-    process.exitCode = 1
-    return
-  }
+  const formatted = _fmt === 'json' || _fmt === 'md'
+  setQuiet(formatted || isQuiet())
   const t = tuning() // 参数分层：一次取齐，后续不再读文件
   const t0 = Date.now()
   // C232：给统一出口一个计时起点；各分支能确证缓存命中时自行写 opts.costCached。
   opts.costT0 = t0
   const cred = credFor(credPath)
   const v = await viewOf(bv, opts.p)
-  // B21：首跑合并式依赖预检——缺几个报几个，但不阻断还能走的分支（缺 OCR 仍可字幕/转写）
-  const missDeps = []
-  if (!findFfmpeg(opts.ffmpeg)) missDeps.push('ffmpeg') // W-27：带上 --ffmpeg，否则自装路径被误报「缺 ffmpeg」
-  if (!asrReady()) missDeps.push('asr')
-  if (!ocrReady()) missDeps.push('ocr')
-  if (missDeps.length) track(`[track] ⚠ 本机缺：${missDeps.join('、')}（缺 ffmpeg / asr / ocr 时能走的分支仍走，缺的自动跳过；装依赖跑 node scripts/fetch-deps.mjs）`)
+  // B21：首跑合并式依赖预检——缺几个报几个，但不阻断还能走的分支（缺 OCR 仍可字幕/转写）。
+  //   R1：ASR/OCR 就绪判定含真实导入探针，必须等字幕确实没拿到再算，避免有字幕的正常调用白起 Python。
+  const ffmpegBin = findFfmpeg(opts.ffmpeg) // W-27：带上 --ffmpeg，否则自装路径被误报「缺 ffmpeg」
   // --mark-seen：看完记进判重表，免得下次再挑同一条（默认不记，保持只读）
   const done = () => {
     if (!opts.mark) return
@@ -3299,6 +3797,14 @@ async function cmdText(bv, credPath, opts = {}) {
   if (!cred && /无字幕轨/.test(s.why)) {
     track(`[track] 匿名未拿到字幕轨；登录后可拉 AI 字幕（node look.mjs login）`)
   }
+  const oldAsr = !opts.fast && readOldAsr(bv, v)
+  const asrR = oldAsr ? { ok: true } : readinessFor('asr')
+  const ocrR = readinessFor('ocr')
+  const missDeps = []
+  if (!ffmpegBin) missDeps.push('ffmpeg')
+  if (!asrR.ok) missDeps.push('asr')
+  if (!ocrR.ok) missDeps.push('ocr')
+  if (missDeps.length) track(`[track] ⚠ 本机缺：${missDeps.join('、')}（缺 ffmpeg / asr / ocr 时能走的分支仍走，缺的自动跳过；装依赖跑 node scripts/fetch-deps.mjs）`)
 
   // ② 本地 ASR 转写（无字幕时最靠谱，零 token；--fast 跳过，直接走画面）
   // B18：内存预判——faster-whisper small 模型加载 ~1.5 GB；可用内存不足时跑长片会 mkl_malloc 崩
@@ -3306,18 +3812,18 @@ async function cmdText(bv, credPath, opts = {}) {
   const freeMB = freemem() / 1024 / 1024
   // 2026-10-28 高级设置放开：门槛从硬编码 1.5 GB 改成 tuning().asrMemMB（默认 1536）。
   const asrMemOk = freeMB >= t.asrMemMB
-  if (!opts.fast && asrReady() && v.dur > t.asrMaxSec) {
+  if (!oldAsr && !opts.fast && asrR.ok && v.dur > t.asrMaxSec) {
     track(`[track] 超过 ${Math.round(t.asrMaxSec / 60)} 分钟跳过本地转写，直接走抽帧 OCR（时长 ${fmtSec(v.dur)}）`)
-  } else if (!opts.fast && asrReady() && v.dur <= t.asrMaxSec && v.dur > 180 && !asrMemOk) {
+  } else if (!oldAsr && !opts.fast && asrR.ok && v.dur <= t.asrMaxSec && v.dur > 180 && !asrMemOk) {
     track(`[track] 转写: skip（可用内存 ${freeGB.toFixed(1)} GB < ${(t.asrMemMB / 1024).toFixed(1)} GB，whisper 长片会 mkl_malloc 崩；建议改用抽帧/ocr）`)
   // issue #2 P2-1（2026-10-28）：短片（≤180s）不受内存判据约束——whisper 崩的是长片。
   // 原来这里只写 `&& asrMemOk`，于是「dur ≤ 180 且内存 < 1.5 GB」既不进 skip 分支也不进转写分支，
   // 无声无息跳过，用户以为在转其实什么都没做。
-  } else if (!opts.fast && asrReady() && v.dur <= t.asrMaxSec && (asrMemOk || v.dur <= 180)) {
-    track(`[track] 转写: 开始（faster-whisper，最多等 ${Math.round(t.asrTimeoutSec / 60)} 分钟）…`)
+  } else if (oldAsr || (!opts.fast && asrR.ok && v.dur <= t.asrMaxSec && (asrMemOk || v.dur <= 180))) {
+    track(oldAsr ? '[track] 已复用核实过的旧版转写，未重下音轨或运行模型' : `[track] 转写: 开始（faster-whisper，最多等 ${Math.round(t.asrTimeoutSec / 60)} 分钟）…`)
     // W-27：transcribe 早就支持 ffmpeg 参数（见 :1119 的签名），只是这里一直没传——底层备好了上层没接。
     // BLK-04（2026-10-28）：超时原来写死 240_000，而面板上 asrTimeoutSec 能调到 3600 秒——调了等于没调。
-    const a = await transcribe(bv, { timeoutMs: t.asrTimeoutSec * 1000, p: v.p, ffmpeg: opts.ffmpeg })
+    const a = oldAsr || await transcribe(bv, { timeoutMs: t.asrTimeoutSec * 1000, p: v.p, ffmpeg: opts.ffmpeg })
     if (a.ok) {
       // 口播类正常 4–6 字/秒；低于 2 字/秒多半是背景音乐、外语歌或纯画面，
       // 这时候转写出来的「字」只是把杂音听成了字，继续往下走 OCR 更靠谱。
@@ -3346,7 +3852,7 @@ async function cmdText(bv, credPath, opts = {}) {
         if (a.cached) track(`[track] ${cacheNotice(a.cached)}`)
         // A1 补充：老缓存（没有 .cues.json）时在 stderr 说一句，别在正文里吵
         if (a.cached && a.noCues && !opts?.dataOnly) {
-          console.error('（本份无时间码：缓存是旧版本生成的；加 --fresh 重取可带）')
+          console.error('（这份转写缓存缺少可用的时间码，本次仅返回正文）')
         }
         // A1：默认 text 格式带时间码，--no-time 退回纯文本；缓存命中时可能没有 cues
         const _noTime = !!(opts && opts.noTime)
@@ -3367,19 +3873,29 @@ async function cmdText(bv, credPath, opts = {}) {
     }
   } else if (opts.fast) {
     track(`[track] 转写: skip（--fast）`)
-  } else if (!asrReady()) {
-    track(`[track] 转写: skip（环境不可用）`)
+  } else if (!asrR.ok) {
+    track(`[track] 转写: skip（环境不可用：${READY_STAGE_TEXT[asrR.stage] || '环境不可用'}）`)
   }
 
   // ③ 抽帧 OCR（画面文字转文本）
-  // 0.4.16 增量：grabFrames 的目录要留到 ④ —— OCR miss 时帧已经在磁盘上，
-  //   兜底 note 必须按这次的真实产物说话（有可读帧就给目录与张数，不能还说「未生成」）。
-  let ocrFrameDir = null
+  const frameOpts = { step: opts.step ?? 0, p: v.p, ffmpeg: opts.ffmpeg }
+  let frameError = ''
+  let frameDir = null
+  let ocrFrames
   let ocrMiss = null // { kind: 'crash'|'unknown'|'empty'|'allfail' }
-  if (ocrReady()) {
+  const canOcr = ocrR.ok
+  if (canOcr) {
     track(`[track] 画面 OCR: 抽帧…`)
-    const r = await grabFrames(bv, { step: opts.step ?? 0, p: v.p, ffmpeg: opts.ffmpeg })
-    ocrFrameDir = r?.dir ?? null
+    try { ocrFrames = await grabFrames(bv, frameOpts) } catch (e) {
+      if (formatted) throw e
+      frameError = e?.message || String(e)
+    }
+  } else {
+    track(`[track] 画面 OCR: skip（${ocrStatusHead(ocrR)}：${READY_STAGE_TEXT[ocrR.stage] || '环境不可用'}）`)
+  }
+  if (ocrFrames) {
+    const r = ocrFrames
+    frameDir = r.dir
     const rOcr = await runOcr(r.dir)
     // 6-14：OCR 崩溃返回 ok:false，不把错误串当识别结果打印落盘
     // 施工二：成功门按「实际识别行」判——汇总正数但出口只有空分节头/空行时，
@@ -3405,32 +3921,45 @@ async function cmdText(bv, credPath, opts = {}) {
     else if (rOcr.total > 0 && rOcr.loadFail === rOcr.total) ocrMiss = { kind: 'allfail' }
     else ocrMiss = { kind: 'empty', detail: `loadFail=${rOcr.loadFail} empty=${rOcr.empty} total=${rOcr.total}` }
     track(`[track] 画面 OCR: miss（${ocrMiss.kind}${ocrMiss.detail ? `：${ocrMiss.detail}` : ''}）`)
-  } else {
-    track(`[track] 画面 OCR: skip（环境不可用）`)
   }
 
   // ④ 兜底：抽帧读图
-  // 0.4.16：note 必须按本次实际产物说话，且「已验证可解码」只能说被真正证明的那一张——
-  //   ③ 的 grabFrames 可能已经抽帧（OCR 进程失败但帧在磁盘上）。按顺序用 ffmpeg 解像素找第一张
-  //   真能打开的（findReadableFrame），找到就给那张的具体路径；只验了一张就只报一张，不谎称「N 张可读」。
-  //   全坏给恢复步骤；OCR 未就绪 / grabFrames 失败 / 无帧目录则说未生成并给生成方法。
-  const rf = ocrFrameDir
-    ? findReadableFrame(ocrFrameDir, findFfmpeg(opts.ffmpeg))
-    : { total: 0, verified: null, ffmpegMissing: false }
+  let rf = frameDir ? findReadableFrame(frameDir, ffmpegBin, undefined, bv) : null
+  const existing = rf?.total ? null : existingFramesOnDisk(bv, v.p, opts, ffmpegBin)
+  if (!formatted) {
+    // 保留取文与自动抽帧各自的成本行；既有批次已检查到时直接交读图或恢复指引。
+    emitText(opts, { text: null })
+    const hasMatchingBatch = existing?.count && (!existing.manifest || existing.consistent)
+    if (!frameDir && !frameError && !hasMatchingBatch && ffmpegBin) {
+      track(`[track] 兜底：这次没拿到文字，转入抽帧；帧目录由抽帧步骤输出（已耗时 ${Math.round((Date.now() - t0) / 1000)}s）`)
+      try {
+        frameOpts.report = say
+        await cmdFrames(bv, frameOpts)
+        const result = frameOpts.result
+        frameDir = result.dir
+        const files = readManifest(frameDir)?.files
+        const members = Array.isArray(files) ? frameFilesToKeep(bv, files) : result.files
+        rf = findReadableFrame(frameDir, ffmpegBin, members, bv)
+      } catch (e) {
+        frameError = e?.message || String(e)
+      }
+    }
+  }
 
   // 恢复命令参数：manifest 优先（现成凭据），缺字段回落本次请求值。
-  const mf = ocrFrameDir ? readManifest(ocrFrameDir) || {} : {}
+  const mf = frameDir ? readManifest(frameDir) || {} : {}
   const recBv = mf.bv || bv
   const recP = Number.isFinite(mf.p) ? mf.p : (v.p ?? 1)
   const recStep = Number.isFinite(mf.step) ? mf.step : (opts.step ?? 0)
   const recScene = !!mf.scene
   const recFlags = `--p ${recP}${recStep > 0 ? ` --step ${recStep}` : ''}${recScene ? ' --scene' : ''}`
-  const recoverCmd = `node tools/look.mjs frames ${recBv} ${recFlags} --fresh`
+  const ffmpegFlag = !formatted && opts.ffmpeg ? ` --ffmpeg "${opts.ffmpeg}"` : ''
+  const recoverCmd = `node tools/look.mjs frames ${recBv} ${recFlags}${ffmpegFlag} --fresh`
 
   // 原因句拆开：「这次为什么没拿到文字」（OCR 侧）与「这些图片能不能打开」（解码侧）是两件事。
   //   汇总缺失既不能证明图片坏，也不能推翻一次真实的解码失败；能否打开以 findReadableFrame 实际解码为准。
   const ocrWhy = !ocrMiss
-    ? '本机 OCR 环境不可用，未能识别画面文字'
+    ? (canOcr ? '未能抽帧进行 OCR' : '本机 OCR 环境不可用，未能识别画面文字')
     : ocrMiss.kind === 'unknown'
       ? 'OCR 汇总缺失，无法确认识别结果（这不代表图片一定损坏，也不能推翻一次真实的解码失败）'
       : ocrMiss.kind === 'crash'
@@ -3439,32 +3968,33 @@ async function cmdText(bv, credPath, opts = {}) {
           ? '这批图片 OCR 识别未拿到文字'
           : 'OCR 未识别出画面文字'
 
-  let note, nextStep = null
-  if (rf.verified) {
+  let note, nextStep, verifiedFrame
+  if (rf?.verified) {
     // 出口①：有已验证图片 → 给那张具体文件路径 + read_image
-    note = `${ocrWhy}。帧目录 ${ocrFrameDir} 下的 ${rf.verified} 已用 ffmpeg 解出像素、确认可打开；本次只验证了这一张（其余未逐张验证）。`
-    nextStep = `read_image ${join(ocrFrameDir, rf.verified)}`
-  } else if (ocrFrameDir && rf.total > 0) {
+    note = `${ocrWhy}。帧目录 ${frameDir} 下的 ${rf.verified} 已用 ffmpeg 解出像素、确认可打开。`
+    verifiedFrame = join(frameDir, rf.verified)
+    nextStep = `read_image ${verifiedFrame}`
+  } else if (rf?.total > 0) {
     if (rf.ffmpegMissing) {
       // 出口③：缺 ffmpeg → 说清缺什么工具 + 怎么装，不叫人读未验证的图
       note = `${ocrWhy}。本机缺 ffmpeg，这批 ${rf.total} 张图片尚未解码验证，无法判断能不能打开；不要去读未验证的图。装好 ffmpeg 后重跑 text；或设 BILI_WATCH_FFMPEG 指向 ffmpeg。`
       nextStep = 'node scripts/fetch-deps.mjs ffmpeg'
     } else {
       // 出口②：试遍都解不开 → 给恢复命令（BV/分P/step/scene/--fresh 齐全）
-      note = `${ocrWhy}。帧目录 ${ocrFrameDir} 下的 ${rf.total} 张图片试遍都解不开（解码验证未通过），不要去读。原抽帧参数：step=${recStep}${recScene ? '，scene 吸附' : '，等间隔'}。`
+      note = `${ocrWhy}。帧目录 ${frameDir} 下的 ${rf.total} 张图片试遍都解不开（解码验证未通过），不要去读。原抽帧参数：step=${recStep}${recScene ? '，scene 吸附' : '，等间隔'}。`
       nextStep = recoverCmd
     }
   } else {
     // 0.4.16 缺陷 C：OCR 环境不可用时 ocrFrameDir 为 null，但磁盘上可能已有上一轮抽好的帧；
     //   不能一概说「未生成」。按 BV/分P 在 frames 根下找已有帧目录，有数就按实说目录与张数；
     //   目录选择纳入 manifest step/scene 与本次请求的一致性判据。
-    const existing = existingFramesOnDisk(bv, v.p, opts, findFfmpeg(opts.ffmpeg))
-    if (existing.count > 0) {
+    if (existing?.count > 0) {
       const mismatch = existing.manifest && !existing.consistent ? '；该批帧的 step/scene 与本次请求不一致' : ''
       if (existing.verified) {
         // 出口①：磁盘缓存里有已验证图片
         note = `${ocrWhy}。磁盘上已有 ${existing.count} 张缓存帧（目录 ${existing.dir}），其中 ${existing.verified} 已用 ffmpeg 解出像素、确认可打开${mismatch}。`
-        nextStep = `read_image ${join(existing.dir, existing.verified)}`
+        verifiedFrame = join(existing.dir, existing.verified)
+        nextStep = `read_image ${verifiedFrame}`
       } else if (existing.ffmpegMissing) {
         // 出口③：缺 ffmpeg，缓存帧未解码验证
         note = `${ocrWhy}。磁盘上已有 ${existing.count} 张缓存帧（目录 ${existing.dir}），但本机缺 ffmpeg，这批帧尚未解码验证，无法判断能不能打开；不要去读未验证的图${mismatch}。装好 ffmpeg 后重跑 text；或设 BILI_WATCH_FFMPEG 指向 ffmpeg。`
@@ -3476,17 +4006,30 @@ async function cmdText(bv, credPath, opts = {}) {
         const eScene = !!emf.scene
         const eFlags = `--p ${recP}${eStep > 0 ? ` --step ${eStep}` : ''}${eScene ? ' --scene' : ''}`
         note = `${ocrWhy}。磁盘上已有 ${existing.count} 张缓存帧（目录 ${existing.dir}），但试遍都解不开（解码验证未通过），不要去读${mismatch}。`
-        nextStep = `node tools/look.mjs frames ${recBv} ${eFlags} --fresh`
+        nextStep = `node tools/look.mjs frames ${recBv} ${eFlags}${ffmpegFlag} --fresh`
       }
+    } else if (!formatted && !ffmpegBin) {
+      note = `${ocrWhy}。本机缺 ffmpeg，无法抽帧。装好 ffmpeg 后重跑 text。`
+      nextStep = 'node scripts/fetch-deps.mjs ffmpeg'
     } else {
       // 出口④：真没生成帧 → 给生成命令
-      note = `${ocrWhy}。本次未生成可读帧。生成帧后再用 read_image 读取。`
-      nextStep = `node tools/look.mjs frames ${bv} --p ${v.p ?? 1}${recStep > 0 ? ` --step ${recStep}` : ''}`
+      note = `${ocrWhy}。本次未生成可读帧。`
+      const retryStep = frameError.startsWith('抽帧数超上限') ? Math.ceil(v.dur / t.maxFrames) : recStep
+      const fresh = frameError.startsWith('ffmpeg 失败：') ? ' --fresh' : ''
+      nextStep = `node tools/look.mjs frames ${bv} --p ${v.p ?? 1}${retryStep > 0 ? ` --step ${retryStep}` : ''}${ffmpegFlag}${fresh}`
+      if (formatted) note += '生成帧后再用 read_image 读取。'
     }
   }
+  if (!formatted && nextStep.endsWith(' --fresh') && !frameError) {
+    note += '若重抽提示有无法确认归属的同名文件，先移开提示列出的文件，再重试。'
+  }
+  if (frameError) note += `抽帧失败：${frameError}`
   // 3-14：--format json 兜底时 text 从空字符串改 null 并带 reason，模型不误判「成功但空」
   // T37f-D：四级链全 miss 是失败不是「空成功」——ok:false + 退出码 1；保留 ok/reason，note 只讲可执行下一步。
-  if (emitText(opts, {
+  // 图片是业务结果，不是诊断。宿主只从子进程专用 IPC 取它；不从任意 stderr 提升路径。
+  const frameSentToHost = verifiedFrame && process.connected && typeof process.send === 'function'
+  if (frameSentToHost) process.send({ biliWatchReadFrame: verifiedFrame }, () => {})
+  if (formatted) emitText(opts, {
     ok: false,
     video: videoMeta(bv, v),
     source: 'vision',
@@ -3494,24 +4037,19 @@ async function cmdText(bv, credPath, opts = {}) {
     text: null,
     empty: true,
     reason: 'no-subtitle-no-asr-no-ocr',
-    note,
+    note: _safeError(note),
     nextStep,
-  })) { process.exitCode = 1; return }
+  })
   // N05-B3（2026-10-27 改）：全 miss 在 text 模式同样是失败。原来只有 json/md（emitText 命中上面那个 if）
   //   才置退出码，text 模式一路 rc=0，工具层据此判 ok=true，把「没有文本」当成成功返回。
   //   帧目录照样抽出来交给模型读图，但退出码必须说清楚这次没拿到文字。
   process.exitCode = 1
-  // 纯文本出口盲区：emitText 对 text/txt/srt 返回 false，note 不进 stdout；这里绕过 say 直写
-  //   stderr 固定段（工具层恒带 --quiet，say 在 --quiet 下虽走 stderr，但直写 console.error 不经过
-  //   任何静默判断）。指引必须在「转入抽帧」之前打出，避免被后续帧目录输出挤掉。
-  const fmt = String(opts?.format || '').toLowerCase()
-  if (fmt !== 'json' && fmt !== 'md') {
-    // 可执行下一步单独成行（前缀与宿主同源 consts），排在叙述性指引之前；宿主把这一行提到拼接最前。
-    if (nextStep) console.error(NEXT_STEP_PREFIX + nextStep)
+  if (!formatted) {
+    // 等到抽帧与解码结果确定后再发唯一的下一步；同源前缀让工具层将这行提到失败输出最前。
+    if (verifiedFrame && !frameSentToHost) _rawConsoleError(NEXT_STEP_PREFIX + nextStep)
+    else if (!verifiedFrame) console.error(NEXT_STEP_PREFIX + nextStep)
     console.error(`[bili-watch] 指引：${note}`)
   }
-  track(`[track] 兜底：这次没拿到文字，转入抽帧；帧目录由抽帧步骤输出（已耗时 ${Math.round((Date.now() - t0) / 1000)}s）`)
-  await cmdFrames(bv, { step: opts.step ?? 0, p: v.p, ffmpeg: opts.ffmpeg })
 }
 
 // ── 本地文件转写（不依赖 B 站）─────────────────────────────────────────
@@ -3520,41 +4058,51 @@ function localTag(absPath) {
   const base = basename(absPath, extname(absPath)).toLowerCase().slice(0, 20).replace(/[^\w\u4e00-\u9fa5-]/g, '_')
   return `local-${base}-${h}`
 }
-function probeDur(file, ffmpeg = '') { // W-27：ffprobe 跟 ffmpeg 同目录，必须先按 --ffmpeg 找到 ffmpeg
-  const bin = findFfmpeg(ffmpeg)
-  if (!bin) return null
-  try {
-    const ffprobe = join(dirname(bin), 'ffprobe' + (isWin() ? '.exe' : ''))
-    if (!existsSync(ffprobe)) return null
-    const out = runExecFileSync(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], {
-      timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
-    })
-    const n = parseFloat(String(out).trim())
-    return isNaN(n) ? null : Math.round(n * 10) / 10
-  } catch { return null }
+function probeDur(file, ffmpeg = '') { // W-27：ffprobe 与 ffmpeg 同源选路（lib/ffmpeg-policy.mjs）
+  // 显式 BILI_WATCH_FFPROBE 非空时只试这一份、失败不回落；为空才按 ffmpeg 同目录 → 受管 → PATH。
+  // 文件存在不算成功：每个候选都真跑一次取时长，全部失败返回 null（缺省降级）。
+  const bin = findFfmpeg(ffmpeg) || ''
+  const cands = ffprobeCandidates({
+    explicit: process.env.BILI_WATCH_FFPROBE || '',
+    ffmpegPath: bin,
+    depsDir: DEPS,
+    win: isWin(),
+  })
+  for (const c of cands) {
+    try {
+      const out = runExecFileSync(c.bin, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], {
+        timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
+      })
+      const n = parseFloat(String(out).trim())
+      if (!isNaN(n)) return Math.round(n * 10) / 10
+    } catch { /* 该候选不可用：按候选顺序试下一个 */ }
+  }
+  return null
 }
+function localSourceVersion(path) {
+  try {
+    const st = statSync(path)
+    // 统一用整毫秒，便于在 Windows 上读回通过 utimes 设置的修改时间。
+    if (st.isFile()) return { srcSize: st.size, srcMtimeMs: Math.floor(st.mtimeMs) }
+  } catch {}
+  return null
+}
+
+function sameLocalSource(a, b) {
+  return Boolean(a && b && a.srcSize === b.srcSize && a.srcMtimeMs === b.srcMtimeMs)
+}
+
 async function cmdLocal(filePath, opts = {}) {
+  // C07：--format / --out 的值域与配对已由入口输出计划统一校验（rc1 保留）；
+  //   没有文件路径时入口跳过校验，这里仍保留原「缺文件路径」提示（rc1）。
   const _fmt = String(opts.format || '').toLowerCase()
   setQuiet(_fmt === 'json' || isQuiet())
   if (!filePath) { console.error('✗ 缺文件路径：node look.mjs local "<文件路径>"'); process.exitCode = 1; return }
-  // W-22 同族（2026-10-28 阶段B-②）：local 只实现了 json（:2690 只判 _fmt==='json'），
-  //   schema 也只承诺 json。传 md/srt/txt 会静默降级成散文 + rc=0，同 text 的毛病，一起堵上。
-  if (_fmt && !['text', 'json'].includes(_fmt)) {
-    console.error(`✗ local 不支持 --format ${_fmt}（可选 json）`)
-    process.exitCode = 1
-    return
-  }
-  // W-25 同族（2026-10-28 全量检查）：local 的 --out 原来被静默忽略——main 已经把 out 传进来了
-  //   （:3379）、也过了黑名单，但 cmdLocal 通篇没读过 opts.out，于是 `local --format json --out x.json`
-  //   返回 rc=0 却不生成文件。这正是 W-25 给 comments/danmaku 堵上的那个坑，local 没堵。
-  if (opts.out && _fmt !== 'json') {
-    console.error('✗ local 的 --out 必须配 --format json（纯文本直接看 stdout，不必落盘）')
-    process.exitCode = 1
-    return
-  }
   const abs = resolve(filePath)
-  if (!existsSync(abs)) { console.error(`✗ 文件不存在：${abs}`); process.exitCode = 1; return }
+  if (!existsSync(abs)) { const ex = `✗ 文件不存在：${abs}`; emitFailureJson(ex, { format: (_fmt === 'json' || _fmt === 'md') ? _fmt : '' }); console.error(ex); process.exitCode = 1; return }
+
   const tag = localTag(abs)
+  reportUnit(tag)
   const dur = probeDur(abs, opts.ffmpeg)
   const title = basename(abs, extname(abs))
   const size = statSync(abs).size
@@ -3562,8 +4110,10 @@ async function cmdLocal(filePath, opts = {}) {
 
   const missDeps = []
   if (!findFfmpeg(opts.ffmpeg)) missDeps.push('ffmpeg') // W-27：同上，local 也要认 --ffmpeg
-  if (!asrReady()) missDeps.push('asr')
-  if (!ocrReady()) missDeps.push('ocr')
+  const asrR = readinessFor('asr')
+  const ocrR = readinessFor('ocr')
+  if (!asrR.ok) missDeps.push('asr')
+  if (!ocrR.ok) missDeps.push('ocr')
   if (missDeps.length) track(`[track] ⚠ 本机缺：${missDeps.join('、')}（缺的自动跳过；装依赖跑 node scripts/fetch-deps.mjs）`)
 
   const out = {
@@ -3575,20 +4125,26 @@ async function cmdLocal(filePath, opts = {}) {
   }
 
   // ① ASR 转写（从本地文件抽 wav）
-  if (!asrReady()) {
-    track('[track] 转写: skip（环境不可用）')
+  if (!asrR.ok) {
+    track(`[track] 转写: skip（环境不可用：${READY_STAGE_TEXT[asrR.stage] || '环境不可用'}）`)
   } else {
-    track('[track] 转写: 开始（faster-whisper，最多等 4 分钟）…')
-    const asrDir = join(cacheDir(), 'asr')
+    // 文案里的分钟数与实际超时都从同一份 tuning 配置算，避免改了配置文案还停在旧数字。
+    const asrSec = tuning().asrTimeoutSec
+    track(`[track] 转写: 开始（faster-whisper，最多等 ${Math.round(asrSec / 60)} 分钟）…`)
+    // 1712 批次B：本地文件的 wav 与缓存落在它自己的持久单元 <root>/<localTag>/，
+    //   不再写根下共享 asr/（与 transcribeLocal 的 dir 同源）。
+    const asrDir = unitDirForTag(cacheDir(), tag)
     mkdirSync(asrDir, { recursive: true })
     const wav = join(asrDir, `${tag}-${process.pid}.wav`)
     const bin = findFfmpeg(opts.ffmpeg) // W-27
     try {
+      const sourceBeforeWav = localSourceVersion(abs)
       ffExec(bin, ['-hide_banner', '-loglevel', 'error', '-y', '-threads', '2', '-i', abs, '-vn', '-ac', '1', '-ar', '16000', wav], {
         timeout: tuning().cmdTimeoutSec * 1000, stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8',
       })
       if (!existsSync(wav)) throw new Error('ffmpeg 没产出 wav')
-      const a = await transcribeLocal(wav, tag, { timeoutMs: tuning().asrTimeoutSec * 1000 })
+      const sourceVersion = sameLocalSource(sourceBeforeWav, localSourceVersion(abs)) ? sourceBeforeWav : null
+      const a = await transcribeLocal(wav, tag, { timeoutMs: asrSec * 1000, srcPath: abs, sourceVersion, fresh: !!opts.fresh })
       try { rmSync(wav, { force: true }) } catch {}
       if (a.ok) {
         out.text = a.text
@@ -3607,28 +4163,24 @@ async function cmdLocal(filePath, opts = {}) {
     if (!findFfmpeg(opts.ffmpeg)) { // W-27
       track('[track] 抽帧: skip（缺 ffmpeg）')
     } else {
+      // 保留 local 的默认抽帧步长。--out 由本命令用于 JSON 输出。
       const step = (opts.step ?? 0) > 0 ? Number(opts.step) : (dur > 0 ? Math.max(2, Math.round(dur / 20)) : 5)
-      // 目录构造搬进 lib/frames.mjs。局部变量改名 frameDir——与 import 的 framesDir 同名会撞车。
-      const frameDir = framesDir(cacheDir(), `${tag}-${step}s`)
-      mkdirSync(frameDir, { recursive: true })
-      const bin = findFfmpeg(opts.ffmpeg) // W-27
       try {
-        const pattern = join(frameDir, `${tag}-%02d.jpg`)
-        ffExec(bin, ['-y', '-threads', '2', '-i', abs, '-vf', `fps=1/${step}`, '-q:v', '2', pattern], ffTimeoutMs())
-        const jpgs = listJpgs(frameDir)
-        out.frames = { dir: frameDir, count: jpgs.length }
-        track(`[track] 抽帧: ok（${frameDir}，${jpgs.length} 帧）`)
-        if (opts.ocr && ocrReady()) {
-          track('[track] OCR: 开始…')
-          const rOcr = await runOcr(frameDir, { json: false })
-          if (rOcr.ok && rOcr.text) {
-            out.ocr = [rOcr.text]
-            track(`[track] OCR: ok`)
-          } else {
-            out.ocr = []
-            track(`[track] OCR: ${rOcr.ok ? '（空）' : String(rOcr.why).slice(0, 160)}`)
-          }
-        }
+        await grabFramesLocal(abs, tag, dur, {
+          step, ffmpeg: opts.ffmpeg, fresh: !!opts.fresh,
+          onFrames: async ({ dir, frames, files, cached }) => {
+            out.frames = { dir, count: frames }
+            track(`[track] 抽帧: ok（${dir}，${frames} 帧${cached ? '（缓存命中）' : ''}）`)
+            if (opts.ocr && ocrR.ok) {
+              track('[track] OCR: 开始…')
+              const rOcr = await runOcr(dir, { files })
+              out.ocr = rOcr.ok && rOcr.text ? [rOcr.text] : []
+              track(`[track] OCR: ${out.ocr.length ? 'ok' : rOcr.ok ? '（空）' : String(rOcr.why).slice(0, 160)}`)
+            } else if (opts.ocr) {
+              track(`[track] OCR: skip（${ocrStatusHead(ocrR)}：${READY_STAGE_TEXT[ocrR.stage] || '环境不可用'}）`)
+            }
+          },
+        })
       } catch (e) {
         track(`[track] 抽帧: fail（${e?.message ?? e}）`)
       }
@@ -3652,6 +4204,7 @@ async function cmdLocal(filePath, opts = {}) {
       const target = resolve(opts.out)
       try {
         mkdirSync(dirname(target), { recursive: true })
+        if (typeof clearFailureTarget === 'function') clearFailureTarget()
         writeFileSync(target, body, 'utf8')
         console.error(`✓ 已写入 ${target}`)
       } catch (e) {
@@ -3671,10 +4224,11 @@ async function cmdLocal(filePath, opts = {}) {
 // ── 参数分层（2026-10-28 任务#2）：优先级 flag > deps-config > 常量默认 ──
 //   表与钳制已搬到 lib/tuning.mjs（2026-10-31）：原来这里与 index.js 各写一份 TUNING_DEFS，
 //   靠 C17 逐键比对绑在一起；现在物理上只剩一份，CLI 与面板不可能再各读各的默认值。
-//   每次调用都读 deps-config.json（面板改完不必重启 look.mjs 子进程）；范围校验静默回落，不抛错。
+//   每次调用都读 deps-config.json（面板改完不必重启 look.mjs 子进程）；范围校验回退默认，
+//   启动时由 tuningFallbackProblems 一次性写 stderr（见 reportTuningFallbackProblems），不抛错。
 function tuning() {
   const out = normalizeTuning(readDepsCfg())
-  // --asr-max <ms>：单位毫秒，flag > config > 默认（60000 → 60 秒）
+  // --asr-max <ms>：单位毫秒，flag > config > 默认；默认秒值取 lib/tuning.mjs 的 TUNING_DEFS.asrMaxSec.def，不在这里手抄
   const flagMs = opt('asr-max')
   if (flagMs != null && flagMs !== '') {
     const ms = Number(flagMs)
@@ -3691,6 +4245,137 @@ function ffTimeoutMs() {
 // 目标可以是裸 BV 号，也可以是 App/网页分享出来的整条链接（带 buvid/spmid/unique_k 等参数）。
 // 短链 b23.tv 先按公共 DNS 展开（本机内网 DNS 会把它答成 31.13.x.x 这类错误地址）。
 const B23_DNS_SERVERS = ['223.5.5.5', '119.29.29.29', '1.1.1.1']
+
+/**
+ * CLI clean 的锁判定（纯函数，判据可真跑，不必造 EACCES 现场）。
+ * 返回 { action, why, data }：action='refuse-live' | 'refuse-unknown' | 'proceed'。
+ * 活锁是确定事实、unknown 是不确定信息：forceUnknown 只能绕过后者。
+ * live 与 unknown 并存时 lockState 返回 state='unknown' + live 非空，必须拒绝并两条 why 都写。
+ */
+function printCleanupDetails(receipt) {
+  // 保留项按 keptKind 分组，与 printKeptFiles 同口径（同一句谎不能从一个入口消失又从另一个入口冒出来）。
+  const kept = receipt.retained.filter((item) => item.kind === 'kept')
+  printKeptFiles({ keptFiles: kept.map((item) => item.name),
+    keptReasons: kept.map((item) => ({ name: item.name, kind: item.keptKind || 'extra', why: item.why })) })
+  for (const item of receipt.retained) {
+    if (item.kind === 'kept') continue
+    if (item.kind === 'locked' || item.kind === 'unreadable') console.error(`⚠ ${item.name}：${item.why}`)
+    else console.log(`保留：${item.name}（${item.why}）`)
+  }
+  for (const item of (Array.isArray(receipt.emptyRemoved) ? receipt.emptyRemoved : [])) {
+    console.log(`已移除空目录：${item.name}（${item.why}）`)
+  }
+  for (const item of (Array.isArray(receipt.empty) ? receipt.empty : [])) {
+    console.log(`未清理空目录：${item.name}（${item.why}）`)
+  }
+  for (const item of receipt.changed) console.error(`⚠ ${item.name}：${item.why}`)
+  if (receipt.overflow.count) console.log(`⚠ 因回收站空间不足跳过 ${receipt.overflow.count} 项 / ${receipt.overflow.bytes} 字节（原位置保留）`)
+  if (receipt.recycledFiles) console.log(`已移入回收站 ${receipt.recycledFiles} 个文件（可从回收站还原）`)
+  if (receipt.directFiles) console.log(`已永久删除 ${receipt.directFiles} 个文件（不可恢复）`)
+  if (receipt.failed.length) console.error('✗ 清理失败：' + receipt.failed.map((item) => `${item.name}（${item.why}）`).join('；'))
+}
+
+/**
+ * 按 keptKind 分组打印保留项。
+ *
+ * 原来一行 `保留自行放入或未证文件：<名字>` 把四种完全不同的东西混成一句：
+ *   · source     共享源 source.mp4 —— 有身份凭据，只是还没到可删条件（依赖批次还在）；
+ *   · credential 分 P 的 meta.json —— 共享源的身份凭据；
+ *   · ledger     单元 meta.json —— 账本；
+ *   · extra      用户自己放进来的文件 —— 真的没凭证，要清得点名。
+ * 对用户来说，前三种「点不动」是设计，第四种「点不动」才需要他操作。
+ * 混成一句的后果是实测里发生的事：用户照 README 把共享源复制进 --scope-extra，被拒。
+ * 所以按 kind 分组，每组给一句「这类为什么留着、想清该怎么办」。
+ * 判据用结构化 kind，不匹配 why 的中文文案——改一个字就会让分组错位。
+ *
+ * 清理入口的权限不同，不能把面板能执行的动作提示给仅使用 --scope 的 CLI 用户。
+ * 面板勾选清理共享源时，必须同时选择依赖该源的帧批次；
+ * 面板整视频清理也可明确选择不保留共享源。
+ *   · `clean --scope` 的任何层级都不删共享源——CLI 没有 sourceTokens 通道，
+ *     CLI 需使用普通 `clean`（整根按归属清理）；先清帧批次也不会让 `--scope` 获得删除源的权限。
+ *   · pN/meta.json 与单元 meta.json 在 `clean --scope` 下留、在普通 `clean` 下清，
+ *     「插件自己不删」只对自动清理成立，对手动清理不成立。
+ */
+const KEPT_GROUPS = [
+  { kind: 'source', title: '保留共享源视频（下次抽帧不用重下）',
+    hint: '`clean --scope` 任何层级都不删共享源。要清它只有三条路——普通 clean（会连整个单元一起清）；面板「清空此视频全部缓存」并取消勾选「保留共享源视频」；面板按勾选范围清理时，把依赖它的帧批次一起选上，再单独勾「共享源」那一行。' },
+  { kind: 'credential', title: '保留分 P 身份凭据 meta.json',
+    hint: '它是这份共享源的归属凭据。`clean --scope` 不动它，普通 clean 会连它一起清；面板整视频保留源时会连它一起留。' },
+  { kind: 'ledger', title: '保留单元账本 meta.json',
+    hint: '记录这个 BV 下过哪些产物。`clean --scope` 不动它，普通 clean 与面板整视频会连它一起清。' },
+  { kind: 'extra', title: '保留自行放入或未证文件（默认不动）',
+    hint: '要清：BV 范围内用 --scope-extra "缓存根相对路径" 逐项点名，面板里可勾选。' },
+]
+function printKeptFiles(cleared) {
+  const names = Array.isArray(cleared.keptFiles) ? cleared.keptFiles : []
+  if (!names.length) return
+  const reasons = new Map((Array.isArray(cleared.keptReasons) ? cleared.keptReasons : [])
+    .filter((item) => item && typeof item.name === 'string')
+    .map((item) => [item.name, { kind: item.kind || 'extra', why: item.why || '' }]))
+  const buckets = KEPT_GROUPS.map((group) => ({ ...group, items: [] }))
+  for (const name of names) {
+    const reason = reasons.get(name) || { kind: 'extra', why: '' }
+    const bucket = buckets.find((group) => group.kind === reason.kind) || buckets[buckets.length - 1]
+    bucket.items.push({ name, why: reason.why })
+  }
+  for (const bucket of buckets) {
+    if (!bucket.items.length) continue
+    console.log(`${bucket.title}：`)
+    for (const item of bucket.items) console.log(`  ${item.name}${item.why ? `（${item.why}）` : ''}`)
+    console.log(`  ↳ ${bucket.hint}`)
+  }
+}
+
+function cleanLockDecision(ls, forceUnknown) {
+  const held = ls.live || { lockPath: ls.lockPath, owner: ls.owner }
+  const readWhy = ls.state === 'unknown'
+    ? ` 另有目录读不出来（${ls.code}：${ls.path}），--force-unknown 也不能绕过正在运行的任务。`
+    : ''
+  if (ls.state === 'locked' || ls.live) {
+    return {
+      action: 'refuse-live',
+      why: `正在被占用：检测到正在运行的抽帧/转写任务（锁 ${held.lockPath}，pid ${held.owner?.pid}），已取消清理。等任务跑完再清。${readWhy}`,
+      data: { locked: true, ...(ls.state === 'unknown' ? { unknown: true, reason: ls.reason, code: ls.code } : {}) },
+    }
+  }
+  if (ls.state === 'unknown' && !forceUnknown) {
+    return {
+      action: 'refuse-unknown',
+      why: `缓存目录中有条目无法读取（${ls.code}），已拒绝。确认要清可加 --force-unknown`,
+      data: { unknown: true, reason: ls.reason },
+    }
+  }
+  return { action: 'proceed', why: '', data: {} }
+}
+
+// 通用 URL 单元的点选范围锁检查：TTL 在这里算一次，范围由 genScopeLockState 按 token 反解。
+// 与面板 /gen/clear 共用 lib/clean-scopes.mjs::genScopeLockState，CLI 不再吃外层全根那次结果。
+function scopeLockState(root, tokens) {
+  return genScopeLockState(root, tokens, lockTtlMs())
+}
+
+// clean 的删除方式解析（scope 分支与常规分支共用的唯一一份）：一次性覆盖优先，
+// 配置文件读失败 / 坏 JSON / 顶层形状错 / 显式非法值一律停下，绝不静默降级成 permanent。
+// 返回 { mode } 表示可继续，或 { error } 表示要停下（文案已写好）。
+function resolveCleanDeleteMode() {
+  const override = flag('permanent') ? 'permanent' : flag('recycle') ? 'recycle' : flag('smart') ? 'smart' : ''
+  let cfgObj = {}
+  let cfgProblem = null
+  try {
+    const got = readJsonOrBackup(join(DEPS, 'cache-config.json'), {})
+    cfgObj = got.value
+    cfgProblem = got.problem || null
+  } catch (e) { cfgProblem = { kind: 'read', error: String(e?.message || e) } }
+  const cfgMode = (cfgObj && typeof cfgObj === 'object' && !Array.isArray(cfgObj)) ? cfgObj.deleteMode : undefined
+  const badCfgMode = invalidDeleteModeOf(cfgObj, cfgProblem)
+  if (badCfgMode !== null) {
+    const hint = badCfgMode.problem
+      ? `配置文件读取/解析失败（${badCfgMode.problem}${badCfgMode.detail ? '：' + badCfgMode.detail : ''}），原文件保留未动，请修改其中的 deleteMode`
+      : (badCfgMode.shape ? `配置顶层必须是对象` : `缓存配置里的删除方式 ${JSON.stringify(badCfgMode.value)} 无法识别`)
+    return { error: `✗ ${hint}，已停止清理（没有删除任何文件）。合法值只有 permanent / recycle（旧值 smart 读作 recycle），请修改 ${join(DEPS, 'cache-config.json')} 中的 deleteMode 后重试` }
+  }
+  return { mode: normalizeDeleteMode(override || cfgMode) }
+}
 
 /**
  * 展开 b23.tv 短链：绕过系统 DNS，直接问公共 DNS 拿 IP，再按 IP 直连读 30x 的 Location。
@@ -3790,6 +4475,37 @@ const TAIL_PUNCT_RE = /[。，、；：！？）】》”’"']+$/u
 function stripTailPunct(u) {
   return String(u || '').replace(TAIL_PUNCT_RE, '')
 }
+// 入口输出计划使用纯函数分类来源，不联网、不读盘。
+//   只判「B 站 / 通用 URL / 错误 / 空」；b23 短链与 av 号确定性归 B 站（真正展开/转换仍走 resolveSource）。
+//   规则与 resolveSource 的分支保持同序：入口先据它算 OUT_PLAN，之后不再第二次求值。
+function sourceRouteOf(input) {
+  const s = String(input ?? '').trim()
+  if (!s) return 'empty'
+  if (/^https?:\/\/b23\.tv\//i.test(s)) return 'bilibili'
+  if (/^BV[0-9A-Za-z]{10}$/i.test(s)) return 'bilibili'
+  if (/^av\d+$/i.test(s)) return 'bilibili'
+  const um = s.match(/^https?:\/\/([^/?#]+)(\/[^?#]*)?(\?.*)?$/i)
+  if (!um) {
+    const urlInText = s.match(/https?:\/\/\S+/)
+    if (urlInText) return sourceRouteOf(stripTailPunct(urlInText[0]))
+    if (/BV[0-9A-Za-z]{10}/i.test(s)) return 'bilibili'
+    return 'error'
+  }
+  const host = (um[1] || '').toLowerCase()
+  const path = um[2] || '/'
+  if (/^media\.bilibili\.com/.test(host) || /\/bangumi\//i.test(path) || /\/play\/ep\d+/i.test(path)) return 'error'
+  if (/^space\.bilibili\.com/.test(host) || /^live\.bilibili\.com/.test(host)) return 'error'
+  if (/^search\.bilibili\.com/.test(host) || /^\/search/i.test(path)) return 'error'
+  if (/(\.|^)bilibili\.com$/.test(host)) {
+    if (/\/video\/(BV[0-9A-Za-z]{10})/i.test(path) || /\/video\/av\d+/i.test(path)) return 'bilibili'
+    return 'error'
+  }
+  const q = s.match(/[?&]bvid=([^&#]+)/)
+  if (q && /^BV[0-9A-Za-z]{10}$/i.test(q[1])) return 'bilibili'
+  if (/BV[0-9A-Za-z]{10}/i.test(s)) return 'error'
+  return 'generic'
+}
+
 async function resolveSource(input) {
   const s = String(input ?? '').trim()
   if (!s) return { type: 'empty' }
@@ -3903,7 +4619,7 @@ async function fetchGenericMeta(url) {
   }
 }
 
-// 下载视频（480p 上限，省带宽）：复用 findFfmpeg() 的路径给 --ffmpeg-location
+// 下载视频（480p 上限，省带宽）：把 findFfmpeg() 选中的确切文件传给 yt-dlp（裸名不传，交给 yt-dlp 自己找）
 async function downloadGenericVideo(url, outDir, ffmpeg = '') { // W-27：yt-dlp 合并音视频要 ffmpeg，也得认 --ffmpeg
   const bin = findYtDlp()
   if (!bin) return { ok: false, error: '未安装 yt-dlp（跑 node scripts/fetch-deps.mjs ytdlp）' }
@@ -3911,7 +4627,7 @@ async function downloadGenericVideo(url, outDir, ffmpeg = '') { // W-27：yt-dlp
     mkdirSync(outDir, { recursive: true })
     const ff = findFfmpeg(ffmpeg)
     const args = []
-    if (ff && ff !== 'ffmpeg') args.push('--ffmpeg-location', dirname(ff))
+    if (ff && !isBareCommand(ff)) args.push('--ffmpeg-location', ff)
     args.push('-f', 'bv*[height<=480]+ba/b[height<=480]/best', '--merge-output-format', 'mp4', '--no-playlist', '-o', join(outDir, 'video.%(ext)s'), url)
     runExecFileSync(bin, args, { maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 600000 })
     const files = readdirSync(outDir).filter((f) => f.startsWith('video.'))
@@ -3930,7 +4646,7 @@ async function downloadGenericAudio(url, outDir, ffmpeg = '') { // W-27：同上
     mkdirSync(outDir, { recursive: true })
     const ff = findFfmpeg(ffmpeg)
     const args = []
-    if (ff && ff !== 'ffmpeg') args.push('--ffmpeg-location', dirname(ff))
+    if (ff && !isBareCommand(ff)) args.push('--ffmpeg-location', ff)
     args.push('-f', 'bestaudio/best', '-x', '--audio-format', 'wav', '--no-playlist', '-o', join(outDir, 'audio.%(ext)s'), url)
     runExecFileSync(bin, args, { maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 600000 })
     const files = readdirSync(outDir).filter((f) => f.startsWith('audio.'))
@@ -3943,24 +4659,32 @@ async function downloadGenericAudio(url, outDir, ffmpeg = '') { // W-27：同上
 }
 
 // 本地转写通用音轨：复用 ASR_PY / ASR_SCRIPT / asrReady() 与转写缓存
-async function transcribeLocal(wav, tag, { model = 'small', timeoutMs = tuning().asrTimeoutSec * 1000 } = {}) {
-  if (!asrReady()) return { ok: false, why: `本地转写环境不可用（缺 .venv-asr 里的 python 解释器或 _bili-asr.py 脚本）；跑 node scripts/fetch-deps.mjs asr` }
-  const dir = join(cacheDir(), 'asr')
+async function transcribeLocal(wav, tag, { model = 'small', timeoutMs = tuning().asrTimeoutSec * 1000, srcPath = '', sourceVersion = null, fresh = false } = {}) {
+  if (!asrReady()) return { ok: false, why: asrNotReadyWhy() }
+  // 本地 wav 的身份由提取前的源版本决定。通用 URL 继续用 URL tag 作缓存身份。
+  const sourceStillMatches = () => !srcPath || sameLocalSource(sourceVersion, localSourceVersion(srcPath))
+  const sourceSuffix = sourceVersion ? `-${sourceVersion.srcSize}-${sourceVersion.srcMtimeMs}` : ''
+  // 1712 批次B：本地对象 → 持久单元 <root>/<localTag>/；通用 URL → 临时任务 <root>/_tasks/<gen-tag>/。
+  //   两路 ASR 来源不同，绝不合并到根下共享 asr/。
+  const dir = unitDirForTag(cacheDir(), tag)
   mkdirSync(dir, { recursive: true })
   // T35-E/B：同一本地文件同一模型的转写互斥（别的进程正在转它就不重跑），wav 由调用方管理不在此锁范围
   const lock = await tryLock(dir, `.${tag}.lock`)
   if (!lock) return { ok: false, why: `另一个进程正在转写 ${tag}（锁被占用），稍后再试` }
+  const cacheTxtTmp = join(dir, `${tag}-${process.pid}.asr.tmp`)
   try {
     // ADD-4：同 B 站 ASR——缓存键带脚本内容指纹，_bili-asr.py 一改旧缓存就不再命中
-    const cacheTxt = join(dir, `${tag}-${model}-${asrScriptTag()}.txt`)
-    const cacheTxtTmp = cacheTxt + '.tmp'
-    if (existsSync(cacheTxt)) {
+    const cacheTxt = sourceStillMatches() ? join(dir, `${tag}-${model}-${asrScriptTag()}${sourceSuffix}.txt`) : null
+    if (cacheTxt && !fresh && existsSync(cacheTxt)) {
       const t = readFileSync(cacheTxt, 'utf8').trim()
       if (t && t.endsWith(ASR_END)) {
-        const clean = t.replace(/\n?<!--end-->\s*$/, '').trim()
-        return { ok: true, text: clean, chars: clean.length, cached: true }
+        if (sourceStillMatches()) {
+          const clean = t.replace(/\n?<!--end-->\s*$/, '').trim()
+          return { ok: true, text: clean, chars: clean.length, cached: true }
+        }
+      } else {
+        try { rmSync(cacheTxt, { force: true }) } catch {}
       }
-      try { rmSync(cacheTxt, { force: true }) } catch {}
     }
     // 与 transcribe 同口径：runVisible 异步流读并把 stderr 全攒回来，-o 零字时诊断不丢，
     //   且 ASR 脚本自己 flush 的 [asr] 诊断与静默心跳都能在等待期实时看见。
@@ -3986,7 +4710,6 @@ async function transcribeLocal(wav, tag, { model = 'small', timeoutMs = tuning()
     })
     // N-03：与 transcribeLocal 同一份措辞（见 asrFailWhy），别让两条链路口径分叉
     if (r.error || r.status !== 0) {
-      try { if (existsSync(cacheTxtTmp)) unlinkSync(cacheTxtTmp) } catch {}
       return { ok: false, why: asrFailWhy(r, timeoutMs) }
     }
     let text = ''
@@ -3999,11 +4722,11 @@ async function transcribeLocal(wav, tag, { model = 'small', timeoutMs = tuning()
         verify = verifyAsr(js)
         // N05-B1（2026-10-27 改）：与上面 transcribeLocal 同口径——疑似幻觉的转写不落缓存，
         //   否则二次跑会把它当现成好文本直接复用，README「疑似幻觉会标出来」的承诺等于没兑现。
-        if (text && !(verify && verify.suspect)) {
+        if (text && !(verify && verify.suspect) && cacheTxt && sourceStillMatches()) {
           try {
             writeFileSync(cacheTxtTmp, text + '\n' + ASR_END + '\n', 'utf8')
-            renameSync(cacheTxtTmp, cacheTxt)
-          } catch (e2) { try { if (existsSync(cacheTxtTmp)) unlinkSync(cacheTxtTmp) } catch {} }
+            if (sourceStillMatches()) renameSync(cacheTxtTmp, cacheTxt)
+          } catch {}
         }
       }
     } catch {}
@@ -4012,50 +4735,152 @@ async function transcribeLocal(wav, tag, { model = 'small', timeoutMs = tuning()
       if (tt && tt.endsWith(ASR_END)) text = tt.replace(/\n?<!--end-->\s*$/, '').trim()
     }
     if (!text) {
-      try { if (existsSync(cacheTxtTmp)) unlinkSync(cacheTxtTmp) } catch {}
       return { ok: false, why: `转写零字（stderr 末尾：${String(r.stderr || '').split(String.fromCharCode(10)).filter(Boolean).slice(-6).join(' | ').slice(-1200)}）` }
     }
     return { ok: true, text, chars: text.length, verify }
   } catch (e) {
-    try { if (existsSync(join(dir, `${tag}-${model}-${asrScriptTag()}.txt.tmp`))) unlinkSync(join(dir, `${tag}-${model}-${asrScriptTag()}.txt.tmp`)) } catch {}
     return { ok: false, why: `转写失败：${String(e?.stderr ?? e?.message ?? e).slice(-200)}` }
   } finally {
+    try { rmSync(cacheTxtTmp, { force: true }) } catch {}
     unlock(lock)
   }
 }
 
-// 本地视频抽帧：复用 autoStep / tryLock / writeManifest / findFfmpeg
-async function grabFramesLocal(mp4, tag, dur, { step = 0, ffmpeg = '' } = {}) { // W-27：通用 URL 抽帧也要认 --ffmpeg
-  const useStep = step > 0 ? step : autoStep(dur)
-  const dir = framesDir(cacheDir(), `${tag}-${useStep}s`)
+// 本地文件持锁到 OCR 返回。同步 ffmpeg 在运行期间无法续锁。
+const localFrameLocks = makeLocks({
+  ttlMs: () => Math.max(lockTtlMs(), ffTimeoutMs() + OCR_TIMEOUT_MS + 120_000),
+  sleep,
+})
+
+async function grabFramesLocal(mp4, tag, dur, { step = 0, ffmpeg = '', outDir = '', fresh = false, onFrames } = {}) {
+  const useStep = resolveStep(step, dur)
+  // local 的 -v2 与旧版裸写目录隔离。通用 URL 保留调用方传入的落点。
+  const dir = outDir || framesDir(cacheDir(), `${tag}-${useStep}s-v2`)
   ensureDir(dir)
-  const jpgs = () => listJpgs(dir)
-  const m0 = readManifest(dir)
-  if (m0?.ok && m0.step === useStep && jpgs().length > 0) return { dir, frames: jpgs().length, cached: true }
-  const lock = await tryLock(dir)
-  if (!lock) {
-    // 同上：等另一个实例把 manifest 写出来（等待逻辑搬进 lib/frames.mjs）
-    const m = await waitManifest(dir, (mm) => Boolean(mm?.ok) && mm.step === useStep && jpgs().length > 0, { tries: 60, sleep })
-    if (m) return { dir, frames: jpgs().length, cached: true }
-    throw new Error('同目录有另一个实例在抽帧，等不到结果')
+  const local = tag.startsWith('local-')
+  const members = frameMembers('local', { tag, flags: '' })
+  const isMember = (name) => members.accept(name)
+  const batchJpgs = () => readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && isMember(e.name)).map((e) => e.name)
+  const cachedResult = (m) => {
+    if (!m?.ok || m.step !== useStep) return null
+    const names = batchJpgs()
+    if (!framesBatchComplete(m, names, null, members.accept)) return null
+    if (!local) return { dir, frames: countAccepted(m, names, isMember), cached: true }
+    const files = m.files
+    if (!Array.isArray(files) || !files.length || new Set(files).size !== files.length
+        || !files.every((name) => typeof name === 'string' && isMember(name))
+        || !sameLocalSource(m, localSourceVersion(mp4))) return null
+    return { dir, frames: files.length, files, cached: true }
   }
+
+  // 通用 URL 下载文件的 mtime 每次变化，仍按原 manifest 语义复用。
+  if (!local && !fresh) {
+    const hit = cachedResult(readManifest(dir))
+    if (hit) return hit
+  }
+  let lock = await (local ? localFrameLocks.tryLock(dir) : tryLock(dir, '.lock', { preserveUnreadable: true }))
+  if (!lock && local) {
+    // 等到能持锁后再读清单或重抽。强刷从不把等待前的清单当本次结果。
+    for (let i = 0; !lock && i < 60; i++) {
+      await sleep(1000)
+      lock = localFrameLocks.tryLockSync(dir)
+    }
+  }
+  if (!lock && !local && !fresh) {
+    const m = await waitManifest(dir, (mm) => Boolean(cachedResult(mm)), { tries: 60, sleep })
+    if (m) {
+      const hit = cachedResult(m)
+      if (hit) return hit
+    }
+  }
+  if (!lock) throw new Error('同目录有另一个实例在抽帧，等不到结果')
+
+  const finish = async (result) => {
+    if (onFrames) await onFrames(result)
+    return result
+  }
+  let tmp
   try {
+    const m0 = readManifest(dir)
+    const hit = fresh ? null : cachedResult(m0)
+    if (hit) return await finish(hit)
+
     const bin = findFfmpeg(ffmpeg)
     if (!bin) throw new Error('找不到 ffmpeg：' + FFMPEG_HINT)
-    const pattern = join(dir, `${tag}-%02d.jpg`)
+    tmp = mkdtempSync(join(dir, '.grab-tmp-'))
+    const pattern = join(tmp, `${tag}-%02d.jpg`)
+    const sourceAtStart = local ? localSourceVersion(mp4) : null
     ffExec(bin, ['-y', '-threads', '2', '-i', mp4, '-vf', `fps=1/${useStep}`, '-q:v', '2', pattern], ffTimeoutMs())
-    const n = jpgs().length
-    if (!n) throw new Error('抽帧没产出图片（可能源流异常）')
-    writeManifest(dir, { ok: true, tag, step: useStep, scene: false, frames: n })
-    return { dir, frames: n }
+    const produced = listJpgs(tmp).filter(isMember)
+    if (!produced.length) throw new Error('抽帧没产出图片（可能源流异常）')
+
+    // 与 BV 等间隔抽帧一样，以暂存目录的实际产物核对正式落点。
+    // 逐路径查占位，同时识别大小写别名、目录和符号链接。
+    const bound = ledgerFilesOf(dir)
+    const existing = produced.filter((name) => {
+      const st = lstatSync(join(dir, name), { throwIfNoEntry: false })
+      if (st && !st.isFile()) bound.shaVerified.delete(name)
+      return Boolean(st)
+    })
+    const clashes = unprovenOverwrites(m0, produced, existing, bound)
+    if (clashes.length) throw new Error(`抽帧位置有无法证明属于本批的文件，已停止、没有覆盖或删除：${clashes.join('、')}。请确认后移走或改名，再重试`)
+
+    const producedSet = new Set(produced)
+    const retired = local || fresh
+      ? batchJpgs().filter((name) => !producedSet.has(name) && bound.shaVerified.has(name))
+      : []
+    // 先撤销旧完整性凭据。替换或清理若中途失败，下一次只能重建这批。
+    const manifestPath = join(dir, 'manifest.json')
+    rmSync(manifestPath, { force: true })
+    const installed = []
+    try {
+      for (const name of produced) {
+        const from = join(tmp, name)
+        const to = join(dir, name)
+        if (bound.shaVerified.has(name)) renameSync(from, to)
+        else copyFileSync(from, to, fsConstants.COPYFILE_EXCL)
+        installed.push(name)
+      }
+      for (const name of retired) rmSync(join(dir, name), { force: true })
+    } finally {
+      // 即使只装入一部分，已写入的帧也留下凭证，下一次可以安全续建。
+      recordFrameBindings(dir, installed)
+    }
+
+    const sourceFields = !local ? {} : sameLocalSource(sourceAtStart, localSourceVersion(mp4))
+      ? sourceAtStart : { srcUnstable: true }
+    const result = { dir, frames: produced.length, files: produced }
+    try {
+      writeJsonAtomic(manifestPath, {
+        ok: true, tag, step: useStep, scene: false, frames: result.frames, files: produced,
+        ...sourceFields, at: Date.now(),
+      }, 0)
+    } catch {} // 帧已写完，清单落盘失败时本次仍可消费，下次重建。
+    return await finish(result)
   } finally {
+    if (tmp) {
+      try { rmSync(tmp, { recursive: true, force: true }) } catch {}
+    }
     unlock(lock)
   }
+}
+
+// 宿主保存工具回答时复用 CLI 解析出的身份，避免用原始链接或文件路径另建目录。
+function reportUnit(tag) {
+  if (process.connected && process.send) process.send({ biliWatchUnit: tag }, () => {})
 }
 
 // 通用源命令白名单：view / text / asr / frames；其余明确拒绝
 async function runGeneric(cmd, src, opts = {}) {
+  // --out 仅支持 B 站 frames；通用 URL 在查 yt-dlp / 元数据 / 下载前就拒绝，避免白跑。
+  if (cmd === 'frames' && String(opts?.out || '').trim()) {
+    console.error('✗ 通用 URL 的 frames 不支持 --out：--out 仅支持 B 站 frames；通用 URL 请保留缓存（--keep-source）或另行导出。本次未下载、未抽帧。')
+    process.exit(2)
+  }
   const url = src.url
+  const tag = 'gen-' + createHash('sha256').update(url).digest('hex').slice(0, 10)
+  reportUnit(tag)
   if (!['view', 'text', 'asr', 'frames'].includes(cmd)) {
     console.error(`✗ ${cmd}：仅支持 B 站。通用 URL 可用 view / text / asr / frames。`)
     process.exit(1)
@@ -4076,32 +4901,44 @@ async function runGeneric(cmd, src, opts = {}) {
     return
   }
   if (cmd === 'frames') {
-    const tag = 'gen-' + createHash('sha256').update(url).digest('hex').slice(0, 10)
     setKeepSource(flag('keep-source'))
-    const outDir = trackSource(join(cacheDir(), 'frames-dl', tag))
+    // 2026-12-07（1850）：源落到本次独占的 source/<runId>/，帧落到可复用的 frames/<step>s/。
+    //   释放只删本次源目录，不碰帧批次——帧打印给调用方后仍可读、复跑能命中缓存。
+    const runId = genRunId()
+    const outDir = trackSource(genSourceDir(cacheDir(), tag, runId))
+    // 活动下载早于结果锁：下载前同步落占位锁，清理三入口扫磁盘 .lock 即能判占用。
+    trackSourceLock(outDir, sourceLockTtlMs())
+    // 目录名与 manifest step 同源——先解析一次 useStep，两处共用。
+    const useStep = resolveStep(opts.step, 0)
+    const framesOut = genFramesDir(cacheDir(), tag, useStep)
     console.log('下载视频…')
     const dl = await downloadGenericVideo(url, outDir, opts.ffmpeg)
-    if (!dl.ok) { console.error(`✗ ${dl.error}`); process.exit(1) }
+    if (!dl.ok) { releaseSourceLock(outDir); console.error(`✗ ${dl.error}`); process.exit(1) }
     console.log(`视频: ${dl.path}`)
     console.log('抽帧…')
-    const r = await grabFramesLocal(dl.path, tag, 0, { step: opts.step, ffmpeg: opts.ffmpeg })
+    const r = await grabFramesLocal(dl.path, tag, 0, { step: useStep, ffmpeg: opts.ffmpeg, outDir: framesOut })
     console.log(`目录: ${r.dir}`)
-    if (r.cached) console.log(`  复用上次抽好的 ${r.frames ?? ''} 帧（要重抽加 --fresh；清全部加 clean）`)
+    if (r.cached) console.log(`  复用上次抽好的 ${r.frames ?? ''} 帧（清全部加 clean）`)
     console.log(`帧: ${r.frames} 张`)
     releaseSource(outDir)
     return
   }
   if (cmd === 'text' || cmd === 'asr') {
-    const tag = 'gen-' + createHash('sha256').update(url).digest('hex').slice(0, 10)
     setKeepSource(flag('keep-source'))
-    const outDir = trackSource(join(cacheDir(), 'audio-dl', tag))
+    // 2026-12-07（1850）：音轨落到本次独占的 source/<runId>/；转写结果由 transcribeLocal
+    //   写在单元根（unitDirForTag → genTaskDir），按 tag+model+scriptTag 命中复用、持久保留。
+    //   释放只删本次音轨目录，不碰转写结果——这是「下载源与持久结果分离」的关键。
+    const runId = genRunId()
+    const outDir = trackSource(genSourceDir(cacheDir(), tag, runId))
+    // 活动下载早于结果锁：下载前同步落占位锁，清理三入口扫磁盘 .lock 即能判占用。
+    trackSourceLock(outDir, sourceLockTtlMs())
     // N05-B2（2026-10-27 改）：--format json/md 时这三行进度走 say()（QUIET 时落 stderr），
     //   否则 JSON 前面先冒出「下载音轨…」，调用方 JSON.parse 直接抛。stdout 只留数据。
     const fmt = String(opts?.format || '').toLowerCase()
     if (fmt === 'json' || fmt === 'md') setQuiet(true)
     say('下载音轨…')
     const dl = await downloadGenericAudio(url, outDir, opts.ffmpeg)
-    if (!dl.ok) { console.error(`✗ ${dl.error}`); process.exit(1) }
+    if (!dl.ok) { releaseSourceLock(outDir); console.error(`✗ ${dl.error}`); process.exit(1) }
     say(`音轨: ${dl.path}`)
     const meta = await fetchGenericMeta(url)
     if (meta.ok) say(`转写 ${meta.title}（${fmtSec(meta.duration)}）…`)
@@ -4109,7 +4946,7 @@ async function runGeneric(cmd, src, opts = {}) {
     //   而 B 站本地转写用 asrTimeoutSec（900s）—— whisper 慢于实时，≥12 分钟的
     //   YouTube 链接必被杀。转写成本不随命令名改变，统一用 asrTimeoutSec。
     const r = await transcribeLocal(dl.path, tag, { timeoutMs: tuning().asrTimeoutSec * 1000 })
-    if (!r.ok) { console.error(`✗ ${r.why}`); process.exit(1) }
+    if (!r.ok) { releaseSourceLock(outDir); console.error(`✗ ${r.why}`); process.exit(1) }
     // T37e-C：把调用者传进来的 opts（含 format/out）透传；format=json/md 时先 emitText，别再 printText 吐散文
     const kind = cmd === 'text' ? 'text' : 'asr'
     const genPayload = {
@@ -4122,19 +4959,238 @@ async function runGeneric(cmd, src, opts = {}) {
     }
     if (emitText(opts, genPayload)) { releaseSource(outDir); return }
     console.log(`\n转写 ${r.chars} 字：${r.cached ? '（缓存命中）' : ''}`)
-    printText(r.text, { ...opts, _noFrameCheck: true }, tag, kind, opts?.p)
+    printText(r.text, { ...opts, _noFrameCheck: true }, tag, kind, opts?.p, genTaskDir(cacheDir(), tag))
     releaseSource(outDir)
     return
   }
 }
 
+// C07：入口求值一次输出计划。源路由用无副作用的纯分类先确定（不联网）；
+//   之后的告警、校验、分派参数与失败出口都消费这同一个对象。
+const _sourceInput = cmd === 'local' ? '' : pos[1]
+const _sourceRoutePreview = sourceRouteOf(_sourceInput)
+OUT_PLAN = evaluateOutputPlan({ cmd, route: ruleRouteOf(cmd, _sourceRoutePreview), argv })
+OUT_PLAN.failTarget = ''
+
+// substrip 没有预演，收到 --dry-run 必须在**任何联网动作之前**拒绝。
+//   原来的位置不够早 —— `--dry-run` 只落进 unacceptedFlags，打一行「本命令不接受 --dry-run
+//   （这些参数不会生效，已按忽略处理）」之后照旧往下跑：resolveSource 里 b23.tv 短链展开、
+//   av 号转换都要联网，再往后的 viewOf / 下载 / 抽帧更不用说。实测形态是
+//   「先警告已忽略，再进入 fetch」，也就是用户以为在预演、实际已经开工。
+//   放这里而不是并进下面 ARG_ERRORS 那一族，是因为那段在 resolveSource 之后才判 —— 太晚。
+//   --help 仍优先：`substrip --dry-run --help` 应该打帮助，不该报用法错（与 4853 那条同口径）。
+const PREVIEW_REJECT = unsupportedPreviewReject(cmd, flag('dry-run'))
+if (PREVIEW_REJECT && !flag('help') && cmd !== 'help' && cmd !== '--help') {
+  console.error(`✗ ${PREVIEW_REJECT}`)
+  console.error('（跑 node look.mjs help 看参数说明）')
+  process.exit(2)
+}
+
+// C07（R3）：所有「单文件 --out」路由（数据文件 + 成图）的 --out 都是文件路径，不是目录；
+//   给成目录形态时赶在下载/抽帧/联网解析之前拒绝（黑名单仍优先，交给下面既有闸报原话）。
+//   图片后缀闸只对成图命令（sheet / substrip）；ocr 是文本文件，不套图片后缀表。
+{
+  const o = OUT_PLAN && OUT_PLAN.outPresent ? OUT_PLAN.outRaw : ''
+  const isSingleFile = OUT_PLAN && ['file-data', 'file-image'].includes(OUT_PLAN.outKind)
+  if (o && isSingleFile && !flag('help') && cmd !== 'help' && cmd !== '--help') {
+    let blockedByBlacklist = false
+    try { checkOutDir(o) } catch { blockedByBlacklist = true }
+    if (!blockedByBlacklist) {
+      const hint = singleFileOutHint(cmd, o, { isDir: (p) => { try { return statSync(resolve(p)).isDirectory() } catch { return false } } })
+      if (hint) {
+        emitFailureJson(hint, { format: OUT_PLAN.failureFormat })
+        console.error(`✗ ${hint}`)
+        process.exit(2)
+      }
+      if (OUT_PLAN.outKind === 'file-image') {
+        const extHint = pictureOutExtHint(cmd, o)
+        if (extHint) {
+          emitFailureJson(extHint, { format: OUT_PLAN.failureFormat })
+          console.error(`✗ ${extHint}`)
+          process.exit(2)
+        }
+      }
+    }
+  }
+  // C07（R3）：frames 的 --out 只接受目录；已存在的普通文件在联网/下载前早拒（黑名单仍优先）。
+  if (o && OUT_PLAN.outKind === 'dir' && !flag('help') && cmd !== 'help' && cmd !== '--help') {
+    let blockedByBlacklist = false
+    try { checkOutDir(o) } catch { blockedByBlacklist = true }
+    let isFile = false
+    if (!blockedByBlacklist) { try { isFile = statSync(resolve(o)).isFile() } catch {} }
+    if (isFile) {
+      const hint = `${cmd} 的 --out 要的是目录，不是已存在的文件：${o}。请去掉文件名或换一个目录。`
+      emitFailureJson(hint, { format: OUT_PLAN.failureFormat })
+      console.error(`✗ ${hint}`)
+      process.exit(2)
+    }
+  }
+}
+
+// 分类已经确定时，在 resolveSource 之前拒绝不支持的格式或参数组合。
+//   b23.tv 短链与 av 号在 resolveSource 里会联网展开/转换，不能等解析完才校验可确定的规则。
+//   源错误（预览 error）、缺参、不支持的通用 URL、local 无路径、--help 仍跳过：
+//   保留源错误 md 回执、缺参提示和既有「仅支持 B 站」拒绝优先级；黑名单仍优先于契约错误。
+//   规则错误不建缓存、不写缓存、不下载；此处未注册退出日志钩子，直接退出不会落 runs。
+{
+  const previewMissing = _sourceRoutePreview === 'empty' && cmd !== 'clean' && cmd !== 'hot' && cmd !== 'local' && cmd !== 'login' && cmd !== 'doctor'
+  const previewUnsupportedGeneric = _sourceRoutePreview === 'generic' && !['view', 'asr', 'frames', 'text'].includes(cmd)
+  const skipPlanErrorsEarly = flag('help') || cmd === 'help' || cmd === '--help' ||
+    _sourceRoutePreview === 'error' || previewMissing || previewUnsupportedGeneric || (cmd === 'local' && !pos[1])
+  let outBlockedByBlacklistEarly = false
+  if (OUT_PLAN.outPresent) {
+    try { checkOutDir(OUT_PLAN.outRaw) } catch { outBlockedByBlacklistEarly = true }
+  }
+  if (OUT_PLAN.known && !skipPlanErrorsEarly && !outBlockedByBlacklistEarly && OUT_PLAN.errors.length) {
+    for (const e of OUT_PLAN.errors) console.error(`✗ ${e.message}`)
+    emitFailureJson(OUT_PLAN.errors[0].message, { format: OUT_PLAN.failureFormat })
+    process.exit(OUT_PLAN.errors[0].code === 2 ? 2 : 1)
+  }
+}
+
+const KNOWN_FLAGS = new Set(KNOWN_FLAG_NAMES)
+function lev(a, b) {
+  const m = a.length, n = b.length
+  const dp = Array.from({ length: m + 1 }, (_, i) => [i, ...new Array(n).fill(0)])
+  for (let j = 0; j <= n; j++) dp[0][j] = j
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+  }
+  return dp[m][n]
+}
+const NEAR_FLAG_HIT = nearFlagHit(cmd, argv)
+try {
+  const warned = new Set()
+  for (const a of argv) {
+    if (!a.startsWith('--')) continue
+    const name = a.slice(2).split('=')[0].toLowerCase()
+    if (!name || KNOWN_FLAGS.has(name) || warned.has(name)) continue
+    // 这个 token 已经被近似闸明确拒绝（rc=2），再打一句「已按忽略处理」就是自相矛盾。
+    //   跳过的判定与拒绝同源（nearFlagHit / unsupportedNearFlag 共用 findNearFlag）。
+    if (NEAR_FLAG_HIT && name === NEAR_FLAG_HIT.name.toLowerCase()) continue
+    warned.add(name)
+    let best = '', bestScore = 99
+    for (const k of KNOWN_FLAGS) {
+      const d = lev(name, k)
+      if (d < bestScore) { bestScore = d; best = k }
+    }
+    if (bestScore <= 2) console.error(`⚠ 未知参数 --${name}，你是想用 --${best} 吗？（已按忽略处理）`)
+    else console.error(`⚠ 未知参数 --${name}（已忽略；跑 node look.mjs help 看全部参数）`)
+  }
+} catch {}
+
+const HELP = `用法:
+  node look.mjs search <关键词> [--limit 10] [--order pubdate|click] [--days N]  搜视频（--days 不传或传 0 不限时间）
+  node look.mjs hot [--limit 10]              综合热门榜（B 站按热度排）
+  node look.mjs doctor${usageSuffix('doctor')}         七项环境检查：ffmpeg / ffprobe / ASR / B 站凭证 / 缓存 / deps / 模型
+                                               每项给一条可复制的修复命令；不联网、不改文件、不写缓存
+                                               BILI_WATCH_FFPROBE=<路径> 显式指定 ffprobe 时只验这一份，跑不通就报 ✗
+  node look.mjs peek <BV或链接>              先看标题/简介/热评 + 5 帧，判断内容类型（仅 B 站）
+  node look.mjs view <BV或链接或URL>         只看元数据与热评
+  node look.mjs sub <BV或链接> [--cred 凭证路径]${usageSuffix('sub')}  字幕（仅 B 站）
+  node look.mjs comments <BV或链接> [条数] [--full]${usageSuffix('comments')}  评论区（仅 B 站）
+  node look.mjs danmaku <BV或链接>${usageSuffix('danmaku')}  弹幕热区（仅 B 站）
+  node look.mjs asr <BV或链接或URL> [--ffmpeg 路径] [--asr-max 毫秒] [--head N] [--full]${usageSuffix('asr', 'generic') ? '（通用 URL' + usageSuffix('asr', 'generic') + '）' : ''}  本地转写（B 站或通用 URL 均可）
+  node look.mjs frames <BV或链接或URL> [--step 2] [--ffmpeg 路径] [--fresh] [--ocr] [--scene] [--at 12:30]${usageSuffix('frames')}
+                                         --scene：吸附画面变化点抽帧（默认关；仅 B 站）
+                                         --at：只抽指定时刻（750 / 12:30 / 12:30-13:10，多个用逗号）；
+                                                 小数秒四舍五入到秒（750.4→750，750.5→751），
+                                                 取整后撞在一起只抽一次；区间按 --step 从起点递增，每点再各自取整
+  node look.mjs sheet <BV或链接> [--grid 3x3] [--step 2] [--at 12:30,01:05:00] [--cues]${usageSuffix('sheet')}   N 帧拼一张九宫格（仅 B 站）
+                                         --at：仅抽取指定时刻的画面（与 frames 写法一致，--step 指定区间内的采样间隔）
+                                         --cues：每格索引行下方附该时段的字幕台词（每格最多 2 行、每行 48 字符）。
+                                                 折行按字符数算，不是显示宽度，中文一行看着会比英文宽；
+                                                 按「本格时间点 → 下一格时间点」切，不是索引行的 [start,start+step)；
+                                                 视频没有字幕轨时不添加该行，也不插入空行
+                                         --dry-run：只出计划（时长 / 格子数 / 时间点 / 预计 token），不抽帧、不下载、不写图片或索引；
+                                                    离线时可通过 --dur 传入秒数，用于计算时间点；不传则时长未知。
+                                                    CLI 仍会初始化缓存并记日志，短链/AV 输入可能先联网解析
+  node look.mjs substrip <BV或链接> [--step 7]${usageSuffix('substrip')}   底部字幕带竖拼一张图（仅 B 站）
+                                         --dry-run：本命令没有预演（要先下载再抽帧），带上会被直接拒绝（rc=2），
+                                                    不会「提示一句已忽略」之后照旧开工
+  node look.mjs ocr <BV或链接> [--step 2]${usageSuffix('ocr')}   抽帧 + OCR 出文字（仅 B 站）
+  node look.mjs text <BV或链接或URL> [--cred 凭证路径] [--step 2] [--fast] [--mark-seen] [--verify] [--head N] [--full]${usageSuffix('text')}
+  node look.mjs local <文件路径> [--ocr] [--frames] [--step 2] [--fresh]${usageSuffix('local')}  本地视频/音频（先尝试转写；--frames 额外抽帧，--ocr 抽帧并 OCR；无只抽帧开关；不依赖 B 站；--fresh 忽略已有转写/抽帧缓存）
+  node look.mjs login [--poll] [--check] [--key <二维码key>]  扫码登录，拿 AI 字幕用的本地凭证
+  node look.mjs clean [--dry-run] [--all] [--permanent|--recycle] [--force-unknown] [--scope <范围>]   清理当前缓存目录
+  --scope gen-xxx[/frames/<step>s] 或 BV号[/frames/pN[/批次名]]。同 BV 有多个目录时用 ./实际目录名 明确点选。
+  --smart 是 --recycle 的兼容别名（旧脚本仍可用），等同移入回收站；删除方式只有「直删 / 回收站」两档
+  --scope 默认只清有依据的产物。BV 点选可用 --scope-extra <缓存根相对路径> 逐项纳入自放或未证文件，也可在面板勾选。
+  --all：清空当前专用缓存目录，包括你放进去的文件。保留目录本身、根标记和受保护的日志。
+         默认永久删除，删除方式取自 cache-config.json。可先用 clean --all --dry-run 查看清单。
+  --dry-run：clean 只列出这次会删除哪些条目、多少文件与多少字节，一个文件都不删；
+             移除该参数后才会执行删除。尚不支持该参数的删除类命令会拒绝执行，不会忽略该参数
+  --keep-source：通用 URL 的 frames / text / asr 用。下载的原视频 / 音轨默认用完即删
+                 （异常或中断时由退出钩子清理）；仅显式指定该参数时保留在缓存目录
+                 clean 不接受这个参数：加上会直接拒绝执行（rc=2），不会静默忽略后照删。
+  --force-unknown：仅 clean 用。缓存目录中有条目无法读取时默认拒绝清理（会返回错误码）
+                   确认要清才加它。对「真有抽帧/转写任务在跑」的活锁无效，那种一律拒绝。
+  近似参数名：clean 上写出与它接受的参数只差一点的开关（如 --dryrun）会直接拒绝执行（rc=2），
+                   不会只提示一句就照删；请写完整的参数名。
+
+  多 P 视频加 --p N 指定第几个分P（默认 P1）。
+  --verify：仅 B 站 text：字幕可疑且 OCR 环境可用时抽 5 帧 OCR 核对画面（5 帧沿用 peek 缓存，不重下已有帧）；
+            语速阈值可在设置中调整（默认 2–8.5 字/秒），关键词低命中只在语速异常时作补充；正常字幕不触碰画面。
+            不加 --verify 只提示一句，不花抽帧时间。
+  --key：仅 login --poll 用，直接用指定二维码 key 轮询（替代从 login-key.json 读）；
+         单独 login --key X 不带 --poll 会被静默忽略。
+  --check：login --check = 检查本地凭证是否还有效（不会重新登录）。
+  --format（大小写不敏感，规范化为小写；以下由 lib/output-contract.mjs 的规则表派生，成功格式与失败回执能力以它为准）：
+${helpFormatSection()}
+  text 的 json 带时间轴口径（字幕 exact / 转写与 OCR 是估算）；md 带时间戳可跳回原片；sub 的 srt/md/txt 语义保持不变。
+  comments 的 --head：仅宿主回复层（斜杠与工具）生效，CLI comments 不生效（不认 --head，已按整体预算裁剪）。
+  comments 的 --full：宿主回复层（斜杠与工具）与命令行都展开每根楼中楼并放宽整体预算；宿主回复层同时提高回传上限，CLI 放宽到 20000。
+  sheet --dry-run --format json 不抽帧、不写图片或索引（CLI 仍初始化缓存并记日志，短链/AV 可能先联网解析）。
+  B 站目标可以直接贴分享链接，会自己提取 BV 号；短链 b23.tv/... 也会先按公共 DNS 展开成 BV 号。
+  通用视频 URL（YouTube、X 等）需要 yt-dlp。执行 node scripts/fetch-deps.mjs ytdlp 安装到 deps/yt-dlp（Windows 为 deps\\yt-dlp.exe）；也可设置 BILI_WATCH_YTDLP 或加入系统 PATH
+  参数分层：转写闸门 asrMaxSec(秒,默认1800)/抽帧上限 maxFrames(默认500)/ASR超时 asrTimeoutSec(秒,默认900)/
+            ffmpeg超时 ffmpegTimeoutSec(秒,默认300)/命令超时 cmdTimeoutSec(秒,默认180)，写 deps/deps-config.json
+            或面板「常规」「高级设置」；--asr-max <毫秒> 仅覆盖 B 站 text/asr 的本地转写闸门（flag > config > 默认）；通用 URL 与 local 不应用。
+  配置文件项：sheetTokenBudget（默认 12000，范围 100–200000；仅 deps/deps-config.json，面板不显示、无 CLI flag）；
+            sheet 预计 token 超过预算只打一行提示（仅预警），不阻断、不改退出码。
+  通用 URL 的 frames 不接受 --out（--out 仅支持 B 站 frames；通用 URL 请保留缓存 --keep-source 或另行导出）。
+  --out（以下由 lib/output-contract.mjs 的规则表派生）：
+${helpOutSection()}
+  --out 默认落点：不传 --out 时读 deps-config.json 的 defaultOut（也可设 BILI_WATCH_OUT），
+         未配置时使用缓存目录；显式 --out 优先，父目录不存在时自动创建，系统目录一律拒绝。
+         sheet / substrip 的产物是图片，只能在开工前按图片后缀白名单拒绝（不能等 ffmpeg 失败后再碰你点名的文件）；
+         frames 的 --out 收的是输出目录，与 stdout 的 --format 相互独立；通用 URL 的 frames 拒收 --out。
+  --no-time：text/sub 默认输出带 [mm:ss] 逐句时间码，加这个退回纯文本（不带时间戳）。
+  --quiet：把过程说明（进度、[track] 行）改走 stderr，stdout 只留正文，方便管道和 jq。
+            面板与工具层调用时会自动启用该参数；手动执行时通常无需使用
+  --at <时刻>：frames 精看某一刻，支持三种写法——750（秒）、12:30（分:秒）、12:30-13:10（区间）。
+  画面索引：frames --at / sheet / peek 的输出带一行索引，格式 r1c1 00:00-00:05 @00:02
+            = 第 1 行第 1 列 / 这一格覆盖视频 0-5 秒 / 实际取的是第 2 秒那一帧。
+`
+// --help 必须早于解析来源、初始化缓存、授予写权或生成失败回执。
+//   黑名单与未知参数提示是不执行动作的安全检查，先保留；格式/配对/缺参/源错误不得抢先。
+//   C53/C1613/C288 的 help 优先判据继续成立；帮助请求零缓存、零日志、零写入。
+if (flag('help') || cmd === 'help' || cmd === '--help') {
+  // help 命令本身不豁免输出参数忽略告警；带 --help flag 的请求仍按既有口径不叠告警。
+  if (!flag('help') && OUT_PLAN.known) for (const w of OUT_PLAN.warnings) warn(w)
+  if (OUT_PLAN.outPresent) {
+    try { checkOutDir(OUT_PLAN.outRaw) } catch (e) {
+      emitFailureJson(String(e?.message ?? e), { format: OUT_PLAN.failureFormat })
+      console.error(`✗ ${e?.message ?? e}`)
+      process.exit(1)
+    }
+  }
+  writeSync(1, HELP + '\n')
+  if (flag('help') && !['help', '--help'].includes(cmd)) {
+    writeSync(2, `（--help 打印全文；暂无 ${cmd} 的子命令帮助。本次没有执行 ${cmd}）\n`)
+  }
+  process.exit(0)
+}
 let BV = ''
 let src = { type: 'empty' }
 let srcErr = ''
 try {
   if (cmd !== 'local') {
     src = await resolveSource(pos[1])
-    if (src.type === 'bilibili') BV = src.bv
+    if (src.type === 'bilibili') {
+      BV = src.bv
+      if (cmd !== 'search') reportUnit(BV)
+    }
   }
 } catch (e) {
   srcErr = e?.message ?? String(e)
@@ -4154,6 +5210,9 @@ const P = opt('p') ? Number(opt('p')) : 1
 //   不判「这个命令认不认它」—— 那判不了：index.js 的 execute 会按模型入参下发
 //   --step / --p / --limit，命令收到不属于自己的参数是正常路径，不是错误。
 const ARG_ERRORS = checkFlagValues(argv)
+if ((cmd === 'frames' || cmd === 'sheet') && argv.some((a) => a === '--at' || a.startsWith('--at=')) && !opt('at')?.trim()) {
+  ARG_ERRORS.push('--at 请指定时间点或区间')
+}
 // C236：删除类命令必须自己实现 --dry-run。没实现却收到这个参数时，分派前直接拒绝（rc=2），
 //   不许像过去那样只打一行「已按忽略处理」然后照删 —— 缓存是一次性产物，但用户放在
 //   缓存根里的东西不是。判定放在参数表，将来新增删除类命令会自动被这条闸拦住。
@@ -4167,9 +5226,6 @@ const KEEP_SOURCE_REJECT = unsupportedKeepSource(cmd, argv)
 //   基准是「本命令接受的参数 ∪ 运行时全局参数」，不拿全项目参数表当拼错基准 ——
 //   别的脚本的合法参数不该在删除类命令上被判成拼错。
 const NEAR_FLAG_REJECT = unsupportedNearFlag(cmd, argv)
-// 拒绝文案与「已按忽略处理」不许并排。取同一个命中对象给下面的
-//   拼写提示用 —— 被这条闸拦下的 token 不再打第二句自相矛盾的「已忽略」。
-const NEAR_FLAG_HIT = nearFlagHit(cmd, argv)
 // C230 / B3 缩小版：参数「被接受」与「真生效」脱钩时，至少让人看见。
 //   只打一行 ⚠ 到 stderr：不改下发、不改退出码、不改 stdout、不改 output.schema。
 //   warn() 永远走 stderr 且带 ⚠，工具层成功分支的 filter(⚠) 会把它回灌给模型 ——
@@ -4185,83 +5241,21 @@ if (UNACCEPTED.length && cmd && !flag('help') && cmd !== 'help' && cmd !== '--he
     : []
   const rest = UNACCEPTED.filter((n) => !special.includes(n))
   const names = (a) => a.map((n) => `--${n}`).join(' / ')
-  if (special.length) warn(`${names(special)} 两层效果不同：工具层可用（放宽回传上限 / 按 head 截断，--full 还会展开楼中楼）；命令行不截断、直出全文，没有上限可放宽，--full 在这里只展开楼中楼`)
+  if (special.length) warn(`${names(special)} 两层效果不同：宿主回复层（斜杠与工具）可用（按 --head 截断回传文本，--full 放宽回传上限并展开楼中楼）；CLI comments 认 --full（展开楼中楼并把整体预算放宽到 20000），不认 --head（comments 已按整体预算裁剪）`)
   if (rest.length) warn(`本命令不接受 ${names(rest)}（这些参数不会生效，已按忽略处理）`)
 }
-const HELP = `用法:
-  node look.mjs search <关键词> [--limit 10] [--order pubdate|click] [--days N]  搜视频（--days 不传或传 0 不限时间）
-  node look.mjs hot [--limit 10]              综合热门榜（B 站按热度排）
-  node look.mjs doctor [--format json]         六项环境检查：ffmpeg / ffprobe / ASR / B 站凭证 / 缓存 / deps
-                                               每项给一条可复制的修复命令；不联网、不改文件、不写缓存
-                                               BILI_WATCH_FFPROBE=<路径> 显式指定 ffprobe 时只验这一份，跑不通就报 ✗
-  node look.mjs peek <BV或链接>              先看标题/简介/热评 + 5 帧，判断内容类型（仅 B 站）
-  node look.mjs view <BV或链接或URL>         只看元数据与热评
-  node look.mjs sub <BV或链接> [--cred 凭证路径] [--format text|srt|json|md|txt] [--out 文件]  字幕（仅 B 站）
-  node look.mjs comments <BV或链接> [条数] [--full] [--format json] [--out 文件]  评论区（仅 B 站）
-  node look.mjs danmaku <BV或链接> [--format json] [--out 文件]  弹幕热区（仅 B 站）
-  node look.mjs asr <BV或链接或URL> [--ffmpeg 路径] [--asr-max 毫秒] [--head N] [--full]  本地转写（B 站或通用 URL 均可）
-  node look.mjs frames <BV或链接或URL> [--step 2] [--out 目录] [--ffmpeg 路径] [--fresh] [--ocr] [--scene] [--format json]
-                                         --scene：吸附画面变化点抽帧（默认关；仅 B 站）
-  node look.mjs sheet <BV或链接> [--grid 3x3] [--step 2] [--at 12:30,01:05:00] [--cues] [--out 文件] [--format json]   N 帧拼一张九宫格（仅 B 站）
-                                         --at：仅抽取指定时刻的画面（与 frames 写法一致；指定后将忽略 --step）
-                                         --cues：每格索引行下方附该时段的字幕台词（每格最多 2 行、每行 48 字符）。
-                                                 折行按字符数算，不是显示宽度，中文一行看着会比英文宽；
-                                                 按「本格时间点 → 下一格时间点」切，不是索引行的 [start,start+step)；
-                                                 视频没有字幕轨时不添加该行，也不插入空行
-                                         --dry-run：只出计划（时长 / 格子数 / 时间点 / 预计 token），不抽帧、不下载、不写盘；
-                                                    离线时可通过 --dur 传入秒数，用于计算时间点
-  node look.mjs substrip <BV或链接> [--step 7] [--out 文件] [--format json]   底部字幕带竖拼一张图（仅 B 站）
-  node look.mjs ocr <BV或链接> [--step 2] [--out 文件] [--format json]   抽帧 + OCR 出文字（仅 B 站）
-  node look.mjs text <BV或链接或URL> [--cred 凭证路径] [--step 2] [--fast] [--mark-seen] [--verify] [--head N] [--full] [--format json] [--out 文件]
-  node look.mjs local <文件路径> [--ocr] [--frames] [--step 2] [--format json] [--out 文件]  本地视频/音频转写+抽帧OCR（不依赖 B 站）
-  node look.mjs login [--poll] [--check] [--key <二维码key>]  扫码登录，拿 AI 字幕用的本地凭证
-  node look.mjs clean [--dry-run] [--all] [--permanent|--recycle|--smart] [--force-unknown]   清理缓存目录（$DSH_HOME/bili-watch/cache；凭证位于上一层，不处理）
-  --all：清理到仅保留缓存目录标记；删除方式由 cache-config.json 决定（默认永久删除）
-  --dry-run：clean 只列出这次会删除哪些条目、多少文件与多少字节，一个文件都不删；
-             移除该参数后才会执行删除。尚不支持该参数的删除类命令会拒绝执行，不会忽略该参数
-  --keep-source：通用 URL 的 frames / text / asr 用。下载的原视频 / 音轨默认用完即删
-                 （异常或中断时由退出钩子清理）；仅显式指定该参数时保留在缓存目录
-                 clean 不接受这个参数：加上会直接拒绝执行（rc=2），不会静默忽略后照删。
-  --force-unknown：仅 clean 用。缓存目录中有条目无法读取时默认拒绝清理（会返回错误码）
-                   确认要清才加它。对「真有抽帧/转写任务在跑」的活锁无效，那种一律拒绝。
-  近似参数名：clean 上写出与它接受的参数只差一点的开关（如 --dryrun）会直接拒绝执行（rc=2），
-                   不会只提示一句就照删；请写完整的参数名。
 
-  多 P 视频加 --p N 指定第几个分P（默认 P1）。
-  --verify：text 拿到字幕后，若字幕可疑（语速不在 2–8.5 字/秒、关键词命中过低、字幕自称实验/钓鱼）
-            再加抽帧 OCR 核对画面，报「字幕与画面不重合」；不加只打一行提示，不花抽帧时间。
-  --key：仅 login --poll 用，直接用指定二维码 key 轮询（替代从 login-key.json 读）；
-         单独 login --key X 不带 --poll 会被静默忽略。
-  --check：login --check = 检查本地凭证是否还有效（不会重新登录）。
-  --format：sub 支持 text|srt|json|md|txt（srt/md 带真时间戳，md 的时间戳可跳回原片，txt 是一行一句）；
-  text 支持 text|json|md（json 带时间轴口径：字幕 exact / 转写与 OCR 是估算）；
-  comments 与 danmaku 支持 json（stdout 只有 JSON，可接 jq）；
-  comments 的 --full：工具层放宽回传上限并展开每根楼中楼；命令行不截断，只展开每根楼中楼。
-  frames / ocr / sheet / substrip 支持 text|json（json 时 stdout 只有 JSON，既有散文原样收进 prose 字段；
-            sheet --dry-run --format json 不联网、不抽帧、不写盘）。
-  B 站目标可以直接贴分享链接，会自己提取 BV 号；短链 b23.tv/... 也会先按公共 DNS 展开成 BV 号。
-  通用视频 URL（YouTube、X 等）需要 yt-dlp。执行 node scripts/fetch-deps.mjs ytdlp 安装到 deps/yt-dlp（Windows 为 deps\\yt-dlp.exe）；也可设置 BILI_WATCH_YTDLP 或加入系统 PATH
-  参数分层：转写闸门 asrMaxSec(秒,默认1800)/抽帧上限 maxFrames(默认500)/ASR超时 asrTimeoutSec(秒,默认900)/
-            ffmpeg超时 ffmpegTimeoutSec(秒,默认300)/命令超时 cmdTimeoutSec(秒,默认180)，写 deps/deps-config.json
-            或面板「常规」「高级设置」；--asr-max <毫秒> 只覆盖转写闸门（flag > config > 默认）。
-  --out：sheet / ocr / substrip 的产物落点。不传时读 deps-config.json 的 defaultOut（也可设 BILI_WATCH_OUT），
-         未配置时使用缓存目录；显式 --out 优先，目录不存在时自动创建，系统目录一律拒绝
-  --no-time：text/sub 默认输出带 [mm:ss] 逐句时间码，加这个退回纯文本（不带时间戳）。
-  --quiet：把过程说明（进度、[track] 行）改走 stderr，stdout 只留正文，方便管道和 jq。
-            面板与工具层调用时会自动启用该参数；手动执行时通常无需使用
-  --at <时刻>：frames 精看某一刻，支持三种写法——750（秒）、12:30（分:秒）、12:30-13:10（区间）。
-  画面索引：frames --at / sheet / peek 的输出带一行索引，格式 r1c1 00:00-00:05 @00:02
-            = 第 1 行第 1 列 / 这一格覆盖视频 0-5 秒 / 实际取的是第 2 秒那一帧。
-`
 // 6-15：unhandledRejection / uncaughtException 兜底——落 last-error.json 并 exit 1，别让进程直接崩无记录
 function crashDump(err, kind) {
   try {
+    // A 批方案 B 第 2 段（X06-F09）：崩溃现场同样走统一脱敏/限长（栈、DIAG、trackTail），
+    // 字段名/类型/版本保持原样；真实凭据或未知本机路径不会以原文落进日志根。
     const d = {
       at: new Date().toISOString(),
       kind,
-      error: String(err?.stack || err?.message || err),
-      diag: { url: DIAG.url, status: DIAG.status, body: DIAG.body },
-      trackTail: TRACK_BUF.slice(-15),
+      error: sanitizeStack(String(err?.stack || err?.message || err), undefined, _knownSecrets),
+      diag: sanitizeDiagObject({ url: DIAG.url, status: DIAG.status, body: DIAG.body }, _knownSecrets),
+      trackTail: sanitizeTrackTail(TRACK_BUF.slice(-15), {}, _knownSecrets),
       version: PLUGIN_VERSION,
     }
     // 崩溃现场写新日志根；视频目录里 lib/runs.mjs:89 那份
@@ -4290,35 +5284,6 @@ process.on('uncaughtException', (e) => {
 //     于是 `look --help` 第一句就打「未知参数 --help，你是想用 --head 吗？（已按忽略处理）」。
 //   · P2（2026-10-28）补 asr-max —— 它在 VALUE_OPTS 与实现里早就生效，却不在这张表里。
 //   现在两张表（KNOWN_FLAGS / VALUE_OPTS）都来自同一个 FLAGS，这类漏项在结构上不可能再出现。
-const KNOWN_FLAGS = new Set(KNOWN_FLAG_NAMES)
-function lev(a, b) {
-  const m = a.length, n = b.length
-  const dp = Array.from({ length: m + 1 }, (_, i) => [i, ...new Array(n).fill(0)])
-  for (let j = 0; j <= n; j++) dp[0][j] = j
-  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
-    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
-  }
-  return dp[m][n]
-}
-try {
-  const warned = new Set()
-  for (const a of argv) {
-    if (!a.startsWith('--')) continue
-    const name = a.slice(2).split('=')[0].toLowerCase()
-    if (!name || KNOWN_FLAGS.has(name) || warned.has(name)) continue
-    // 这个 token 已经被近似闸明确拒绝（rc=2），再打一句「已按忽略处理」就是自相矛盾。
-    //   跳过的判定与拒绝同源（nearFlagHit / unsupportedNearFlag 共用 findNearFlag）。
-    if (NEAR_FLAG_HIT && name === NEAR_FLAG_HIT.name.toLowerCase()) continue
-    warned.add(name)
-    let best = '', bestScore = 99
-    for (const k of KNOWN_FLAGS) {
-      const d = lev(name, k)
-      if (d < bestScore) { bestScore = d; best = k }
-    }
-    if (bestScore <= 2) console.error(`⚠ 未知参数 --${name}，你是想用 --${best} 吗？（已按忽略处理）`)
-    else console.error(`⚠ 未知参数 --${name}（已忽略；跑 node look.mjs help 看全部参数）`)
-  }
-} catch {}
 
 let RUN_T0 = Date.now()
 let RUN_ERR_TAIL = ''
@@ -4333,6 +5298,47 @@ const CACHE_COMMANDS = new Set(['search', 'hot', 'peek', 'view', 'sub', 'comment
 //   只读快照也照绿 —— 判据少了一层行为上的牙。
 const missingArg = src.type === 'empty' && cmd !== 'clean' && cmd !== 'hot' && cmd !== 'local' && cmd !== 'login' && cmd !== 'doctor'
 USAGE_ONLY = !(cmd && CACHE_COMMANDS.has(cmd)) || missingArg
+// 用法错误必须在 ensureCache() / 退出日志 / resolveSource 之前拒绝：
+//   --order 非法、未知命令、通用 URL frames --out 等若等到 dispatch 才报，缓存根和 runs.jsonl 已经落了。
+try {
+  if (!flag('help') && cmd !== 'help' && cmd !== '--help') {
+    const usageErrors = []
+    for (const e of ARG_ERRORS) usageErrors.push(`✗ ${e}`)
+    if (DRY_RUN_REJECT) usageErrors.push(`✗ ${DRY_RUN_REJECT}`)
+    if (KEEP_SOURCE_REJECT) usageErrors.push(`✗ ${KEEP_SOURCE_REJECT}`)
+    if (NEAR_FLAG_REJECT) usageErrors.push(`✗ ${NEAR_FLAG_REJECT}`)
+    if (usageErrors.length) {
+      // 这些都不该碰缓存/日志：先关掉退出钩子的落盘，再退出。
+      USAGE_ONLY = true
+      for (const line of usageErrors) console.error(line)
+      console.error('（跑 node look.mjs help 看参数说明）')
+      process.exit(2)
+    }
+    if (cmd && !Object.prototype.hasOwnProperty.call(COMMANDS, cmd)) {
+      USAGE_ONLY = true
+      const um = `✗ 未知命令：${cmd}。可用命令：${Object.keys(COMMANDS).join(' / ')}（跑 node look.mjs help 看用法）`
+      emitFailureJson(um, { format: OUT_PLAN.failureFormat })
+      console.error(um)
+      process.exit(pos[1] ? 1 : 2)
+    }
+    if (cmd === 'frames' && src.type === 'generic' && String(OUT_PLAN.outRaw ?? '').trim()) {
+      USAGE_ONLY = true
+      console.error('✗ 通用 URL 的 frames 不支持 --out：--out 仅支持 B 站 frames；通用 URL 请保留缓存（--keep-source）或另行导出。本次未下载、未抽帧。')
+      process.exit(2)
+    }
+  }
+  // 规则表的格式与参数配对已在解析来源之前由纯分类校验；
+  //   这里只负责告警。源错误/缺参/不支持通用 URL 仍跳过告警（保持既有优先级）；
+  //   告警不建目录、不写缓存、不触发下载。
+  // 不支持通用 URL 的命令保持既有拒绝（runGeneric 打印「仅支持 B 站」），新格式/配对校验不能抢先报错。
+  const unsupportedGeneric = src.type === 'generic' && !['view', 'asr', 'frames', 'text'].includes(cmd)
+  if (OUT_PLAN.known && !flag('help') && cmd !== '--help' && !unsupportedGeneric) {
+    for (const w of OUT_PLAN.warnings) warn(w)
+  }
+} catch (e) {
+  // 早退分支自己绝不能因打印/判断异常而误伤正常路径。
+  if (e?.code !== 'EARLY_USAGE_EXIT') throw e
+}
 try {
   if (!USAGE_ONLY) ensureCache()
 } catch (e) {
@@ -4361,36 +5367,49 @@ process.on('exit', (code) => {
     )
   } catch {}
 })
+// 失败回执只复用已通过检查的输出路径（C07：目标只在入口计划的 failureWrite 为真时写入 plan.failTarget；
+//   成功产物开始写盘前会清掉该目标；命令拒绝/缺参/未决路由不获得写权）。
 try {
   // W-61（2026-10-28 全量检查）：缺参时按命令给一句专属用法，别再甩整篇 30+ 行 HELP。
   //   原来 dispatch 的 empty 分支直接 console.log(HELP)，`node look.mjs sub` 得到的是一整屏帮助，
   //   连 `search` 都被这个分支截走（cmdSearch 里 :1731 那句「缺少搜索关键词」永远跑不到）。
+  // 缺参提示里的格式和文件后缀由 lib/output-contract.mjs 的规则表派生。
   const NEEDS_TARGET = {
     search: '缺少搜索关键词：node look.mjs search <关键词> [--limit 10] [--order pubdate|click] [--days N]',
     peek: '需要 BV 号或视频链接：node look.mjs peek <BV|链接>',
     view: '需要 BV 号或视频链接：node look.mjs view <BV|链接>',
-    sub: '需要 BV 号或视频链接：node look.mjs sub <BV|链接> [--format srt|json|md|txt] [--out 文件（需配合 --format）]',
-    comments: '需要 BV 号：node look.mjs comments <BV> [条数] [--format json] [--out 文件]',
-    danmaku: '需要 BV 号：node look.mjs danmaku <BV> [--format json] [--out 文件]',
-    asr: '需要 BV 号或视频链接：node look.mjs asr <BV|链接>',
-    frames: '需要 BV 号或视频链接：node look.mjs frames <BV|链接> [--step 2] [--p N]',
-    sheet: '需要 BV 号或视频链接：node look.mjs sheet <BV|链接> [--grid 3x3]',
-    substrip: '需要 BV 号或视频链接：node look.mjs substrip <BV|链接> [--step 7]',
+    sub: `需要 BV 号或视频链接：node look.mjs sub <BV|链接>${usageSuffix('sub')}`,
+    comments: `需要 BV 号：node look.mjs comments <BV> [条数] [--full]${usageSuffix('comments')}`,
+    danmaku: `需要 BV 号：node look.mjs danmaku <BV>${usageSuffix('danmaku')}`,
+    asr: `需要 BV 号或视频链接：node look.mjs asr <BV|链接>${usageSuffix('asr', 'generic') ? `（通用 URL${usageSuffix('asr', 'generic')}）` : ''}`,
+    frames: `需要 BV 号或视频链接：node look.mjs frames <BV|链接> [--step 2] [--p N]${usageSuffix('frames')}`,
+    sheet: `需要 BV 号或视频链接：node look.mjs sheet <BV|链接> [--grid 3x3]${usageSuffix('sheet')}`,
+    substrip: `需要 BV 号或视频链接：node look.mjs substrip <BV|链接>${usageSuffix('substrip')}`,
     // 这里原来写成「需要图片路径：ocr <图片文件> [--format json]」——错的。
     //   ocr 接的是 BV（cmdOcr(bv, opts)，HELP 也写 `ocr <BV或链接>`），不是图片路径。
-    //   C220 之后 ocr 自己也认 `--format json`（见 COMMANDS 表），但缺参提示仍按 HELP 原样写。
-    ocr: '需要 BV 号或视频链接：node look.mjs ocr <BV|链接> [--step 2]',
-    text: '需要 BV 号或视频链接：node look.mjs text <BV|链接> [--fast]',
+    ocr: `需要 BV 号或视频链接：node look.mjs ocr <BV|链接>${usageSuffix('ocr')}`,
+    text: `需要 BV 号或视频链接：node look.mjs text <BV|链接> [--fast]${usageSuffix('text')}`,
   }
-  // W-07（2026-10-28 阶段B-①）：所有命令的 --out 统一过黑名单（原来只有 cmdFrames 一处过了）。
-  //   模型被注入「把结果写到 C:\Windows\...」时，sub/comments/danmaku/text/sheet/local 也要拦。
-  //   只拦系统目录/盘符根/含 .. 的路径；普通用户目录仍允许（工具层另有「只许工作区相对路径」的闸）。
-  { const o = opt('out'); if (o) checkOutDir(o) }
+  const planOut = ['file-data', 'file-image', 'dir'].includes(OUT_PLAN.outKind) ? OUT_PLAN.outRaw : ''
+  // W-07（2026-10-28 阶段B-①）：所有命令的 --out 统一过黑名单。
+  const requestedOut = OUT_PLAN.outPresent ? OUT_PLAN.outRaw : ''
+  if (requestedOut) {
+    checkOutDir(requestedOut)
+    if (!USAGE_ONLY) {
+      guardExportBoundary(requestedOut, cacheRootForGuard())
+      // 失败回执的写权只由入口输出计划的 failureWrite 决定：
+      //   sub/comments/danmaku/text/ocr 的原有源失败及外层异常，且 --format 显式属于该路由的
+      //   成功格式与失败回执格式交集。失败回执永不碰图片/目录；未决路由、缺参、拒绝均无写权。
+      if (OUT_PLAN.failureWrite) OUT_PLAN.failTarget = requestedOut
+    }
+  }
+  // 单文件产物命令的 --out 目录形态闸在 resolveSource 之前就判完了（见上面「--out 是文件路径」那段），
+  //   这里不再重复判一次：两处判同一件事迟早会漂，而且早的那处才是真生效的那处。
   if (srcErr || (src.type === 'error' && cmd !== 'search' && cmd !== 'hot')) {
     const why = String(srcErr || src.message)
     // X-18（2026-10-29）：json/md 模式下先吐 {"ok":false,...} 再退出——stdout 不能是 0 字节。
     //   用 writeSync 同步写 fd 1，避免 process.exit 把还没 flush 的管道输出截掉。
-    emitFailureJson(why)
+    emitFailureJson(why, { format: OUT_PLAN.failureFormat, target: OUT_PLAN.failTarget })
     console.error(`✗ ${why}`)
     process.exit(1)
   }
@@ -4419,37 +5438,57 @@ try {
     process.exitCode = 2
   } else if (cmd === 'doctor') {
     // C222：不进 CACHE_COMMANDS —— 不初始化缓存、退出钩子也不落 runs.jsonl。
-    //   探测只跑 -version / --version，全部经 ffExec（超时 5s、stdio 全丢），不联网。
-    const fmt = opt('format') || 'text'
+    //   探测只跑 -version / --version，超时 5s、stdio 全丢，不联网。
+    // A2：超时/探测异常要与「缺失/不可执行/退出码非零」分开——返回统一状态串，由 doctor 判「未证实」。
+    const fmt = OUT_PLAN.format
     const probeBin = (bin, args) => {
-      try { ffExec(bin, args, { timeout: 5000, stdio: 'ignore' }); return true } catch { return false }
+      try { runExecFileSync(bin, args, { timeout: 5000, stdio: 'ignore' }); return PROBE_STATUS.OK } catch (e) { return classifyProbeFailure(e) }
     }
-    const report = doctorReport({ env: process.env, pluginRoot: join(HERE, '..'), cfg: depsCfgSnapshot, probe: probeBin })
+    // 0.5.0：ASR 的 faster_whisper 导入检查经这个回调注入（doctor.mjs 不自带执行器）。
+    //   只做 import，不加载模型、不推理；-B + PYTHONDONTWRITEBYTECODE 双保险，不把字节码写进 venv。
+    //   失败只给分类文案，不贴 stderr 原文。
+    const checkImport = (py, code) => {
+      try {
+        runExecFileSync(py, ['-B', '-c', code], {
+          timeout: 15000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, ...PYTHON_PROBE_ENV }, windowsHide: true,
+        })
+        return { ok: true }
+      } catch (e) {
+        const st = classifyProbeFailure(e)
+        return { ok: false, status: st, why: statusText(st) }
+      }
+    }
+    const report = doctorReport({ env: process.env, pluginRoot: join(HERE, '..'), cfg: depsCfgSnapshot, probe: probeBin, checkImport })
     if (fmt === 'json') console.log(JSON.stringify(report, null, 2))
     else for (const line of doctorProse(report)) console.log(line)
     if (!report.ok) process.exitCode = 1
+  } else if (cmd && !Object.prototype.hasOwnProperty.call(COMMANDS, cmd)) {
+    // 未知命令：明确归类，列出可用命令；带目标保持既有 rc=1，无目标保持 rc=2。
+    console.error(`✗ 未知命令：${cmd}。可用命令：${Object.keys(COMMANDS).join(' / ')}（跑 node look.mjs help 看用法）`)
+    process.exitCode = pos[1] ? 1 : 2
   } else if (src.type === 'empty' && cmd !== 'clean' && cmd !== 'hot' && cmd !== 'local') {
     // W-61：有命令名就按命令给一句专属用法；完全没给参数才打全文 HELP
     // X-17（2026-10-29）：缺参数是用法错误——提示走 stderr、退出码 2。
     //   原来 console.log + rc=0：脚本里 `if look.mjs view; then ...` 会把它当成功，管道里拿到的也是提示文本。
     //   裸跑（一个参数都没给）仍然打全文 HELP 且 rc=0：那不是错误，是用户想看用法。
     const hint = NEEDS_TARGET[cmd]
-    if (hint) { console.error(hint); process.exitCode = 2 }
+    if (hint) { emitFailureJson(hint, { format: OUT_PLAN.failureFormat }); console.error(hint); process.exitCode = 2 }
     else if (!process.argv.slice(2).length) console.log(HELP)
-    else { console.error('缺少 BV 号或视频链接。跑 node look.mjs help 看完整用法。'); process.exitCode = 2 }
+    else { const ex = '缺少 BV 号或视频链接。跑 node look.mjs help 看完整用法。'; emitFailureJson(ex, { format: OUT_PLAN.failureFormat }); console.error(ex); process.exitCode = 2 }
   } else if (cmd === 'search') {
-    await cmdSearch(pos[1], { limit: Number(opt('limit') || 10), order: opt('order') || '', days: Number(opt('days') || 0) })
+    await cmdSearch(pos[1], { limit: Number(opt('limit') || 10), order: normalizeOrder(opt('order')), days: Number(opt('days') || 0) })
   } else if (cmd === 'hot') {
     await cmdHot({ limit: Number(opt('limit') || 10) })
   } else if (src.type === 'generic') {
-    // T37e-C：通用 URL 分支也要把 --format/--out 透传下去，否则 json 模式下仍吐散文（rc=0）
-    await runGeneric(cmd, src, { step: STEP, p: P, format: opt('format') || 'text', out: opt('out') || '', ffmpeg: opt('ffmpeg') })
+    // T37e-C：通用 URL 分支把入口计划的成功格式/out 透传下去（C07：格式已按小写归一）。
+    await runGeneric(cmd, src, { step: STEP, p: P, format: OUT_PLAN.format, out: planOut, ffmpeg: opt('ffmpeg') })
   } else if (cmd === 'peek') {
     await cmdPeek(BV, { ffmpeg: opt('ffmpeg'), p: P, fresh: flag('fresh') })
   } else if (cmd === 'view') {
     await cmdView(BV, P)
   } else if (cmd === 'sub') {
-    await cmdSub(BV, opt('cred'), P, { format: opt('format') || 'text', out: opt('out') || '', head: opt('head') || '', full: flag('full'), noTime: flag('no-time') })
+    await cmdSub(BV, opt('cred'), P, { format: OUT_PLAN.format, out: planOut, head: opt('head') || '', full: flag('full'), noTime: flag('no-time') })
   } else if (cmd === 'comments') {
     // F6：条数不许静默回落 —— 非整数 / ≤0 / 超上限都报错退出，stderr 说清合法范围。
     //   分派链是顶层 if-else（不是函数体），这里不能用 return，改成「只在不报错时调用」。
@@ -4462,15 +5501,15 @@ try {
         numErr = `✗ comments 条数需为 1–${REPLY_LIMITS.maxTop} 的整数，收到「${rawNum}」`
       } else wantNum = n
     }
-    if (numErr) { process.exitCode = 1; console.error(numErr) }
-    else await cmdComments(BV, wantNum, { format: opt('format') || 'text', out: opt('out') || '' })
+    if (numErr) { emitFailureJson(numErr, { format: OUT_PLAN.failureFormat }); process.exitCode = 1; console.error(numErr) }
+    else await cmdComments(BV, wantNum, { format: OUT_PLAN.format, out: planOut })
   } else if (cmd === 'danmaku') {
-    await cmdDanmaku(BV, P, { format: opt('format') || 'text', out: opt('out') || '' })
+    await cmdDanmaku(BV, P, { format: OUT_PLAN.format, out: planOut })
   } else if (cmd === 'asr') {
     await cmdAsr(BV, P, opt('ffmpeg'))
   } else if (cmd === 'frames') {
     // C220/A·B6：--format json 走新出口，散文路径整条不动。
-    const fo = { step: STEP, p: P, outDir: opt('out'), ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), ocr: flag('ocr'), scene: flag('scene'), at: opt('at'), costT0: Date.now(), format: opt('format') || 'text' }
+    const fo = { step: STEP, p: P, outDir: planOut, ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), ocr: flag('ocr'), scene: flag('scene'), at: opt('at'), costT0: Date.now(), format: OUT_PLAN.format }
     await runCommandJson({ opts: fo, source: 'frames', bv: BV, getVideo: () => viewOf(BV, P), fn: () => cmdFrames(BV, fo) })
   } else if (cmd === 'sheet') {
     // sheet 原来不认 --at，而 frames 认。同一个「要这几秒的画面」需求，
@@ -4478,121 +5517,173 @@ try {
     // 2026-11-02：加 --cues（宫格挂台词）与 --cred（拉字幕要凭证）。
     //   --cred 以前只在 sub/text 显式传，sheet 走的是 credFor(null) 自动找本地凭证；
     //   既然 --cues 要请求字幕，就把「用哪份凭证」显式接到分派链上，跟 sub 同一套。
-    const sho = { grid: opt('grid') || '3x3', step: STEP, p: P, ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), at: opt('at'), cues: flag('cues'), cred: opt('cred'), dryRun: flag('dry-run'), dur: opt('dur'), out: opt('out') || '', tokenBudget: tokenBudgetOf(tuning()), format: opt('format') || 'text' }
+    const sho = { grid: opt('grid') || '3x3', step: STEP, p: P, ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), at: opt('at'), cues: flag('cues'), cred: opt('cred'), dryRun: flag('dry-run'), dur: opt('dur'), out: planOut, tokenBudget: tokenBudgetOf(tuning()), format: OUT_PLAN.format }
     await runCommandJson({ opts: sho, source: 'sheet', bv: BV, getVideo: () => viewOf(BV, P), fn: () => cmdSheet(BV, sho) })
   } else if (cmd === 'substrip') {
-    const so = { step: STEP, p: P, ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), out: opt('out') || '', format: opt('format') || 'text' }
+    const so = { step: STEP, p: P, ffmpeg: opt('ffmpeg'), fresh: flag('fresh'), out: planOut, format: OUT_PLAN.format }
     await runCommandJson({ opts: so, source: 'substrip', bv: BV, getVideo: () => viewOf(BV, P), fn: () => cmdSubstrip(BV, so) })
   } else if (cmd === 'ocr') {
     // W-27 残留（2026-10-28 全量检查）：ocr 这条链路的 --ffmpeg 原来没传下去（cmdOcr 把 opts 交给
     //   grabFrames，里面 findFfmpeg(undefined) 回落默认候选），自装 ffmpeg 的用户在 ocr 上走不到自己那份。
     //   注意：verify.mjs 的「全文件禁止无参 findFfmpeg()」抓不到这条——cmdOcr 根本不直接调 findFfmpeg。
-    const oo = { step: STEP, p: P, ffmpeg: opt('ffmpeg'), out: opt('out') || '', costT0: Date.now(), format: opt('format') || 'text' }
+    const oo = { step: STEP, p: P, ffmpeg: opt('ffmpeg'), out: planOut, costT0: Date.now(), format: OUT_PLAN.format }
     await runCommandJson({ opts: oo, source: 'ocr', bv: BV, getVideo: () => viewOf(BV, P), fn: () => cmdOcr(BV, oo) })
   } else if (cmd === 'text') {
-    await cmdText(BV, opt('cred'), { step: STEP, p: P, fast: flag('fast'), mark: flag('mark-seen'), verify: flag('verify'), format: opt('format') || 'text', out: opt('out') || '', head: opt('head') || '', full: flag('full'), ffmpeg: opt('ffmpeg'), noTime: flag('no-time') })
+    await cmdText(BV, opt('cred'), { step: STEP, p: P, fast: flag('fast'), mark: flag('mark-seen'), verify: flag('verify'), format: OUT_PLAN.format, out: planOut, head: opt('head') || '', full: flag('full'), ffmpeg: opt('ffmpeg'), noTime: flag('no-time') })
   } else if (cmd === 'local') {
     // W-27（2026-10-28 阶段B-②）：--ffmpeg 在 text/local 这两条链路上是断的——值到了 main 就丢了，
     //   底下 transcribe / grabFrames / probeDur 全用默认候选，自装 ffmpeg 的用户一直走不到自己那份。
-    await cmdLocal(pos[1], { step: STEP, ocr: flag('ocr'), frames: flag('frames'), format: opt('format') || 'text', out: opt('out') || '', ffmpeg: opt('ffmpeg') })
+    await cmdLocal(pos[1], { step: STEP, ocr: flag('ocr'), frames: flag('frames'), fresh: flag('fresh'), format: OUT_PLAN.format, out: planOut, ffmpeg: opt('ffmpeg') })
   } else if (cmd === 'clean') {
     // T35/T40-A1：只清插件自己的数据（BV_*、_logs、frames、sheets 等白名单），
     // 共享目录里别人的文件一概不碰
     // A7（2026-10-27）：先查锁——frames 下有正在跑的抽帧锁就拒绝清理，跟面板 /cache/clear 同口径
     // A-3（2026-10-28 阶段A）：同上，递归扫所有会写盘子目录的锁，不只看 frames 一层。
-    // 追加四（2026-10-29）：清之前先把「旧目录还留在原地」这件事说出来——只说，不动它。
-    const adopt = cacheAdoptNotice(cacheWant())
-    if (adopt) say(`发现旧缓存 ${adopt.old}（${adopt.files} 项，${adopt.mb} MB），已改用 ${adopt.next}。它没有 bili-watch 的标记，插件不会动它；确认要清理请手动删。`)
+    // 2026-12-03 C+D：cacheAdoptNotice 已删除，旧缓存的可见性与清理统一走面板
+    //   「旧缓存」区（lib/legacy-cache.mjs 的 discover/plan/clear）。CLI 只提醒去那里看，
+    //   不在命令行扫用户目录，也不在这里删——只清当前工作根。
+    say('本次只清当前缓存根；旧版缓存若仍在，请在面板「旧缓存」区查看并按需清理，命令行不会动它。')
     // 0.4.8 C1：三态。原来 hasAnyLock 把「读不出来」压成「正在被占用」，文案说反了；
     //   现在 locked 一律拒绝，unknown 默认拒绝，只有显式 --force-unknown 才放行（对 locked 无效）。
-    const ls = lockState(cacheDir(), lockTtlMs())
     const forceUnknown = flag('force-unknown')
-    if (ls.state === 'locked') {
-      console.error(`✗ 正在被占用：检测到正在运行的抽帧/转写任务（锁 ${ls.lockPath}，pid ${ls.owner?.pid}），已取消清理。等任务跑完再清。`)
+    const dryRun = flag('dry-run')
+    const all = flag('all')
+    // 批次4 第二笔：--scope gen-xxx[/frames/<step>s] 显式点选通用 URL 单元，独立通道。
+    // 无 scope 时下面常规 clean 照旧（无范围 clean 不扩张，红线3）。
+    const scopeRaw = opt('scope')
+    const scopeFlags = argv.filter((arg) => arg === '--scope' || arg.startsWith('--scope='))
+    const bvScope = Boolean(scopeRaw && !/^gen-/i.test(scopeRaw.trim()))
+    const extraNames = argv.flatMap((arg, i) => arg === '--scope-extra'
+      ? [argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[i + 1] : '']
+      : arg.startsWith('--scope-extra=') ? [arg.slice('--scope-extra='.length)] : [])
+    // --scope 与 --all 都是「清到什么程度」的开关，同时给＝用户没说清，报错退出，不挑一个执行。
+    if (scopeFlags.length && (scopeFlags.length !== 1 || !scopeRaw?.trim())) {
+      console.error('✗ 请给一个明确的 --scope 范围（没有删除任何文件）')
       process.exitCode = 1
-    } else if (ls.state === 'unknown' && !forceUnknown) {
-      console.error(`✗ 缓存目录中有条目无法读取（${ls.code}），已拒绝。确认要清可加 --force-unknown`)
+    } else if (extraNames.length && (!bvScope || extraNames.some((name) => !name.trim()))) {
+      console.error('✗ --scope-extra 必须与 BV 范围同用，每次提供一个缓存根相对文件路径（没有删除任何文件）')
       process.exitCode = 1
-    } else if (existsSync(cacheDir())) {
+    } else if (scopeRaw && all) {
+      console.error('✗ --scope 与 --all 不能同时使用：--scope 只清指定单元/批次，--all 清到只剩标记，请只给一个。')
+      process.exitCode = 1
+    } else if (bvScope && forceUnknown) {
+      console.error('✗ BV 点选清理遇到读不全会保留，请去掉 --force-unknown 后重试（没有删除任何文件）')
+      process.exitCode = 1
+    } else if (scopeRaw) {
+      const dm = resolveCleanDeleteMode()
+      if (dm.error) { console.error(dm.error); process.exit(1) }
+      const modeHere = dm.mode
+      const scoped = bvScope ? bvUnitScope(cacheDir(), scopeRaw, { mode: modeHere, extraNames })
+        : genUnitScope(cacheDir(), scopeRaw, { mode: modeHere })
+      if (!scoped.ok) { console.error(`✗ ${scoped.why}（没有删除任何文件）`); process.exitCode = 1 }
+      else {
+        const decision = bvScope ? {} : cleanLockDecision(scopeLockState(cacheDir(), scoped.tokens), forceUnknown)
+        if (decision.action === 'refuse-live' || decision.action === 'refuse-unknown') {
+          console.error(`✗ ${decision.why}`); process.exitCode = 1
+        } else {
+          const clear = bvScope ? removeBvUnits : removeGenUnits
+          const cleared = clear(cacheDir(), { tokens: scoped.tokens, extraTokens: scoped.extraTokens, dryRun,
+            mode: modeHere, ttlMs: lockTtlMs() })
+          if (dryRun) {
+            console.log(`[dry-run] scope ${scoped.label}：本次将删除 ${cleared.plan.length} 项 / ${cleared.files} 个文件 / ${cleared.bytes} 字节（方式 ${modeHere}）：`)
+            for (const it of cleared.plan) console.log(`[dry-run]   ${it.name}（${it.files} 个文件 / ${it.bytes} 字节）`)
+            // 补充4：整单元预览把源、ASR、帧批次、用户自放内容分开点名，不让总数兜。
+            const unitEntry = cleared.plan.find((it) => it.scope === 'unit') || cleared.plan.find((it) => it.contents)
+            if (unitEntry?.contents) {
+              const c = unitEntry.contents
+              if (c.sources?.length) console.log(`[dry-run]   含下载源（--keep-source 保下来的也在内）：${c.sources.join('、')}`)
+              if (c.asr?.length) console.log(`[dry-run]   含转写结果：${c.asr.join('、')}`)
+              if (c.frames?.length) console.log(`[dry-run]   含帧批次：${c.frames.join('、')}`)
+            }
+            for (const file of cleared.planned || []) console.log(`[dry-run]   将删除 ${file.name}（${file.bytes} 字节）`)
+            console.log('[dry-run] 预演结束：没有删除任何内容。实际运行会重新核对指定范围。')
+            printKeptFiles(cleared)
+            for (const item of cleared.skipped) console.error(`⚠ ${item.name}：${item.why}`)
+          } else {
+            const receipt = cleanupReceipt(cleared, { removedFiles: cleared.removedFiles })
+            console.log(`已清理 scope ${scoped.label}（${receipt.removedFiles} 个文件 / ${receipt.bytes} 字节；方式 ${modeHere}）`)
+            printCleanupDetails(receipt)
+          }
+          if (cleared.failed.length || cleared.skipped.some((item) => ['changed', 'locked', 'unreadable'].includes(item.kind))) process.exitCode = 1
+        }
+      }
+    } else {
+      // 无 scope：全根锁检查（原口径不变）。
+      const ls = lockState(cacheDir(), lockTtlMs(), { scopes: rootScopes(cacheDir(), 'cli-root') })
+      const decision = cleanLockDecision(ls, forceUnknown)
+      if (decision.action === 'refuse-live' || decision.action === 'refuse-unknown') {
+        console.error(`✗ ${decision.why}`)
+        process.exitCode = 1
+      } else if (existsSync(cacheDir())) {
       // 清前后各打一行带 reason：让「忽略了什么」可查，不许只说「已强制清理」
       if (ls.state === 'unknown') say(`强制清理：将忽略 ${ls.reason}（--force-unknown）`)
-      const dryRun = flag('dry-run')
-      const all = flag('all')
-      // C236b：长期档位在 cache-config.json，一次性覆盖用 --permanent / --recycle / --smart。
-      // 三条路径（常规 clean / clean --all / 面板自动清理）都经 normalizeDeleteMode 归一，
-      // 坏配置一律回 permanent，不会把用户配置里的错字变成「全走回收站」。
-      const override = flag('permanent') ? 'permanent' : flag('recycle') ? 'recycle' : flag('smart') ? 'smart' : ''
-      // N-F1：原来 `.value || {}` 会把 null / [] / 标量吞成 {}，坏 JSON 的 problem 也丢，
-      //   于是放行后按 permanent 直删。改成把原始 value 与 problem 分开拿，顶层形状错、坏 JSON、
-      //   读失败一律喂 invalidDeleteModeOf 拦下，原文件保留不动。
-      let cfgObj = {}
-      let cfgProblem = null
-      try {
-        const got = readJsonOrBackup(join(DEPS, 'cache-config.json'), {})
-        cfgObj = got.value
-        cfgProblem = got.problem || null
-      } catch (e) { cfgProblem = { kind: 'read', error: String(e?.message || e) } }
-      const cfgMode = (cfgObj && typeof cfgObj === 'object' && !Array.isArray(cfgObj)) ? cfgObj.deleteMode : undefined
-      // X13-F2 / N-F1：显式非法值、顶层形状错、坏 JSON、读失败，删除前一律停下，绝不静默降级成 permanent。
-      //   缺省（键不存在 / 整个文件不存在）与三个合法值不拦；命令行显式合法值也不掩盖配置里的错字。
-      const badCfgMode = invalidDeleteModeOf(cfgObj, cfgProblem)
-      if (badCfgMode !== null) {
-        const hint = badCfgMode.problem
-          ? `配置文件读取/解析失败（${badCfgMode.problem}${badCfgMode.detail ? '：' + badCfgMode.detail : ''}），原文件保留未动，请修改其中的 deleteMode`
-          : (badCfgMode.shape ? `配置顶层必须是对象` : `缓存配置里的删除方式 ${JSON.stringify(badCfgMode.value)} 无法识别`)
-        console.error(`✗ ${hint}，已停止清理（没有删除任何文件）。合法值只有 permanent / recycle / smart，请修改 ${join(DEPS, 'cache-config.json')} 中的 deleteMode 后重试`)
-        process.exit(1)
+      // 删除方式与 scope 分支共用 resolveCleanDeleteMode（唯一判据）：一次性覆盖优先，
+      // 坏配置拦截两条路一致，不再各写一份、也不会在 scope 分支静默降级。
+      const dm = resolveCleanDeleteMode()
+      if (dm.error) { console.error(dm.error); process.exit(1) }
+      const mode = dm.mode
+      // 空间全清（--all）在删除调用之前验本次有效根身份；拿不到/标记失效
+      //   一律拒绝并要求重预览，不返回默认根。普通清理与纯函数夹具契约不变。
+      if (all) {
+        const id = fullClearRootIdentity()
+        if (!id.ok) { console.error(id.why); process.exit(1) }
       }
-      const mode = normalizeDeleteMode(override || cfgMode)
       const cleared = all
         ? removeAllOwned(cacheDir(), { dryRun, mode })
-        : removeOwned(cacheDir(), { dryRun, mode })
+        : removeOwned(cacheDir(), { dryRun, mode, ttlMs: lockTtlMs() })
       // --all 的 cleared.files 是计划数，容量溢出时真删 0 也会报 4；对外只说真删数。
       //   dry-run 那支仍读 cleared.files（那里说的是「本次将删除」，本来就是计划数）。
       const removedFiles = all ? (cleared.removedFiles ?? 0) : cleared.files
-      const saySkippedOverflow = (r) => {
-        if (r.overflow?.count) console.log(`⚠ 因回收站空间不足跳过 ${r.overflow.count} 项 / ${(r.overflow.bytes / 1048576).toFixed(1)} MB（原位置保留，没有改走永久删除）`)
-      }
-      const sayFallback = (r) => {
-        if (r.fallback?.length) console.log(`⚠ 回收站不可用，以下条目已永久删除（不可恢复）：${r.fallback.map((f) => `${f.name}（${f.why}）`).join('；')}`)
-      }
       if (dryRun) {
         // 预演与真删共用上面同一轮枚举：这里只把结果说出来，一个删除动作都不调。
         console.log(`[dry-run] 本次将删除 ${cleared.plan.length} 项 / ${cleared.files} 个文件 / ${cleared.bytes} 字节（方式 ${mode}）：`)
         for (const it of cleared.plan) console.log(`[dry-run]   ${it.name}（${it.files} 个文件 / ${it.bytes} 字节）`)
-        if (cleared.skipped.length) {
-          console.log('[dry-run] 跳过（不会删）：' + cleared.skipped.map((s) => `${s.name}（${s.why}）`).join('；'))
+        const skippedEmpty = cleared.skipped.filter((s) => s.kind === 'empty')
+        const skippedOther = cleared.skipped.filter((s) => s.kind !== 'empty')
+        if (skippedOther.length) {
+          console.log('[dry-run] 跳过（不会删）：' + skippedOther.map((s) => `${s.name}（${s.why}）`).join('；'))
+        }
+        if (skippedEmpty.length) {
+          console.log('[dry-run] 空目录：' + skippedEmpty.map((s) => `${s.name}（${s.why}）`).join('；'))
+        }
+        const emptyOnly = cleared.skipped.length > 0 && skippedOther.length === 0 && skippedEmpty.length > 0
+        if (cleared.plan.length === 0 && cleared.files === 0 && cleared.skipped.length) {
+          console.log(emptyOnly ? '[dry-run] 没有可清理的文件（空目录处理见上）' : '[dry-run] 没有可清理的文件（未清理内容及原因见上）')
         }
         console.log('[dry-run] 预演结束：没有删除任何内容；去掉 --dry-run 才会真正执行。')
       } else {
         if (ls.state === 'unknown') say(`强制清理完成：已忽略 ${ls.reason}，实际清理 ${removedFiles} 个文件`)
-        const itemNote = all ? `${cleared.items} 项 / ` : ''
-        console.log(`已清理 ${cacheDir()}（${itemNote}${removedFiles} 个文件 / ${(cleared.bytes / 1048576).toFixed(1)} MB；方式 ${mode}）`)
-        if (cleared.skipped.length) {
-          console.log('跳过：' + cleared.skipped.map((s) => `${s.name}（${s.why}）`).join('；'))
+        const receipt = cleanupReceipt(cleared, { removedFiles, removedItems: cleared.removedItems })
+        const itemNote = all ? `${receipt.removedItems ?? 0} 项 / ` : ''
+        console.log(`已清理 ${cacheDir()}（${itemNote}${receipt.removedFiles} 个文件 / ${(receipt.bytes / 1048576).toFixed(1)} MB；${receipt.bytes} 字节；方式 ${mode}）`)
+        printCleanupDetails(receipt)
+        if (!all && removedFiles === 0 && (cleared.skipped.length || (cleared.emptyRemoved || []).length)) {
+          const skippedEmpty = cleared.skipped.filter((s) => s.kind === 'empty')
+          const skippedOther = cleared.skipped.filter((s) => s.kind !== 'empty')
+          const removedEmpty = Array.isArray(cleared.emptyRemoved) ? cleared.emptyRemoved : []
+          const emptyOnly = skippedOther.length === 0 && (skippedEmpty.length > 0 || removedEmpty.length > 0)
+          if (emptyOnly) {
+            console.log(removedEmpty.length && !skippedEmpty.length
+              ? '没有可清理的文件（空目录已移除）'
+              : '没有可清理的文件（仅剩空目录，已保留）')
+          } else console.log('没有可清理的文件（未清理内容及原因见上）')
         }
-        saySkippedOverflow(cleared)
-        sayFallback(cleared)
-        // P2-1（2026-10-28 全量检查）：删除失败必须与「不是我们的数据」分开报，并且必须改退出码。
-        //   原来删除失败被塞进 skipped，于是「BVxxx（EPERM: operation not permitted）」被冠以
-        //   「不是 bili-watch 的数据，没动」——话说反了，而且 rc 还是 0，面板/模型都以为清干净了。
-        if (cleared.failed.length) {
-          console.error('✗ 清理失败（是 bili-watch 的数据但没删掉）：' + cleared.failed.map((s) => `${s.name}（${s.why}）`).join('；'))
+        if (cleared.failed.length || (!all && cleared.skipped.some(({ kind }) => kind === 'locked' || kind === 'unreadable'))) {
           process.exitCode = 1
         }
       }
-    } else {
-      console.log(`没有可清的内容（${cacheDir()} 不存在）`)
+      } else {
+        console.log(`没有可清的内容（${cacheDir()} 不存在）`)
+      }
     }
-  } else {
-    console.error(`✗ 未知命令：${cmd}（跑 node look.mjs help 看用法）`)
-    process.exitCode = 1
   }
 } catch (e) {
-  RUN_ERR_TAIL = String(e?.stderr ?? e?.message ?? e).slice(-4000)
+  // 先保留原文给 runs.jsonl 的公共脱敏/限长（sanitizeStderr：先脱敏再截尾）；
+  //   这里不能先 slice，否则会把 token=... 的键名截掉一截，把完整假值留在尾部。
+  RUN_ERR_TAIL = String(e?.stderr ?? e?.message ?? e)
   // X-18（2026-10-29）：降级链任何一步抛异常时，json/md 模式也必须吐出 {"ok":false,"why":...}，
   //   否则调用方拿到 0 字节 stdout，JSON.parse 直接崩。
-  emitFailureJson(String(e?.message ?? e))
+  emitFailureJson(String(e?.message ?? e), { format: OUT_PLAN.failureFormat, target: OUT_PLAN.failTarget })
   console.error(`✗ ${e?.message ?? e}`)
   process.exit(1)
 }

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { flagFromArgv } from '../cli-io.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -38,7 +39,7 @@ function mkEnv(cache) {
 // 另造 --all 才会认领的 gen-<hash> 原片与顶层用户文件，作「不许误删」的对照。
 function seed(dir) {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   mkdirSync(join(dir, BV), { recursive: true })
   writeFileSync(join(dir, BV, 'meta.json'), JSON.stringify({ bv: BV }) + '\n')
   writeFileSync(join(dir, BV, 'text.txt'), 'A'.repeat(111))
@@ -81,6 +82,8 @@ function run(look, args, cache) {
 }
 
 function experiment(look, args, cache) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache)
   const before = snap(cache)
   const cli = run(look, args, cache)

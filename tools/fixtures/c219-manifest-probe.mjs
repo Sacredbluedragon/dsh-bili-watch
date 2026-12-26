@@ -21,7 +21,10 @@ const mp = writeSheetManifest(out, data)
 const written = existsSync(mp)
 let parsed = null
 try { parsed = JSON.parse(readFileSync(mp, 'utf8')) } catch {}
-const keysOk = parsed && Object.keys(parsed).sort().join(',') === 'at,bv,cells,grid,step'
+const keysOk = parsed && Object.keys(parsed).sort().join(',') === 'at,bv,cells,grid,out,signature,step'
+// 1946：索引要能自证「属于哪张图、是谁写的」，否则 x.png 与 x.jpg 争同一个索引时
+//   分不清是我们自己的旧产物还是陌生文件。这两个键是冲突保护的前提，必须真在盘上。
+const ownerOk = parsed && parsed.out === out && parsed.signature === 'bili-watch/sheet-manifest'
 const pathOk = mp === manifestPathOf(out) && mp.endsWith('.manifest.json')
 const lineOk = manifestLine(mp).startsWith('格位索引: ') && manifestLine(mp).includes(mp)
 
@@ -60,7 +63,7 @@ const appendInSource = src.includes('console.log(manifestLine(mp))')
 rmSync(tmp, { recursive: true, force: true })
 
 console.log(JSON.stringify({
-  written, pathOk, keysOk, lineOk,
+  written, pathOk, keysOk, ownerOk, lineOk,
   grid33, grid44, names33: names(grid33), names44: names(grid44),
   fragmentLength: fragment.length, logs, proseUntouched, appendInSource,
 }))

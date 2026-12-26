@@ -10,7 +10,7 @@
  * postMessage 是异步的，取不到「刚刚那一次」的结果。
  */
 import { parentPort, workerData } from 'node:worker_threads'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 
 // 夹具视频：时长挑 125 秒——fmtSec 的两种写法（`2m05s`）都得走到
@@ -108,7 +108,29 @@ const server = createServer((req, res) => {
     res.writeHead(status, { ...JSON_HEADERS, 'content-length': Buffer.byteLength(body) })
     res.end(body)
   }
+  // C07 通用成功夹具：按需提供合成媒体（默认不启用，旧行为不变）
+  if (key === 'media/fixture.mp4' && workerData.mediaMp4) {
+    const buf = readFileSync(workerData.mediaMp4)
+    res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': buf.length })
+    res.end(buf)
+    return
+  }
+  if (key === 'media/fixture.wav' && workerData.mediaWav) {
+    const buf = readFileSync(workerData.mediaWav)
+    res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': buf.length })
+    res.end(buf)
+    return
+  }
   switch (key) {
+    case 'api.bilibili.com/x/web-interface/search/type':
+      return send({
+        code: 0,
+        data: {
+          result: [
+            { bvid: 'BV1mock00002', title: '夹具搜索结果', play: 12345, duration: 225, pubdate: 1759276800, author: '夹具UP2' },
+          ],
+        },
+      })
     case 'api.bilibili.com/x/web-interface/view':
       return send(VIEW)
     case 'api.bilibili.com/x/v2/reply/main':
@@ -131,9 +153,24 @@ const server = createServer((req, res) => {
       //   用来造纯空白 cue 走 fetchSubtitle → cmdSub 的 empty:true 现行行为。不传时逐字节不变。
       return send(workerData.subtitleRawCues ? { body: workerData.subtitleRawCues } : SUB_BODY)
     // 直链指回本机自己：真要下也留在夹具里，不会摸到外网
-    case 'api.bilibili.com/x/player/playurl':
-      return send({ code: 0, data: { durl: [{ url: `http://127.0.0.1:${server.address().port}/media/fixture.mp4`, size: 2048 }] } })
+    case 'api.bilibili.com/x/player/playurl': {
+      const port = server.address().port
+      const data = { durl: [{ url: `http://127.0.0.1:${port}/media/fixture.mp4`, size: 2048 }] }
+      if (workerData.dashAudio) {
+        data.dash = { audio: [{ baseUrl: `http://127.0.0.1:${port}/media/fixture.wav`, bandwidth: 1000 }] }
+      }
+      return send({ code: 0, data })
+    }
     // videoshot 一律「没给 image/index」：peek 会回落 mp4 抽帧这条老路，不在这里假装成功
+    // C07 R5 漏渲染补验：弹幕 XML（cid=789）——真实 danmaku 命令走此接口。
+    case 'comment.bilibili.com/789.xml': {
+      const xml = '<?xml version="1.0" encoding="UTF-8"?><i><chatserver>chat.bilibili.com</chatserver><chatid>789</chatid>' +
+        '<d p="1.5,1,25,16777215,0,0,0,0">夹具弹幕A</d>' +
+        '<d p="2.5,1,25,16777215,0,0,0,0">夹具弹幕B</d></i>'
+      res.writeHead(200, { 'content-type': 'application/xml; charset=utf-8', 'content-length': Buffer.byteLength(xml) })
+      res.end(xml)
+      return
+    }
     case 'api.bilibili.com/x/player/videoshot':
       return send({ code: 0, data: { image: [], index: [] } })
     default:

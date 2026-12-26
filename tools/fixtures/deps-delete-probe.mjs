@@ -52,7 +52,7 @@ const BV = 'BV1xx411c7mD'
 function makeRoot(name) {
   const root = join(tmp, name)
   mkdirSync(root, { recursive: true })
-  writeFileSync(join(root, CACHE_MARK), '{}', 'utf8')
+  writeFileSync(join(root, CACHE_MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }), 'utf8')
   return root
 }
 

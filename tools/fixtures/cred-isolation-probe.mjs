@@ -35,7 +35,7 @@ const temp = mkdtempSync(join(tmpdir(), 'bw-cred-iso-'))
 const cache = join(temp, 'cache'), home = join(temp, 'home'), deps = join(temp, 'deps')
 const outDir = join(temp, 'out'), escapeLog = join(temp, 'escape.jsonl'), guardFile = join(temp, 'guard.mjs')
 for (const d of [cache, home, deps, outDir]) mkdirSync(d, { recursive: true })
-writeFileSync(join(cache, '.bili-watch-root'), '')
+writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 writeFileSync(escapeLog, '')
 
 // guard：B 站四域名→mock；其它外部域名记日志+抛错（防止真请求出去）

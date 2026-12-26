@@ -36,7 +36,7 @@ function oldStyleFp(p) {
 }
 function tmpRoot(tag) {
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'nf2-' + tag + '-'))
-  fs.writeFileSync(path.join(r, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(r, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   return r
 }
 // 固定归一化时间戳：改写前后都恢复到同一个整数毫秒值（如 2024-01-01），
@@ -122,7 +122,7 @@ try {
       for (let j = 0; j < FILES_PER_DIR; j++) fs.writeFileSync(path.join(d, `a.mwxyz${String(i).padStart(3, '0')}${j}.tool.txt`), 'x'.repeat(512))
     }
     let files = 0, bytes = 0
-    const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else { files++; bytes += fs.statSync(p).size } } }
+    const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.name === '.bili-watch-root') continue; const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else { files++; bytes += fs.statSync(p).size } } }
     walk(root)
     // 产品实际返回值：count/files/bytes 必须与样本预期逐项相符（B-2 count>0 必须断言）。
     const pv = previewAll(root, {})

@@ -21,7 +21,8 @@ const names = (list) => (list || []).map((e) => e.name)
 const withWhy = (list) => (list || []).map((e) => ({ name: e.name, why: e.why }))
 
 try {
-  put(CACHE_MARK, '{}')
+  // 2026-12-07（2255）：合法根标记按现行格式，空 '{}' 会被 isValidCacheMark 拒绝。
+  put(CACHE_MARK, JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   put('_logs/runs.jsonl', '{"command":"view","code":0}\n{"command":"text","code":0}\n')
   put('_logs/migrate.log', 'migrated')
   put('login-qr.png', 'QR')

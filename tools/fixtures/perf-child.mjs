@@ -17,6 +17,10 @@ const plan = JSON.parse(process.argv[2])
 process.env.BILI_WATCH_DEPS = plan.depsDir
 process.env.BILI_WATCH_PROJ = plan.depsDir
 process.env.BILI_WATCH_CACHE = plan.cacheDir
+// 2026-12-03 C+D：/status 新增 legacyStatus()，首次会 discover 旧缓存根。
+//   不隔离 DSH_HOME 就会扫本机真实缓存（曾实测 2.8 万文件 664ms）堵住事件循环，
+//   把性能夹具变成依赖本机状态的假红。指向临时空 home，测的是插件自身的并发性。
+process.env.DSH_HOME = plan.depsDir
 
 let fatal = null
 let route = null

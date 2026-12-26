@@ -12,8 +12,23 @@
 import { execFile } from 'node:child_process'
 // C227-B：平台判定与子进程调用统一走这两个 lib；别名与守卫的禁词不同名。
 import { runSpawn, runExecFileSync } from './lib/exec.mjs'
-import { isWin } from './lib/platform.mjs'
-import { appendFileSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { SLASH_COMMAND_NAMES, TOOL_COMMAND_NAMES } from './lib/host-commands.mjs'
+import { isWin, cudaRuntimeSupported } from './lib/platform.mjs'
+// issue #23：CUDA 行状态/缺项/安装资格的唯一判定（纯函数）。
+import { CUDA_STATES, classifyCudaState, cudaRowFacts } from './lib/cuda-dep.mjs'
+// FFmpeg 两阶段施工：候选顺序/来源/探测判定/失败分类统一走 lib/ffmpeg-policy.mjs。
+import { isBareCommand, selectFfmpegAsync, sourceText, statusOfExecResult, statusText, classifyProbeFailure, PROBE_STATUS } from './lib/ffmpeg-policy.mjs'
+// Python 运行环境：DEPS/PROJ 候选顺序、脚本/模型选择与 import 探测代码统一走 lib/py-env-plan.mjs。
+import { resolveProjRoot, pyEnvPlan, ASR_IMPORT_CODE, OCR_IMPORT_CODE, pythonEnvReadiness } from './lib/py-env-plan.mjs'
+// 1544：斜杠层的参数表与布尔真假口径都从这里取。lib/params.mjs 是纯数据 + 纯函数，
+//   没有 IO 也没有副作用，宿主 import 它不会把 CLI 的顶层读取（argv / 环境 / 退出）带进来。
+import { FLAGS, flagKindOf, boolValueOf, orderError, flagValueError, unacceptedFlagNames, acceptedFlagsFor } from './lib/params.mjs'
+import { toolArgsError } from './lib/tool-args.mjs'
+// C07：宿主工具 schema 与斜杠提示里的 format/out 说明由输出契约派生，不在 index.js 手写第二份规则。
+import { toolFormatDescription, toolOutDescription, slashOutputHint } from './lib/output-contract.mjs'
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeSync, writeFileSync } from 'node:fs'
+// K4-B E05-F02：download.log 受管追加（与 fetch-deps 共用同一阈值/截尾实现）。
+import { appendBoundedLog } from './lib/log-tail.mjs'
 import { tmpdir, homedir } from 'node:os'
 import { dirname, join, relative, basename, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,13 +44,23 @@ import { fileURLToPath } from 'node:url'
 // 0.4.8 C1：清缓存的三个入口改走 lockState 三态（读不出来 = unknown，不再压成「没锁」）；
 //   hasAnyLock 那个布尔薄壳只留给老调用方与 C6 真跑判据。
 import { lockState } from './lib/locks.mjs'
+// 活锁检查范围：自动清理扫根兜底，手动清理从 tokens 反推 BV 子树/根级 meta 锁精确扫。
+import { rootScopes, scopesFromEntryNames, genScopeLockState } from './lib/clean-scopes.mjs'
 // 2026-10-31：删除面判据（归属 / 根标记 / 统计 / 清除）搬进 lib/cache-own.mjs。
 //   此后 isOwnBvDir 也不再直接调用（isOwnedEntry 在 lib 里用它），这里只留还读得到的四个。
-import { dirStat, isOwnedEntry, isOurCacheRoot, removeOwned, removeAllOwned, cachePreview } from './lib/cache-own.mjs'
+import { dirStat, isOwnedEntry, isOurCacheRoot, removeOwned, removeAllOwned, cachePreview, cacheBreakdown, genUnitPreview, removeGenUnits, bvUnitPreview, removeBvUnits, otherUnitPreview, removeOtherUnits, fullClearRootIdentity, sharedSourceProtected, sourceHasProvenBatchSibling, sourceProvenState, probeSharedSourceDependencies } from './lib/cache-own.mjs'
+// 2026-12-10 件C 第三件：autoCleanCache 真接批次成员级核验（verifyBatch），不再自己按文件名猜归属。
+import { verifyBatch } from './lib/batch-retire.mjs'
+import { readManifest, ledgerFilesOf } from './lib/frames.mjs'
+// local 批次成员识别与写侧 frameMembers 同源，
+//   不要在 autoCleanCache 里自己拼 <tag>-NN 正则——判据只留一份。
+import { frameMembers } from './lib/frame-members.mjs'
 // C236b：三档 deleteMode 的唯一实现；手动 / 自动 / --all 三条路径都从这里取策略。
-import { normalizeDeleteMode, deletePaths, DELETE_MODES, invalidDeleteModeOf } from './lib/recycle.mjs'
-import { modelRow, modelHomeCands, MODEL_EXPECTED_MB } from './lib/model-integrity.mjs'
-import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from './lib/keys.mjs'
+import { cleanupReceipt, normalizeDeleteMode, deletePaths, DELETE_MODES, invalidDeleteModeOf } from './lib/recycle.mjs'
+import { modelRow, MODEL_EXPECTED_MB } from './lib/model-integrity.mjs'
+// K1（D-O33/34/G02-F04）：模型只删实际受管的 hub 仓库；混放/链接/另一候选只读报告。
+import { inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries, managedModelRepoPath } from './lib/model-delete.mjs'
+import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir, PROVEN_FIXED_NAMES } from './lib/keys.mjs'
 // UA 搬进 lib/consts.mjs —— 原来本文件与 tools/look.mjs 各写一份、
 //   逐字相同，而 lib/bili-api.mjs 的 jget 默认头也要它，lib 不能反向 import 入口。
 //   本文件里只用于扫码登录那三处（QR_GEN / QR_POLL / fillBuvids）。
@@ -43,20 +68,30 @@ import { UA, REF, NEXT_STEP_PREFIX } from './lib/consts.mjs'
 // 2026-10-31：调优表与钳制/换算搬进 lib/tuning.mjs。
 //   原来本文件与 tools/look.mjs 各写一份 TUNING_DEFS，靠 C17 逐键比对绑在一起；
 //   现在物理上只有一份，两个入口只负责「把配置读出来」（depsCfg / readDepsCfg）。
-import { TUNING_DEFS, TUNING_KEYS, lockTtlMsOf, normalizeTuning, tuningDefaults, tuningRanges } from './lib/tuning.mjs'
+import { TUNING_DEFS, TUNING_KEYS, lockTtlMsOf, normalizeTuning, tuningDefaults, tuningRanges, validateTuningPatch, tuningFallbackProblems } from './lib/tuning.mjs'
 // 2026-10-31：runs.jsonl 的轮转 + 追加搬进 lib/runs.mjs（收路径参数，不碰状态）。
 import { logRun } from './lib/runs.mjs'
+// A 批方案 B 第 2 段：HTTP 失败 why、登录日志与下载日志统一用 lib/diag 的规则。
+import { sanitizeLoginLogMessage, sanitizeLogLine, sanitizeWhy, sanitizeWhyFields, sanitizeDiagText, createStreamLineSanitizer } from './lib/diag.mjs'
 // deps 路径判据与版本号读取搬进 lib/plugin-paths.mjs（与 tools/look.mjs 同一份）。
 import { depsPaths, readPluginVersion, resolveDepsDir, DEPS_LOCK_NAME, depsLockFile } from './lib/plugin-paths.mjs'
 // 2026-11-21（0.4.15 件一）：deps 锁三态判据收进 lib/deps-lock.mjs，本文件与 doctor.mjs 共用一份。
-import { depsLockVerdict } from './lib/deps-lock.mjs'
+import { inspectDepsLockFile } from './lib/deps-lock.mjs'
+// 2026-12-23 面板首批（D-O30/G02-F11）：依赖行动作资格与删除回执规则收进 lib/dep-actions.mjs，
+//   状态行（/status）、操作时重判（/download、/delete）共用这一份；本文件只做 I/O 与锁。
+import { downloadGate, deleteGate, credentialResidue, isCredentialConfirmed, normalizeDeleteTargets, summarizeDeleteResults, makeDeleteResult } from './lib/dep-actions.mjs'
 // 2026-10-31：坏配置留档 + 回默认值的行为搬进 lib/config.mjs，返回结构化 problem，
 //   文案由本文件组织（CLI 侧是英文，见 tools/look.mjs 的 readDepsCfg）。
 import { readJsonOrBackup as readJsonOrBackupRaw, writeJsonAtomic } from './lib/config.mjs'
 // 2026-10-31：缓存根的**状态与初始化时序**搬进 lib/cache-path.mjs。
 //   前三次搬的是纯函数，compile 抽出来跑等于真跑；这一次搬的是可变模块状态 + 「谁先调」，
 //   所以判据也换了（C64 真起两个进程比对实际路径 / C65 未初始化必抛，见 tools/verify.mjs）。
-import { archiveStatusSummary, cacheAdoptNotice, cacheDir, defaultLogsRoot, initCachePath, previewCacheDir, videoDir } from './lib/cache-path.mjs'
+import { archiveStatusSummary, cacheDir, initDiagnostic, initFailureWhy, cacheInitOutcome, defaultLogsRoot, initCachePath, previewCacheDir, videoDir } from './lib/cache-path.mjs'
+import { unitDirForTag } from './lib/work-unit.mjs'
+import { isSpecialRootName } from './lib/special-root.mjs'
+// 2026-12-03 C+D 合并步：旧缓存可见 + 可清理。与 cache-own 物理隔离，发现/规划/清理三件套同源。
+import { legacyHome, discover, plan, clear, captureLegacyItem, legacyItemStillMatches, itemId } from './lib/legacy-cache.mjs'
+import { randomUUID } from 'node:crypto'
 // 2026-10-31：凭证的位置 / 完整性判据 / 旧路径迁移搬进 lib/cred.mjs。
 //   本文件与 tools/look.mjs 原来各有一份迁移逻辑，四字段清单更是散在三处；
 //   现在只有一份，两个入口各自把结构化结果翻译成自己的文案（面板静默 → /status，CLI 打 stderr）。
@@ -89,6 +124,14 @@ const toolTextHead = () => readTuning().toolHead
 // cutCp 已搬到 lib/keys.mjs（2026-10-31）。
 
 let TOOL_FILE_SEQ = 0
+// 1712 批次A：search 的工具层结果落 <root>/_search/ 平铺（关键词不参与拼路径，
+//   搜索词留在 look.mjs 已输出的普通文本首行里）。其余命令仍走 videoDir(bv)。
+//   抽成具名函数，扰动只改这一处即可让 C600 转红。
+function searchResultDir() {
+  const d = join(cacheDir(), '_search')
+  mkdirSync(d, { recursive: true })
+  return d
+}
 /** 长文本 → 落盘 + 摘要；短文本原样返回（不论长短都先落一份到缓存）。
  *  B11：jsonMode（或内容以 {/[ 起头）时，超长不再 slice 硬切——半截 JSON 既不能 JSON.parse，
  *  也会被模型误读成坏 JSON。直接告诉模型「全文已整体落盘，去 read 那个文件」。 */
@@ -114,7 +157,14 @@ function trimForModel(text, tag = 'out', bv = '', jsonMode = false, opts = {}) {
       //   `<tag>.tool.txt`，后写覆盖先写，工具层按旧路径 read 会读到别人的内容。落盘名加「时间戳36进制 + 进程内自增」
       //   绝不覆盖；返回文本里带着绝对路径，调用方照读即可。`${name}.tool.txt` 模板字面量必须保留（verify.mjs:69 断言依赖）。
       const name = `${base}.${Date.now().toString(36)}${(++TOOL_FILE_SEQ).toString(36)}`
-      f = join(videoDir(bv), `${name}.tool.txt`) // .tool 后缀：别覆盖 CLI 落的同名全文
+      // search 结果进 _search 平铺，其余命令（含 hot 的 _hot）落点不变。
+      let dir
+      if (tag === 'search') dir = searchResultDir()
+      else if (opts.unit?.startsWith('gen-') || opts.unit?.startsWith('local-')) {
+        dir = unitDirForTag(cacheDir(), opts.unit)
+        mkdirSync(dir, { recursive: true })
+      } else dir = videoDir(tag === 'hot' ? '_hot' : opts.unit || bv)
+      f = join(dir, `${name}.tool.txt`) // .tool 后缀：别覆盖 CLI 落的同名全文
       writeFileSync(f, s, 'utf8')
     } catch { f = ''; persistFailed = true }
   }
@@ -169,21 +219,23 @@ try {
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const LOOK = join(HERE, 'tools', 'look.mjs')
-const COMMANDS = ['search', 'hot', 'peek', 'view', 'sub', 'comments', 'danmaku', 'asr', 'frames', 'sheet', 'substrip', 'ocr', 'text', 'login', 'clean', 'local']
-// 斜杠入口认识的 flag（与 tools/look.mjs CLI 对齐；未知 --xxx 给拼写提示而非静默吞）
-const KNOWN_FLAGS = ['--step', '--p', '--cred', '--days', '--limit', '--order', '--grid', '--out', '--ffmpeg', '--head', '--full', '--verify', '--format', '--fresh', '--ocr', '--poll', '--check', '--fast', '--scene', '--mark-seen', '--asr-max', '--quiet', '--no-time', '--at', '--help', '--frames', '--key']
-// ↑ 2026-10-31：补 --key。login --poll --key <code> 要用它，表里漏了 → 提示「未知参数」并拒执行。
-// ↑ 这张表只影响**提示文案**，真正决定收不收的是 parseCommandLine 的 if-else 链。两张表必须
-//   保持一致，例外只有三个（C51 断言里钉住）：
-//     --quiet  /bili 层有自己的渲染，用不上 CLI 的 QUIET 抑制
-//     --help   /bili 没有 help 命令（look.mjs 那边才有）
-//     --frames /bili 没有 local 命令；它是 --ocr 的别名，斜杠层传 --ocr 即可
-// ↑ P2（2026-10-28 全量检查）：补 --asr-max。它早在 tools/look.mjs:2769 的 VALUE_OPTS 与 :2813 实现里
-//   生效，却不在这张表里——斜杠命令传 `--asr-max 60000` 会同时「报未知参数」并「真的生效」，自相矛盾。
-// ↑ 2026-10-30：再补 --quiet / --no-time / --at / --help / --frames。前两个是 0.3.9 新增的
-//   （--no-time 在 cuesToTxt、--at 在 cmdFrames），后三个是一直漏的：--help 是真命令
-//   （tools/look.mjs:4155 有 `cmd === 'help' || cmd === '--help'`）、--frames 是 local 的开关
-//   （:3357 的 `opts.ocr || opts.frames`）。漏项的直接后果是给用户一句假提示「已忽略」。
+// 斜杠允许的命令与工具 command.enum 同源于 lib/host-commands.mjs；CLI 18 项全集仍见 lib/params.mjs。
+// 斜杠入口允许的参数：一份声明，解析与拼写提示都从它取（1544）。
+//   形态（bool / 带值）取自 lib/params.mjs 的 FLAGS —— 与 CLI 同一张表，这里不再抄第二份；
+//   布尔值的真假解释也共用 boolValueOf（与 tools/cli-io.mjs 的 flagFromArgv 同源）。
+//   这里只决定「斜杠层收哪些」：CLI 专属能力（clean 的 --all/--recycle/…、local 的 --cues/--dur、
+//   --quiet/--help/--frames 之类）不自动开放。
+//   原来提示表（KNOWN_FLAGS）与真正收不收的 if-else 链两张表各自维护，--quiet/--help/--frames
+//   在提示表里却被链拒收，于是 `--quiet` 会回一句「未知参数 --quiet，你是想用 --quiet 吗」。
+const SLASH_FLAGS = Object.freeze([
+  // 带值（num / enum / path，形态见 FLAGS）
+  'step', 'p', 'cred', 'days', 'limit', 'order', 'grid', 'out', 'ffmpeg', 'head', 'format', 'at', 'asr-max', 'key',
+  // 布尔
+  'full', 'verify', 'fresh', 'ocr', 'poll', 'check', 'fast', 'scene', 'mark-seen', 'no-time',
+])
+const SLASH_KIND = new Map(SLASH_FLAGS.map((n) => [n, flagKindOf(n)]))
+// 提示与实际支持同源：能进 KNOWN_FLAGS 的，parseCommandLine 一定收；反之一定不提示成「你是想用 X」。
+const KNOWN_FLAGS = Object.freeze(SLASH_FLAGS.map((n) => `--${n}`))
 
 // 设置页端点读的落点，与 tools/look.mjs 同源（DEPS / CACHE / pickCacheDir / depsCfg 等常量定义处）
 // X-30（2026-10-29）：deps 默认放到包目录之外。npm uninstall / 重装包会把包目录整个删掉，
@@ -338,6 +390,10 @@ function rebindDeps(dir) {
   const c = credPaths(dir)
   SHARED_CRED = c.shared
   LEGACY_CRED = c.legacy
+  // 第二阶段：依赖目录换了，所有依赖探测缓存（FFmpeg 选择、GPU、yt-dlp 版本、Python import）
+  //   一起作废，包括在飞旧探测；只清 FFmpeg 会让新根下仍沿用旧根的 GPU/import 结论。
+  invalidateDepsProbeCaches()
+  _depsCfgSig = null
 }
 /** 只读快照：判据从这里看「这一刻路径到底绑在哪」。生产不读它。 */
 function depsPathSnapshot() {
@@ -376,8 +432,8 @@ const DEPS_LOCK_FILE = depsLockFile()
 function readDepsLock() {
   try { return JSON.parse(readFileSync(DEPS_LOCK_FILE, 'utf8')) } catch { return null }
 }
-// 0.4.15 件一：三态判据搬到 lib/deps-lock.mjs（本文件与 doctor.mjs 共用一份），
-//   这里只保留调用点 acquireDepsLock / downloadLockBusy。
+// 锁的文件级判据统一在 lib/deps-lock.mjs（inspectDepsLockFile：absent/live/stale/pending/corrupt/unreadable），
+//   这里与 scripts/fetch-deps.mjs 只保留读写调用点 acquireDepsLock / downloadLockBusy。
 // 0.4.14 件2-C（不修，理由留痕）：issue #18 说「锁要 6 小时才判过期」是错的——
 //   classifyLock() 第一句就是 pidAlive(owner.pid) && !lockExpired(...)，
 //   pidAlive 用 process.kill(pid,0) 探活，6h 只是 TTL 上限（pid 活着却干不完时的兜底）。
@@ -390,28 +446,33 @@ function readDepsLock() {
  * 的 acquireLock 同形（pid / startedAt / target），所以它那侧读到的就是「有人正在跑」。
  * stale 锁只删「自己刚判定为 stale 的那一份」——删前重读比对，否则两个进程交错时
  * 会把对方刚写的新锁删掉（lib/locks.mjs 记的 A-1 双持事故）。
+ * 2026-12-23：target 可传（默认 'deps-migration'）。/delete 在变更窗口里持同一把锁，
+ *   写 target='deps-delete'，让 /status、/download 与 fetch-deps 都能看出占用方；
+ *   scripts/fetch-deps.mjs 的 TARGET 里没有这个值，但它只看「锁在且 pid 活着」。
  */
-function acquireDepsLock(dir) {
+function acquireDepsLock(dir, target = 'deps-migration') {
   // 保留：dst 仍需在换位前被建出来（P1-1 的 dstPreexisted 语义、K3 夹具都靠它）。
   try { mkdirSync(dir, { recursive: true }) } catch {}
   // 锁目录与 dst 不一定相同（depsLockFile 落在 deps 的父级），得单独建出来，
   // 否则 writeFileSync(..., 'wx') 会报 ENOENT 而不是「锁被占用」。
   try { mkdirSync(dirname(DEPS_LOCK_FILE), { recursive: true }) } catch {}
-  const mine = { pid: process.pid, startedAt: Date.now(), target: 'deps-migration' }
-  for (let i = 0; i < 2; i++) {
+  const mine = { pid: process.pid, startedAt: Date.now(), target }
+  for (let i = 0; i < 3; i++) {
     try {
       writeFileSync(DEPS_LOCK_FILE, JSON.stringify(mine), { flag: 'wx' })
       return mine
-    } catch {
-      const cur = readDepsLock()
-      const held = depsLockVerdict(cur).state === 'live'
-      if (held) return null
-      try {
-        const now = readDepsLock()
-        if (now && cur && (now.pid !== cur.pid || now.startedAt !== cur.startedAt)) continue
+    } catch {}
+    // wx 失败不一定是「被占用」：先读文件级状态。pending（正在写）/ unreadable（读不了）
+    // 都和 live 一样保守拒绝；只有确定 stale 或 corrupt 才清理后重试。
+    const info = inspectDepsLockFile(DEPS_LOCK_FILE)
+    if (info.state === 'live' || info.state === 'pending' || info.state === 'unreadable') return null
+    if (info.state === 'absent') continue
+    try {
+      const again = inspectDepsLockFile(DEPS_LOCK_FILE)
+      if (again.state === info.state && (again.state === 'stale' || again.state === 'corrupt')) {
         rmSync(DEPS_LOCK_FILE, { force: true })
-      } catch {}
-    }
+      }
+    } catch {}
   }
   return null
 }
@@ -577,6 +638,20 @@ let toolsWarning = null
 function depsCfg() {
   return readDepsCfgFile(join(DEPS, 'deps-config.json'))
 }
+/** 第二阶段：外改配置检测。指纹取当前 DEPS、PROJ、三个环境变量与 deps-config.json 原文；
+ *  /status 每次先比一次（读一个小文件，代价可忽略），变了就把依赖探测缓存整体失效。 */
+let _depsCfgSig = null
+function depsCfgSignature() {
+  let raw = ''
+  try { raw = readFileSync(join(DEPS, 'deps-config.json'), 'utf8') } catch {}
+  return `${DEPS}|${process.env.BILI_WATCH_PROJ || ''}|${process.env.BILI_WATCH_FFMPEG || ''}|${process.env.BILI_WATCH_FFPROBE || ''}|${raw}`
+}
+function syncDepsCfgChange() {
+  const sig = depsCfgSignature()
+  if (_depsCfgSig !== null && sig !== _depsCfgSig) invalidateDepsProbeCaches()
+  _depsCfgSig = sig
+  return sig
+}
 // 参数分层（2026-10-28 阶段B）：面板可调的数值全部并进 deps\deps-config.json，不新开第四份配置文件。
 // 表与钳制已搬到 lib/tuning.mjs（2026-10-31）——原来这里与 tools/look.mjs 各写一份，
 //   靠 C17 逐键比对绑在一起；现在物理上只剩一份，面板与 CLI 不可能再各读各的默认值。
@@ -627,36 +702,23 @@ function readDepsCfgFile(p) {
 /**
  * 参数分层专用写入口：一次读盘 → 按白名单改/删 → 整份写回。
  * 不能复用 writeDepsCfg：它是合并写，删键（面板「恢复默认」）在合并写里删不掉。
- * 表外的键不认；表内键但值非法则忽略（保持原值），都不报错。
+ * 表外的键不报错（由调用方先按白名单筛）；表内键值非法则整份拒绝（返回 code 400，一个键都不写）。
  */
 function writeTuning(body) {
   const p = join(DEPS, 'deps-config.json')
   let cur = readDepsCfgFile(p)
   if (!cur || typeof cur !== 'object' || Array.isArray(cur)) cur = {}
   if (!body || typeof body !== 'object') return { ok: true, data: cur }
-  let touched = false
-  // D-01/D-02（2026-10-29）：值非法以前是「忽略、保持原值」，调用方照样回 ok:true，
-  //   面板弹「已保存」而实际没写——这是「假保存」。现在收集所有非法项，一次报清楚，且一个都不写。
-  //   注意 null 仍是合法的「恢复默认」（面板的恢复默认按钮就发 null，这里删键回落到常量）。
-  const bad = []
-  for (const k of TUNING_KEYS) {
-    if (!Object.prototype.hasOwnProperty.call(body, k)) continue
-    const v = body[k]
-    if (v === null) { delete cur[k]; touched = true; continue }
-    const d = TUNING_DEFS[k]
-    // 枚举项（asrDevice）按字符串白名单存，不走数值判据
-    if (d.kind === 'enum') {
-      const s = String(v ?? '').trim().toLowerCase()
-      if (d.values.includes(s)) { cur[k] = s; touched = true } else { bad.push(`${k}=${v} 只能是 ${d.values.join(' / ')}`) }
-      continue
-    }
-    const n = Number(v)
-    if (!Number.isFinite(n)) { bad.push(`${k}=${v} 需要数字`) ; continue }
-    if (n < d.min || n > d.max) { bad.push(`${k}=${n} 超出范围 ${d.min}–${d.max}`); continue }
-    cur[k] = Math.floor(n)
-    touched = true
-  }
+  // D-01/D-02（2026-10-29）：值非法以前静默忽略还回 ok:true；现在判据与读侧回退提示共用 lib/tuning.mjs 的 evalTuning。
+  // 注意 null 仍是合法的「恢复默认」（从文件里删掉该键）。先全量纯校验，有任一非法就一个键都不写。
+  const v = validateTuningPatch(body)
+  const bad = v.bad
   if (bad.length) return { ok: false, code: 400, why: bad.join('；') }
+  let touched = false
+  for (const [k, val] of Object.entries(v.patch)) {
+    if (val === null) { if (Object.prototype.hasOwnProperty.call(cur, k)) { delete cur[k]; touched = true } }
+    else { cur[k] = val; touched = true }
+  }
   if (!touched) return { ok: true, data: cur }
   try {
     // 原子写（tmp + rename）。写不出半截文件，失败仍是抛给下面这个 catch。
@@ -666,7 +728,11 @@ function writeTuning(body) {
     return { ok: false, code: 500, why: String(e?.message || e) }
   }
 }
-function projDir() { return process.env.BILI_WATCH_PROJ || depsCfg().proj || DEPS }
+/** C07-F04：把 deps-config.json 中「存在但非法、已回退默认」的调参项翻成面板 warnings；每次现算、不进 cfgWarnings，修好后自动消退。 */
+function tuningFallbackWarnings() {
+  try { return tuningFallbackProblems(depsCfg()).map((p) => p.message) } catch { return [] }
+}
+function projDir() { return resolveProjRoot({ deps: DEPS, env: process.env, cfg: depsCfg() }) }
 // 凭证路径（2026-10-30 B 方案）：watch 只认自己这一份。
 //   以前这里是「两处写入口谁新用谁」的 mtime 仲裁——跟随同机另一个 B 站工具写下的凭证。
 //   这套功能整套拿掉，两个理由：
@@ -703,6 +769,9 @@ let LAST_RUN = join(DEPS, 'last-run.json')
 //   lib/locks.mjs 只能收一个 ttlMs 参数。算式后来收到 lib/tuning.mjs 的 lockTtlMsOf：
 //   这里只剩「读配置」，两个入口喂给 lockTtlMsOf 的都是 normalizeTuning 的结果，算式不再有第二份。
 const lockTtlMs = () => lockTtlMsOf(readTuning())
+// 通用 URL 单元的活锁检查按点选范围算（CLI 与面板共用 lib/clean-scopes.mjs::genScopeLockState，
+// 不再各自算一次）。TTL 由这里读配置算好传进去，算式仍在 lib/tuning.mjs 一处。
+const genScopeLockStateForPanel = (root, tokens) => genScopeLockState(root, tokens, lockTtlMs())
 // pidAlive / readLock / lockExpired / hasAnyLock 已搬到 lib/locks.mjs（2026-10-31）。
 //   注意签名变了：lockExpired(owner, ttlMs)、hasAnyLock(root, ttlMs)——TTL 由调用方算好传入。
 // looksLikeOwnUrlDir 已搬到 lib/keys.mjs（2026-10-31）——两处逐字相同的实现只留一份。
@@ -729,78 +798,169 @@ const cacheWant = () => process.env.BILI_WATCH_CACHE || depsCfg().cache
 // 回退告警只报一次：initCachePath 返回的 first 只在「这一次真的初始化了」时为 true，
 //   之后都是幂等返回同一个 fallback。/status 每 8 秒轮询，没有 first 判据就会把同一条塞满 warnings。
 function ensureCache() {
-  const r = initCachePath(cacheWant)
-  if (r.fallback && r.first) {
-    pushWarn(`缓存目录不可写，已回退到 ${maskAbs(r.dir)}：${maskAbs(r.fallback)}`)
-  }
-  return r.dir
+  const o = cacheInitOutcome(initCachePath(cacheWant))
+  if (o.kind === 'failed') pushWarn(`缓存初始化失败，本次不使用缓存目录：${maskAbs(o.detail)}`)
+  else if (o.kind === 'fallback') pushWarn(`缓存目录不可写，已回退到 ${maskAbs(o.detail)}`)
+  return o.dir
 }
 
 // 追加四（2026-10-29，T35-EXT）：旧缓存提示——只说不做；正文与判据在 lib/cache-path.mjs。
 // 严格「只提示」：认领旧目录的开关（--adopt）还没做，所以提示里不提任何当前版本不存在的参数。
-// P1-②（2026-10-29 全量审）：/status 是 8 秒轮询，dirStat 会递归 walk 用户目录
-//   （2.8 万文件 664 ms 中位、首跑 2 秒），同步 walk 会顶到面板 10 秒超时并卡别的路由。
-//   所以这里按 10 分钟节流——配置变了最多晚 10 分钟反映，换掉的是每 8 秒一次的全盘扫描。
-//   节流留在本文件而不是 lib：它跟「面板轮询周期」有关，是调用方的性能策略，不是路径语义。
-let adoptNoticeCacheAt = 0
-let adoptNoticeCacheVal = null
-function adoptNoticeThrottled() {
-  if (Date.now() - adoptNoticeCacheAt < 10 * 60 * 1000) return adoptNoticeCacheVal
-  adoptNoticeCacheAt = Date.now()
-  adoptNoticeCacheVal = cacheAdoptNotice(cacheWant())
-  return adoptNoticeCacheVal
+// 2026-12-03 C+D 合并步：adoptNoticeThrottled / cacheAdoptNotice 已删除。旧位置的
+//   可见性统一走 legacyViewThrottled（下面的 legacyStatus），不再单独扫用户目录生成一句话。：旧缓存的 discover/plan 也按 10 分钟节流——它要 stat 两棵缓存树
+//   （旧根曾实测 2.8 万文件 664ms），绝不能进 8 秒轮询的每条 /status。
+//   配置里自定义缓存根（能读到就列、读不到不猜）作为候选之一传进去；当前写入根由
+//   ensureCache 算出，discover 内部排除它，绝不把当前工作根当旧缓存列出来清。
+let legacyViewAt = 0
+let legacyViewVal = null
+function legacyViewThrottled(force = false) {
+  const now = Date.now()
+  if (!force && now - legacyViewAt < 10 * 60 * 1000 && legacyViewVal) return legacyViewVal
+  legacyViewAt = now
+  try {
+    let currentRoot = null
+    try { currentRoot = ensureCache() } catch {}
+    const configured = []
+    const custom = depsCfg()?.cache
+    if (typeof custom === 'string' && custom) configured.push(custom)
+    const discovered = discover({ home: legacyHome(), currentRoot, configuredRoots: configured })
+    legacyViewVal = { discovered, planned: plan(discovered, { lockTtlMs: lockTtlMs() }) }
+  } catch (e) {
+    // 整体检查失败：原始异常只留诊断侧（problem），公开结果用受控状态，不把异常文本吐给面板。
+    legacyViewVal = { discovered: { home: null, currentRoot: null, found: [], unreadable: [] },
+      planned: { items: [], skipped: [], totalBytes: 0, totalFiles: 0, totalItems: 0 },
+      checkFailed: true,
+      problem: String(e?.message || e) } // 诊断侧，仅供日志/独立字段，不进用户可见文案
+  }
+  return legacyViewVal
 }
 
-const PY_DIR = isWin() ? 'Scripts' : 'bin'
-const PY_EXE = isWin() ? 'python.exe' : 'python'
-function venvAsr() { const p = projDir(); return [join(DEPS, '.venv-asr', PY_DIR, PY_EXE), join(p, '.venv-asr', PY_DIR, PY_EXE)] }
-function venvOcr() { const p = projDir(); return [join(DEPS, '.venv-ocr', PY_DIR, PY_EXE), join(p, '.venv-ocr', PY_DIR, PY_EXE)] }
-function ffmpegCands() {
-  return [
-    process.env.BILI_WATCH_FFMPEG,
-    depsCfg().ffmpeg,
-    join(DEPS, isWin() ? 'ffmpeg.exe' : 'ffmpeg'),
-    'ffmpeg', // W-57：裸名 = 走 PATH，由 resolveFfmpeg() 试跑确认（CLI 的 findFfmpeg 早就有这条）
-  ].filter(Boolean)
+// 面板「旧缓存」区的结构化摘要：路径已经 mask，且明说「占用 ≠ 可释放」。
+// discover 已经把结果分成有正向证据的 found 与查不清楚的 unreadable；这层只做路径脱敏、
+// 关联在用状态、算三种用户可见事实，不再靠 kind 猜哪一档该显示。
+const legacyPreviews = new Map()
+const LEGACY_PREVIEW_TTL = 15 * 60 * 1000
+const LEGACY_PREVIEW_LIMIT = 16
+function legacyStatus(mode = null) {
+  const v = legacyViewThrottled(mode !== null)
+  const skippedRaw = [...(v.planned?.skipped || [])]
+  let clearable = v.planned?.items || []
+  if (mode !== null) {
+    const now = Date.now()
+    for (const [id, preview] of legacyPreviews) if (preview.expires <= now) legacyPreviews.delete(id)
+    const id = randomUUID()
+    const items = new Map()
+    for (const it of clearable) {
+      const snapshot = captureLegacyItem(it)
+      if (snapshot) items.set(it.id, { ...snapshot, confirmToken: `${id}.${randomUUID()}` })
+      else skippedRaw.push({ path: it.path, name: it.name, kind: 'unreadable', reason: '本次检查不完整，无法核对清理清单，已保留' })
+    }
+    legacyPreviews.set(id, { items, mode, expires: now + LEGACY_PREVIEW_TTL })
+    if (legacyPreviews.size > LEGACY_PREVIEW_LIMIT) legacyPreviews.delete(legacyPreviews.keys().next().value)
+    clearable = [...items.values()]
+  }
+  // 「发现但目前在用」：found 项在 plan 里因活锁被跳过（kind=locked），它既是发现也是不能用。
+  const inUse = new Set(skippedRaw.filter((s) => s.kind === 'locked').map((s) => resolve(s.path)))
+  const found = (v.discovered?.found || []).map((c) => ({
+    id: itemId(c.path), path: maskAbs(c.path), kind: c.kind, reason: c.reason,
+    bytes: c.bytes, files: c.files, inUse: inUse.has(resolve(c.path)),
+  }))
+  const unreadable = (v.discovered?.unreadable || []).map((u) => ({
+    id: itemId(u.path), path: maskAbs(u.path), reason: u.reason,
+  }))
+  // 整体检查失败（discover/plan 抛异常）必须和「真的没有」分开：
+  //   checkFailed 时 clean 恒 false、incomplete 恒 true；原始异常留在 v.problem 不吐给面板。
+  //   文案只留前端 legacyStatusNote 一处，服务端只给布尔，不在两处各写一份（P2-1）。
+  //   真值表：正常有发现(clean=false/incomplete=false/failed=false)、正常全空(true/false/false，C588)、
+  //   局部失败+有效发现(false/true/false)、整体失败(false/true/true)。
+  const checkFailed = v.checkFailed === true
+  return {
+    found,
+    unreadable,
+    checkFailed,
+    facts: {
+      found: found.length > 0,
+      clean: !checkFailed && found.length === 0 && unreadable.length === 0,
+      incomplete: checkFailed || unreadable.length > 0 || skippedRaw.some((s) => s.kind === 'unreadable'),
+    },
+    clearable: clearable.map((it) => ({
+      id: it.id, name: it.name, kind: it.kind, bytes: it.bytes, files: it.files, why: it.why,
+      ...(mode !== null ? { confirmToken: it.confirmToken, path: maskAbs(it.path), members: it.members.map((file) => file.name) } : {}),
+    })),
+    skipped: skippedRaw.map((s) => ({ id: itemId(s.path), name: maskAbs(s.name), reason: s.reason, kind: s.kind || 'design' })),
+    totalBytes: clearable.reduce((n, item) => n + item.bytes, 0),
+    totalItems: clearable.length,
+    currentRoot: maskAbs(v.discovered?.currentRoot || ''),
+    note: '占用是该目录实际字节数，不等于清理时可释放量；只有列入「可清理」的项会删，其余保留。',
+  }
 }
-let ffmpegProbeCache = { at: 0, path: '' }
+
+function pyEnv() { return pyEnvPlan({ deps: DEPS, proj: projDir(), pluginRoot: HERE, win: isWin() }) }
+function venvAsr() { return pyEnv().asr.python.candidates }
+function venvOcr() { return pyEnv().ocr.python.candidates }
+let ffmpegPolicyCache = { at: 0, result: null, key: '' }
 let _ffmpegProbePromise = null
 let _ffmpegProbeSeq = 0
-/** W-57（2026-10-28 全量检查）：面板侧的 ffmpeg 探测必须与 CLI（tools/look.mjs:750 findFfmpeg）同口径——
- *  文件候选查存在性，裸 'ffmpeg' 要试跑 -version（PATH 里装了也算有）。
- *  原来只 existsSync，于是「CLI 能抽帧、面板却说没装 ffmpeg」的谎报完全成立（用户最容易当场发现）。
- * 这个函数在 GET /status 里被调用，而 /status 每 8 秒轮询一次——
- *  timeout 从 5000 收到 1200（ffmpeg -version 正常 <100ms），缓存从 60s 提到 300s。
- *  2026-11-06 面板首屏：execFileSync 会堵住事件循环，首屏 4 个并发 /status 只能排队；
- *  改走 execFileP（不 reject，统一回 {ok,...}），并加在飞 Promise 复用——
- *  否则 4 个并发会同时未命中缓存、同时起 4 个 ffmpeg 进程，比同步版更糟。
- *  写配置清缓存时 _ffmpegProbeSeq++，在飞那次基于旧配置的探测结果不许落地盖掉新结论。 */
-async function resolveFfmpeg() {
+let _ffmpegProbeFresh = false
+/** 面板侧的 FFmpeg 探测与 CLI/doctor 同源：候选顺序、来源、探测判定、失败分类都在
+ *  lib/ffmpeg-policy.mjs。这里只提供面板自己的预算（1200ms）、缓存和并发合并。
+ *  /status 每 8 秒轮询一次，缓存 300s；手点刷新（fresh=1）越过缓存与在飞旧探测。
+ *  每次新探测递增 seq，旧探测晚到也不能把更新的结果覆盖掉（seq 不等就只回本次调用方）。
+ *  第二阶段：同输入并发合并——fresh 请求遇到在飞的 fresh 探测直接复用，不再各起一套；
+ *  缓存键带输入（DEPS / 环境变量 / deps-config.json 里的 ffmpeg），配置被外改后自动失效。 */
+function ffmpegInputKey() {
+  return `${DEPS}|${process.env.BILI_WATCH_FFMPEG || ''}|${String(depsCfg()?.ffmpeg || '')}`
+}
+async function ffmpegProbeStatus(candidate) {
+  const r = await execFileP(candidate.bin, ['-version'], { stdio: 'ignore', timeout: 1200, windowsHide: true })
+  return statusOfExecResult(r)
+}
+async function resolveFfmpegInfo(opts = {}) {
+  const fresh = opts.fresh === true
   const now = Date.now()
-  if (now - ffmpegProbeCache.at < 300000) return ffmpegProbeCache.path
-  if (_ffmpegProbePromise) return _ffmpegProbePromise
-  const seq = _ffmpegProbeSeq
-  // 2026-11-07：clear 时只清「自己」那一轮。写配置会把在飞记录置 null 并起新一轮探测，
-  //   旧一轮若先完成，无条件 finally 会把新一轮的记录一起清掉，再来一个并发 /status 就会重复起进程。
-  const p = (async () => {
-    let hit = ''
-    for (const c of ffmpegCands()) {
-      if (c !== 'ffmpeg') {
-        if (existsSync(c)) { hit = c; break }
-        continue
-      }
-      // execFileP 不 reject：超时 / ENOENT 都回 ok:false；不判 ok 会把失败当成装好了
-      const r = await execFileP(c, ['-version'], { stdio: 'ignore', timeout: 1200, windowsHide: true })
-      if (r.ok) { hit = c; break }
-    }
-    if (seq === _ffmpegProbeSeq) ffmpegProbeCache = { at: Date.now(), path: hit }
-    return hit
-  })().finally(() => { if (_ffmpegProbePromise === p) _ffmpegProbePromise = null })
+  const key = ffmpegInputKey()
+  if (!fresh && ffmpegPolicyCache.result && ffmpegPolicyCache.key === key && now - ffmpegPolicyCache.at < 300000) return ffmpegPolicyCache.result
+  // 在飞合并：非 fresh 请求可复用任意在飞探测；fresh 请求只在已有在飞 fresh 探测时复用，
+  //   否则必须越过旧（非 fresh）探测，重新起一轮并推进 seq 作废旧结果写缓存。
+  if (_ffmpegProbePromise && (!fresh || _ffmpegProbeFresh)) return _ffmpegProbePromise
+  const seq = ++_ffmpegProbeSeq
+  const p = selectFfmpegAsync({
+    env: process.env.BILI_WATCH_FFMPEG,
+    config: depsCfg().ffmpeg,
+    depsDir: DEPS,
+    win: isWin(),
+  }, { probe: ffmpegProbeStatus })
+    .then((result) => {
+      // B3：带上本次探测轮次序号——/status 把它给面板，面板据此判断旧探测结果是否晚到，
+      //   不再只靠「请求先后」（后发的普通请求可能命中缓存或复用旧探测，内容反而旧）。
+      const tagged = { ...result, probeSeq: seq }
+      if (seq === _ffmpegProbeSeq) ffmpegPolicyCache = { at: Date.now(), result: tagged, key }
+      return tagged
+    })
+    .finally(() => { if (_ffmpegProbePromise === p) { _ffmpegProbePromise = null; _ffmpegProbeFresh = false } })
   _ffmpegProbePromise = p
+  _ffmpegProbeFresh = fresh
   return p
 }
-// B1（0.4.21）：候选顺序与选份口径都走 lib 的唯一来源，与 CLI 的 HF_HOME_DIR 同源。
-function hfHomes() { return modelHomeCands(DEPS, projDir()) }
+function invalidateFfmpegPolicy() {
+  ffmpegPolicyCache = { at: 0, result: null, key: '' }
+  _ffmpegProbePromise = null
+  _ffmpegProbeFresh = false
+  _ffmpegProbeSeq++
+}
+/** 第二阶段：依赖探测缓存的总失效入口。配置外改、依赖目录迁移、安装结束都走这里，
+ *  把 FFmpeg 选择、yt-dlp 版本、GPU、Python import 四类缓存一起清掉并推进各自序号。 */
+function invalidateDepsProbeCaches() {
+  invalidateFfmpegPolicy()
+  resetGpuCache()
+  invalidateYtdlpVersion()
+  invalidateImportProbe()
+}
+/** 兼容旧调用点：只要选中的可执行文件字符串；来源/尝试明细用 resolveFfmpegInfo()。 */
+async function resolveFfmpeg() {
+  const info = await resolveFfmpegInfo()
+  return info.selected ? info.selected.bin : ''
+}
 const SCRIPTS = join(HERE, 'scripts')
 let CACHE_CFG = join(DEPS, 'cache-config.json')
 let UI_CFG = join(DEPS, 'ui-config.json')
@@ -830,7 +990,7 @@ function failTailFile() { return join(DEPS, '.download-fail.json') }
 const FAIL_TAIL_LINES = 8
 /** 只取末 N 个非空行：traceback 的真因在最后，前导噪声不占面板版面。 */
 function failTailOf(raw, max = FAIL_TAIL_LINES) {
-  return String(raw || '').split(/\r?\n/).map((s) => s.trimEnd()).filter((s) => s.trim()).slice(-max).join('\n')
+  return String(raw || '').split(/\r?\n/).map((s) => s.trimEnd()).filter((s) => s.trim()).slice(-max).map((s) => sanitizeLogLine(s)).join('\n')
 }
 function readDownloadFails() {
   try {
@@ -842,8 +1002,86 @@ function readDownloadFails() {
 function setDownloadFail(target, raw, note, ok = false) {
   const all = readDownloadFails()
   if (ok) delete all[target]
-  else all[target] = { tail: failTailOf(raw), note: String(note || ''), at: Date.now() }
+  else all[target] = { tail: failTailOf(raw), note: sanitizeLogLine(String(note || '')), at: Date.now() }
   try { writeFileSync(failTailFile(), JSON.stringify(all), 'utf8') } catch {}
+}
+/** 第二阶段：读取安装器逐项复检结果（fetch-deps.mjs 写的 DEPS/.install-result.json）。
+ *  文件不存在或损坏时回空 steps，不影响其它状态字段。 */
+function installResultFile() { return join(DEPS, '.install-result.json') }
+function readInstallResults() {
+  try {
+    const j = JSON.parse(readFileSync(installResultFile(), 'utf8'))
+    if (j && typeof j === 'object' && !Array.isArray(j)) {
+      return {
+        at: Number(j.at) || 0,
+        lastTarget: String(j.lastTarget || ''),
+        steps: (j.steps && typeof j.steps === 'object' && !Array.isArray(j.steps)) ? j.steps : {},
+      }
+    }
+  } catch {}
+  return { at: 0, lastTarget: '', steps: {} }
+}
+/** 只认本次运行（startedAt 之后）且目标匹配的步骤结果；旧文件残留不算本次。 */
+function installStepsForRun(store, target, startedAt) {
+  const ids = DOWNLOAD_TARGET_DEPS[target] || []
+  const out = {}
+  const steps = store && store.steps && typeof store.steps === 'object' ? store.steps : {}
+  for (const id of ids) {
+    const st = steps[id]
+    if (!st || typeof st !== 'object') continue
+    if ((Number(st.at) || 0) < startedAt) continue
+    if (String(st.target || '') !== target) continue
+    out[id] = st
+  }
+  return out
+}
+/** 第二阶段：按本次安装复检结果把失败记录归因到实际步骤。
+ *  - 有逐项结果：ok/skipped 清该 id 的 fail，failed/guide 写该 id 的 fail；all 另留顶层总览。
+ *  - 没有逐项结果（锁占用/spawn 错/信号早退）：只写目标级（all/目标）fail，不动子项旧记录。 */
+function persistInstallFails(target, outText, v, steps) {
+  const ids = DOWNLOAD_TARGET_DEPS[target] || []
+  const fails = readDownloadFails()
+  const matched = ids.filter((id) => steps && steps[id])
+  const missing = ids.filter((id) => !(steps && steps[id]))
+  const tail = failTailOf(outText)
+  const now = Date.now()
+  const put = (id, note) => { fails[id] = { tail, note: sanitizeLogLine(String(note || '')), at: now } }
+  const drop = (id) => { delete fails[id] }
+  if (!matched.length) {
+    if (v.ok) {
+      if (target === 'all') drop('all'); else drop(target)
+    } else {
+      put(target, v.note || '安装失败')
+      if (target === 'all') put('all', v.note || '一键安装失败')
+      else if (target !== 'all') drop('all')
+    }
+    try { writeFileSync(failTailFile(), JSON.stringify(fails), 'utf8') } catch {}
+    return
+  }
+  for (const id of matched) {
+    const st = steps[id]
+    const status = String(st.status || '')
+    if (status === 'ok' || status === 'skipped') {
+      // B5：CUDA 安装回执 ok 只说明包写入了，最终仍以加载探测为准；探测失败时不能清掉失败现场。
+      if (id === 'cuda' && !v.ok) put(id, v.note || 'GPU 运行库已安装，但加载探测未通过')
+      else drop(id)
+    } else {
+      put(id, `${status === 'guide' ? '仅提供指引、未安装成功' : '安装失败'}：${st.note || status || '失败'}`)
+    }
+  }
+  // all 部分失败：只标实际失败的项，成功项已清；未取到结果的项也不能算成功。
+  if (!v.ok) {
+    for (const id of missing) put(id, `本次安装未取得该步复检结果：${v.note || '安装失败'}`)
+  } else {
+    for (const id of missing) drop(id)
+  }
+  if (target === 'all') {
+    if (v.ok) drop('all')
+    else put('all', v.note || '一键安装失败')
+  } else if (v.ok) {
+    drop(target)
+  }
+  try { writeFileSync(failTailFile(), JSON.stringify(fails), 'utf8') } catch {}
 }
 // 一键下载的预估体积，只给面板显示，不参与逻辑
 const ESTIMATES = {
@@ -919,6 +1157,7 @@ function runLook(args, { timeoutMs = 0, signal = null } = {}) {
     const errChunks = []
     const getOut = () => Buffer.concat(chunks).toString('utf8')
     const getErr = () => Buffer.concat(errChunks).toString('utf8')
+    let unit, verifiedFrame
     let done = false
     let child
     let timer
@@ -969,11 +1208,12 @@ function runLook(args, { timeoutMs = 0, signal = null } = {}) {
         }
       }
       runLogRecord(args, final.code, final.err, ms)
-      resolve({ ...final, ms })
+      resolve({ ...final, ms, unit, verifiedFrame })
     }
     try {
       child = runSpawn(process.execPath, [LOOK, ...args], {
         windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         // issue #12（2026-11-05）：Electron 宿主里 process.execPath 是 DSH Desktop.exe 而不是 node。
         //   不带这个变量，子进程去抢 Electron 单例锁 → 退出码 0、一行脚本没执行；
         //   纯 node 宿主不认这个变量，spawnSync(execPath,['-e','console.log(1)']) 仍 rc=0。
@@ -1003,6 +1243,10 @@ function runLook(args, { timeoutMs = 0, signal = null } = {}) {
         signal.addEventListener('abort', onAbort, { once: true })
       }
     }
+    child.on('message', (message) => {
+      if (typeof message?.biliWatchUnit === 'string') unit = message.biliWatchUnit
+      if (args[0] === 'text' && typeof message?.biliWatchReadFrame === 'string') verifiedFrame = message.biliWatchReadFrame
+    })
     child.stdout.on('data', (d) => {
       chunks.push(d)
     })
@@ -1229,6 +1473,65 @@ function cacheCfg() {
   }
 }
 
+// 三条清理入口（/cache/clear、/cache/legacy/clear、/cache/gen/clear）共用的删除方式取法。
+// 先读原始配置拦非法值（坏 JSON / 顶层形状错 / deleteMode 显式非法都停手，保留文件），
+// 用同一次已核验的配置读数决定删除方式；允许覆盖的入口只接受合法的请求值。
+// N-F1：problem 必须一并喂 invalidDeleteModeOf，不能让薄壳的 {} 吞掉读取/解析失败；
+//   同时自己 pushWarn 保住 /status 告警链路。返回的 why 带出底层 detail，提示可操作。
+function clearDeleteModeOf(body, { field = 'mode', allowOverride = true } = {}) {
+  const cfgRaw = readJsonOrBackupRaw(CACHE_CFG, {})
+  if (cfgRaw.problem) pushWarn(cfgProblemText(CACHE_CFG, cfgRaw.problem))
+  const bad = invalidDeleteModeOf(cfgRaw.value, cfgRaw.problem)
+  if (bad !== null) {
+    const hint = bad.problem
+      ? `配置文件读取/解析失败（${bad.problem}${bad.detail ? '：' + bad.detail : ''}），原文件保留未动，请修改其中的 deleteMode`
+      : (bad.shape ? `配置顶层必须是对象` : `缓存配置里的删除方式 ${JSON.stringify(bad.value)} 无法识别`)
+    return { bad: true, why: `${hint}，已停止清理（没有删除任何文件）。合法值只有 permanent / recycle（旧值 smart 读作 recycle），请修改 cache-config.json 中的 deleteMode 后重试` }
+  }
+  // 一次性覆盖：只有请求体显式给了合法值才生效；省略、空值或非法值都落回配置里那档。
+  //   不能用 normalizeDeleteMode 的非默认结果判断合法性——permanent 本身就是默认档。
+  //   复用 invalidDeleteModeOf 判请求体值：合法（含 smart）才覆盖，非法（如 bogus）不抹配置。
+  const once = allowOverride ? body?.[field] : undefined
+  const cfgMode = normalizeDeleteMode(cfgRaw.value?.deleteMode)
+  const onceValid = once !== undefined && once !== null && once !== ''
+    && invalidDeleteModeOf({ deleteMode: once }) === null
+  const mode = onceValid ? normalizeDeleteMode(once) : cfgMode
+  return { bad: false, mode }
+}
+
+const fullClearPreviews = new Map()
+const FULL_CLEAR_PREVIEW_TTL = 15 * 60 * 1000
+const FULL_CLEAR_PREVIEW_LIMIT = 16
+
+function fullClearPreview(mode) {
+  const dir = cacheDir()
+  const data = cachePreview(dir, { logsDir: defaultLogsRoot() })
+  // X-12 P1-F2：枚举失败/被拒的预览不签发凭据——确认框拿不到 previewId 就走
+  //   「凭据缺失或已失效」拒绝，不给「将删除 0 个文件」的可继续清空假象。
+  if (data.enumerateError || data.refused) return { ...data, mode }
+  const now = Date.now()
+  for (const [id, preview] of fullClearPreviews) if (preview.expires <= now) fullClearPreviews.delete(id)
+  const previewId = randomUUID()
+  fullClearPreviews.set(previewId, { dir, mode, tokens: new Set(data.tokens), expires: now + FULL_CLEAR_PREVIEW_TTL })
+  if (fullClearPreviews.size > FULL_CLEAR_PREVIEW_LIMIT) fullClearPreviews.delete(fullClearPreviews.keys().next().value)
+  return { ...data, mode, previewId }
+}
+
+function fullClearConfirmationProblem(body, mode) {
+  if (!Array.isArray(body?.tokens)) return '确认清单缺失或格式不对'
+  const preview = fullClearPreviews.get(body.previewId)
+  if (!preview || preview.expires <= Date.now()) return '清理预览凭据缺失或已失效'
+  if (preview.dir !== cacheDir()) return '当前缓存位置与预览不一致'
+  if (preview.mode !== mode) {
+    const label = (value) => value === 'recycle' ? '移入回收站' : '永久删除'
+    return `删除方式在预览后由「${label(preview.mode)}」变为「${label(mode)}」`
+  }
+  if (body.mode !== undefined && (invalidDeleteModeOf({ deleteMode: body.mode }) !== null ||
+    normalizeDeleteMode(body.mode) !== mode)) return '请求中的删除方式与当前配置不一致'
+  if (!body.tokens.every((token) => preview.tokens.has(token))) return '确认清单与本次预览不一致'
+  return null
+}
+
 // N13（2026-10-28）：原来吞异常、无返回值，三处调用都不看结果——「保存规则」写盘失败仍回
 // 200 {ok:true}，与 BLK-02 同族（BLK-02 只修了 tuning 那条）。现在把结果交出去，调用方按失败处理。
 // A1（0.4.8）：改成 patch 签名。原来是 (days, maxMb) 两字段整体覆写，三个调用点各自得记得
@@ -1259,11 +1562,10 @@ function writeDepsCfg(patch) {
     // 原子写。这个文件是跨进程共享的（面板写、look.mjs 子进程读），
     //   半截 JSON 的后果最重：CLI 读到 parse 失败 → 留档回 {} → 调优配置全回默认值。
     writeJsonAtomic(p, next)
-    // issue #2 P2-2（2026-10-28）：resolveFfmpeg 有 5 分钟缓存，改了 ffmpeg 路径后 /status 还会
-    //   报旧路径 5 分钟。配置一写就清缓存，下一次 /status 立刻重探。
-    ffmpegProbeCache = { at: 0, path: '' }
-    _ffmpegProbePromise = null
-    _ffmpegProbeSeq++
+    // 第二阶段：配置一写就作废全部依赖探测缓存（FFmpeg 选择、GPU、yt-dlp 版本、import 探针）
+    //   并作废在飞旧探测，下一次 /status 立刻重探；同时刷新外改指纹，避免下一轮重复失效。
+    invalidateDepsProbeCaches()
+    _depsCfgSig = depsCfgSignature()
     return { ok: true, data: next }
   } catch (e) {
     return { ok: false, why: String(e?.message || e) }
@@ -1313,6 +1615,15 @@ let lastCleanAt = 0
 let lastRealClean = null
 // C236b：最近一次自动清理因回收站放不下而跳过的条目，/status 每次都带（标黄一行）。
 let lastSkippedOverflow = null
+let lastSkippedOverflowSource = null
+
+function cleanupProbeOf(ctx) {
+  // 隔离判据可注入确定性的回收执行器。Cordis 的代理可能拒绝读取未声明属性。
+  try {
+    const probe = ctx.biliWatchRecycleProbe
+    return probe && typeof probe === 'object' ? { probe } : {}
+  } catch { return {} }
+}
 
 // A2：记录「最近一次非节流」的结果。必须两处共用（bootCache 的 force:true 与 /status 轮询）——
 //   只在 /status 记会漏掉启动那次：bootCache 已经把 lastCleanAt 设了，第一次 /status 必然
@@ -1353,7 +1664,7 @@ function autoCleanCache(opts = {}) {
   // C1（0.4.8）：升级成三态。读不出来（EPERM/EACCES/…）是 unknown，不是「没有锁」——
   //   自动清一律不清、不给确认；手动清默认拒绝，只有显式 forceUnknown 才放行（见 /cache/clear）。
   // TTL 由这里算好传进去（lib 里的判据不读配置）
-  const ls = lockState(cacheDir(), lockTtlMs())
+  const ls = lockState(cacheDir(), lockTtlMs(), { scopes: rootScopes(cacheDir(), 'auto-root') })
   const parallel = { staleLocks: ls.staleLocks, truncated: ls.truncated, truncatedDirs: ls.truncatedDirs }
   if (ls.state === 'locked') {
     return { removed: 0, bytes: 0, skipped: true, locked: true, failed: [], ...parallel,
@@ -1364,45 +1675,448 @@ function autoCleanCache(opts = {}) {
       skipReason: { state: 'unknown', at: Date.now(), reason: ls.reason, code: ls.code, path: ls.path } }
   }
   const { days, maxMb } = cfg
-  const cutoff = Date.now() - days * 86400000
+  const now = Date.now()
+  const cutoff = now - days * 86400000
   const limit = maxMb * 1024 * 1024
+  // local 批次候选枚举通道。
+  //   walkEntries 到 frames/ 层过 dirIsProvablyOurs 全树判据——混入一个未登记文件整棵不递归，
+  //   local 成员回收不能靠它兜。这里在它之外单独发现「符合 local 身份与布局」的候选，
+  //   只发现、不授权：每个成员仍送 verdictOf 逐成员过 shaVerified/时间/锁/依赖判定。
+  //   旧目录（无版本段）是未认证历史数据，不参与自动清理。
+  const walkLocalBatchCandidates = (root) => {
+    const out = []
+    let dirs
+    const frames = join(root, 'frames')
+    try {
+      // 固定拼出的 frames 层也要检查，直接 readdir 会跟随目录联接。
+      if (!lstatSync(frames).isDirectory()) return out
+      dirs = readdirSync(frames, { withFileTypes: true })
+    } catch { return out }
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue
+      // 只认带版本段的新落点 `<tag>-<Ns>-v2`；旧版裸写目录 `<tag>-<Ns>/` 不在这里发现。
+      if (!/-\d+s-v\d+$/.test(d.name)) continue
+      const dir = join(frames, d.name)
+      const mf = readManifest(dir)
+      if (!mf || mf.ok !== true || !mf.tag || mf.step == null) continue // 身份：可信 manifest + tag
+      let files
+      try { files = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+      for (const f of files) {
+        if (!f.isFile()) continue
+        const p = join(dir, f.name)
+        try {
+          const st = lstatSync(p)
+          out.push({ path: p, size: st.size, mtime: st.mtimeMs })
+        } catch {}
+      }
+    }
+    return out
+  }
+  // BV 批次成员发现通道：
+  //   walkEntries 在 BV 目录混入无证文件（notes.txt / 同形无证帧）时过 isOwnedEntry →
+  //   dirIsProvablyOurs 整棵 false、不递归，批次全部文件不进 entries，期限淘汰看不到。
+  //   这里在它之外单独发现「带可信 manifest 的 BV 批次」，把批次目录内文件加进候选。
+  //   只发现、不授权：每个文件仍送 verdictOf 过生产者成员规则（H2）与逐文件 sha256
+  //   凭证/时间/锁判定；manifest/meta 由 PROVEN_FIXED_NAMES 保护，无证混入文件落
+  //   batch-not-removable / batch-kept-member 保留并记入回执。与 local 通道同一形状。
+  const walkBvBatchCandidates = (root) => {
+    const out = []
+    let bvs
+    try { bvs = readdirSync(root, { withFileTypes: true }) } catch { return out }
+    for (const b of bvs) {
+      if (!b.isDirectory() || !/^BV[0-9A-Za-z]{10}(_|$)/i.test(b.name)) continue
+      const frames = join(root, b.name, 'frames')
+      let pns
+      try {
+        if (!lstatSync(frames).isDirectory()) continue
+        pns = readdirSync(frames, { withFileTypes: true })
+      } catch { continue }
+      for (const pn of pns) {
+        if (!pn.isDirectory()) continue
+        const pnDir = join(frames, pn.name)
+        let tags
+        try { tags = readdirSync(pnDir, { withFileTypes: true }) } catch { continue }
+        for (const tag of tags) {
+          if (!tag.isDirectory()) continue
+          const dir = join(pnDir, tag.name)
+          const mf = readManifest(dir)
+          if (!mf || mf.ok !== true || !Array.isArray(mf.files) || !mf.files.length ||
+            !Number.isSafeInteger(mf.at) || mf.at <= 0) continue // 身份：可信 manifest 才算批次
+          let files
+          try { files = readdirSync(dir, { withFileTypes: true }) } catch { continue }
+          for (const f of files) {
+            if (!f.isFile()) continue
+            const p = join(dir, f.name)
+            try {
+              const st = lstatSync(p)
+              out.push({ path: p, size: st.size, mtime: st.mtimeMs })
+            } catch {}
+          }
+        }
+      }
+    }
+    return out
+  }
   const entries = walkEntries(cacheDir())
-  // C236b（14:35 定案）：自动清理跟 deleteMode 走，与手动清除 / clean --all 同一套策略。
-  //   原来这里两处直接 rmSync，等于用户选了 recycle 而自动清理仍然直删、开关在最该生效的
-  //   路径上失效。现在先按原有「过期 + 超容量」两轮挑出待删清单，删除动作统一交给
-  //   deletePaths —— 挑清单的规则一个字没改，只把「怎么删」收口。
+  const seenPaths = new Set(entries.map((e) => e.path))
+  for (const cand of walkLocalBatchCandidates(cacheDir())) {
+    if (seenPaths.has(cand.path)) continue // 干净目录可能已被 walkEntries 收进，去重
+    entries.push(cand)
+    seenPaths.add(cand.path)
+  }
+  for (const cand of walkBvBatchCandidates(cacheDir())) {
+    if (seenPaths.has(cand.path)) continue // 整棵可证的干净批次已由 walkEntries 收进，去重
+    entries.push(cand)
+    seenPaths.add(cand.path)
+  }
+  // C236b：自动清理跟 deleteMode 走，与手动清除 / clean --all 同一套策略。
+  // 接批次成员级核验 ——
+  //   有可信 manifest.json 的批次：按 manifest.at 算保留期、只删 verifyBatch.removable
+  //   （凭证充分成员），未登记/无凭证成员原字节保留，manifest/meta 凭证先于成员摘出。
+  //   生产帧批次的生成时间不可核时整批保留；非批次对象仍用自身 mtime。
+  // 两处缺口一起改——
+  //  ① 源依赖范围在删除前核实并带进第二轮；② 容量按实际移出量续挑，不预先截断。
   const failed = []
-  const fresh = []
-  const doomed = []
+  const expired = []          // 过期项（mtime/at < cutoff），必删
+  const fresh = []            // 未过期项，容量不足时按生成时间从旧到新作候选
+  // 容量按「自动管理范围」计，不是全部候选条目：
+  //   managedFixed     = 受管但不可删：时间不可核批次、凭证文件、被依赖保护的共享源。
+  //   managedRemovable = 受管且可删：进了 expired/fresh 队列的成员。
+  //   批次内混入物/未登记成员/无可靠绑定成员不计入任何受管账面——它们在 protectedNames 里
+  //   继续报原因与实际占用，但不挤占正常缓存的容量预算（这正是 1540 实测的失真根因）。
+  //   remainingOverLimit 报受管余超；判停用可消除超额 overflow，不靠 total 降到 limit。
+  let managedFixed = 0
+  let managedRemovable = 0
+  // 2026-12-10（核对点 5）：期限分类与容量排序必须同源。有可信 manifest 的批次 born=manifest.at，
+  //   容量候选若仍按文件 mtime 排，就会出现「期限按 at 判、淘汰顺序按 mtime」的口径混用。
+  //   这里按 entry 记下实际采用的 born，排序时取同一份，不再各算各的。
+  const bornOf = new Map()
+  const protectedNames = []   // 件C：verifyBatch 判定要保留的成员（未登记/无凭证/锁）
+  const protectedFrames = []  // A节返修：时间不可核的 BV 批次帧（提前声明，循环里就要 push）
+  const batchVerdicts = []    // 件C：回执带出的批次级核验结果
+  // 批次目录为 <BV 或 BV_标题>/frames/pN/<批次>，兼容根下 frames/pN/<批次>。
+  const batchDirOf = (e) => {
+    const parts = relative(cacheDir(), e.path).replace(/\\/g, '/').split('/')
+    const frames = parts.indexOf('frames') // 目录标题也可能以 _frames 结尾。
+    if (frames < 0 || !parts[frames + 1] || !parts[frames + 2]) return null
+    // local 落在根下 frames/<tag>-<Ns>[-v2]/<文件>，目录定位保留新旧两种形状。
+    if (frames === 0 && parts.length === 3 && /-\d+s(?:-v\d+)?$/.test(parts[1])) {
+      return join(cacheDir(), ...parts.slice(0, 2))
+    }
+    return join(cacheDir(), ...parts.slice(0, frames + 3))
+  }
+  // local 批次路径判据：与 batchDirOf 的 local 分支同一形状，独立成函数供 verdictOf 复用。
+  //   不动 isRealBvBatchEntry 那条 BV 正则——local 走不进 BV 的整批保留分支是设计意图。
+  // 版本段 `-v2` 与 batchDirOf 的 local 分支同一形状。
+  const isLocalBatchEntry = (e) => /^frames\/[^/]+-\d+s(?:-v\d+)?\/[^/]+$/.test(
+    relative(cacheDir(), e.path).replace(/\\/g, '/'))
+  // 真实 BV 帧批次路径
+  //   cache/<BV>/frames/pN/<tag>/<file> 内，拿不到可信 manifest（时间不可核/核验失败）
+  //   的帧不得落回逐文件期限队列或容量删除队列——按 1021「时间不可核保留并说明」整批保留。
+  //   local 目录（frames/<tag>-<Ns>/）、顶层杂项、无 BV 归属的散帧都匹配不上这条精确形状，
+  //   继续走原策略，不为它们开免死牌。
+  // 目录名口径与 lib/work-unit.mjs 的 BV_DIR_RE / cache-own.mjs 的 isOwnBvDir 一致：
+  //   BV id 后可带 `_标题`（look.mjs:2921 确认旧 BV_标题 目录原地复用），帧名仍是纯 BV id。
+  const isRealBvBatchEntry = (e) => /^BV[0-9A-Za-z]{10}(?:_[^/]*)?\/frames\/[^/]+\/[^/]+\/[^/]+$/.test(
+    relative(cacheDir(), e.path).replace(/\\/g, '/'))
+  const batchCache = new Map()
+  // 1708：时间不可核批次的归属依据缓存。只认原始写入凭证 ledgerFilesOf().shaVerified
+  //   （登记名 + 目录绑定 + 字节数 + sha256 全核过），与 verifyBatch 的 hasProof 同源；
+  //   不看文件名、不看 mtime、不看残留 meta。同一批次只读一次 meta.json。
+  const unknownOwnedCache = new Map()
+  const unknownOwnedOf = (dir) => {
+    if (!dir) return new Set()
+    if (unknownOwnedCache.has(dir)) return unknownOwnedCache.get(dir)
+    let owned = new Set()
+    try { owned = ledgerFilesOf(dir)?.shaVerified || new Set() } catch {}
+    unknownOwnedCache.set(dir, owned)
+    return owned
+  }
+  // 按 manifest 登记名单推断生产者成员规则，不再一律默认 frameMembers('bv')：
+  //   peek 批次登记名全为 peek-<NN>.jpg；at 批次全为 f_<m>m<ss>s.jpg（时刻集合来自 manifest.times）。
+  //   判据只取 manifest.files / manifest.times 这两份绑定凭证，目录名与单个帧名只提供发现线索、
+  //   不参与授权——伪造 manifest 但没有 boundFiles 真 sha256 仍过不了 verifyBatch 的逐成员凭证闸。
+  const producerMembersOf = (mf) => {
+    const files = Array.isArray(mf?.files) ? mf.files.filter((n) => typeof n === 'string') : []
+    if (!files.length) return null
+    if (files.every((n) => /^peek-\d+\.jpg$/i.test(n))) return () => frameMembers('peek')
+    if (files.every((n) => /^f_\d+m\d+s\.jpg$/i.test(n)) && Array.isArray(mf.times) && mf.times.length) {
+      return () => frameMembers('at', { times: mf.times })
+    }
+    return null // 标准 BV 帧及其他生产者：保持现行为（verifyBatch 默认 frameMembers('bv')）
+  }
+  const verdictOf = (dir, e) => {
+    if (!dir) return null
+    if (batchCache.has(dir)) return batchCache.get(dir)
+    const mf = readManifest(dir)
+    // at 是写清单时的 Unix 毫秒；用同一轮的 now 核时间资格和保留期。
+    const trusted = mf && mf.ok === true && Array.isArray(mf.files) && mf.files.length > 0 &&
+      Number.isSafeInteger(mf.at) && mf.at > 0 && mf.at <= now
+    let v = null
+    if (trusted) {
+      const bv = mf.bv || (mf.files.find((n) => /^BV[0-9A-Za-z]+/i.test(String(n))) || '').match(/^(BV[0-9A-Za-z]+)/i)?.[1]
+      if (bv) {
+        try {
+          const membersOf = producerMembersOf(mf)
+          v = verifyBatch(dir, {
+            bv,
+            ...(membersOf ? { membersOf } : {}),
+            readManifest: () => mf,
+            ledgerFilesOf: (d) => ledgerFilesOf(d),
+            lockVerdict: () => ls,
+          })
+        } catch {}
+      } else if (e && isLocalBatchEntry(e) && mf.tag) {
+        // local 批次 manifest 只写 tag 不写 bv，
+        //   推不出 bv 不代表没成员判据——注入 local 识别器（与写侧 frameMembers 同一份），
+        //   占位 bv 只过硬约束、不参与成员推导、不写任何持久化状态。
+        //   这样 local 帧走和 BV 同一套 verifyBatch 成员级闸：登记+sha256 凭证充分才 removable。
+        try {
+          const localMembers = frameMembers('local', { tag: mf.tag })
+          v = verifyBatch(dir, {
+            bv: '__local__',
+            readManifest: () => mf,
+            membersOf: () => localMembers,
+            ledgerFilesOf: (d) => ledgerFilesOf(d),
+            lockVerdict: () => ls,
+          })
+        } catch {}
+      }
+    }
+    // 真实 BV 批次路径 或 local 批次路径内、无可信清单 → 时间未知，整批保留并报原因，
+    // 不落回 mtime/容量队列（fef3928 曾在此退化成按 mtime 删帧，与 1021 相反）。
+    // local 自己一条判定，不改 BV 的精确正则（别动 isRealBvBatchEntry）。
+    if (!v && e && (isRealBvBatchEntry(e) || isLocalBatchEntry(e))) {
+      v = { manifestAt: null, removable: [], keep: [], unregistered: [], unproven: [],
+        missing: [], keptNoEvidence: [], unknownBatch: true }
+    }
+    batchCache.set(dir, v)
+    return v
+  }
+  // 1610：pnOf 与共享源核实提前到分类循环之前——分类时要按「受管不可删」把源计入账面，
+  //   不能在下面算完 total 才发现源身份。核实必须在删除前做（帧还在时 sourceHasProvenBatchSibling 才认得出）。
+  const pnOf = (e) => {
+    const rel = relative(cacheDir(), e.path).replace(/\\/g, '/')
+    const m = /^(.*\/)?frames\/([^/]+)\//.exec(rel)
+    if (!m) return null
+    const pnDir = join(cacheDir(), m[1] || '', 'frames', m[2])
+    return { pnDir, rel }
+  }
+  const sharedSourceRels = new Set()       // proven / legacy：认得出的共享源，照旧走受管 + 第二轮删判定
+  const sourceStateByRel = new Map()        // rel -> 四态，供 mismatch/unproven 拦截与回执查证
+  const isSharedSource = (e) => {
+    const p = pnOf(e)
+    return p && sharedSourceRels.has(p.rel) ? p : null
+  }
+  const scopeOf = new Map()   // pnDir -> scope
   for (const e of entries) {
-    if (e.mtime < cutoff) doomed.push(e)
+    const p = pnOf(e)
+    if (!p) continue
+    if (p.rel.endsWith('/source.mp4')) {
+      // 1713 源专项 / 1823 边界：四态共用同一份身份依据（pN 目录 meta.json.writes）。
+      //   proven   = 本插件真写入且版本吻合 → 认得出，帧清空/重启都仍计入受管；
+      //   legacy   = 无版本记录但兄弟批次仍可证 → 旧证沿用，判据一点不改；
+      //   mismatch = 有记录但失配（同名换源）→ 不认领，禁止回退兄弟帧名；
+      //   unproven = 无记录也无兄弟背书（缺证孤立源）→ 保留、占盘、不进预算、不删。
+      // 只在「认不认得出」分叉；删不删的条件（依赖 + 自身到期/容量）完全沿用第二轮原逻辑。
+      const st = sourceProvenState(p.pnDir, 1)
+      sourceStateByRel.set(p.rel, st)
+      if (st === 'proven' || st === 'legacy') sharedSourceRels.add(p.rel)
+    }
+    if (!scopeOf.has(p.pnDir)) scopeOf.set(p.pnDir, probeSharedSourceDependencies(p.pnDir, cutoff))
+  }
+  for (const e of entries) {
+    const bdir = batchDirOf(e)
+    // 1713/1823：mismatch（同名换源失配）/ unproven（缺证孤立源）——一律不认领为已证源。
+    //   保留、报实际占用（protectedNames → protectedBatchBytes），但不进 managedFixed
+    //   （不冒充受管预算、不报受管余超），也不进 expired/fresh 队列（不删）。
+    //   mismatch 一票否决：即便兄弟批次还有帧名，也不许回退认领这份替换件。
+    const sp = pnOf(e)
+    if (sp && sp.rel.endsWith('/source.mp4') && !sharedSourceRels.has(sp.rel)) {
+      const st = sourceStateByRel.get(sp.rel)
+      if (st === 'mismatch' || st === 'unproven') {
+        protectedNames.push({ name: relative(cacheDir(), e.path), why: `source-${st}-retained` })
+        continue
+      }
+    }
+    // 1610：共享源计入受管但不可删的账面——它是依赖方，判停不能靠它的字节（源被保护时删不掉）。
+    //   仍进 expired/fresh 队列供第二轮按依赖+自身资格判定是否移出。
+    if (isSharedSource(e)) {
+      managedFixed += e.size
+      bornOf.set(e, e.mtime)
+      if (e.mtime < cutoff) expired.push(e)
+      else fresh.push(e)
+      continue
+    }
+    const v = verdictOf(bdir, e)
+    // 1713 源专项：frames/pN 直属的固定名凭证文件（meta.json 等，含 writes 版本凭据）。
+    //   batchDirOf 把它们误当「批次目录」（parts.slice 截到文件名本身）→ verdictOf 读不到
+    //   manifest → v=null → 掉到下面 1852 当普通可删项、按 mtime 删。凭据是归属判定的根，
+    //   1713「凭证新旧/进程重启都不改变」要求它永不删。只认 pN 直属一级（frames/pN/<basename>）：
+    //   批次内帧（frames/pN/<tag>/<file>）与顶层 <BV>/meta.json 都不匹配，判据不受影响。
+    const pnCred = pnOf(e)
+    if (pnCred && PROVEN_FIXED_NAMES.has(basename(pnCred.rel)) &&
+        /^frames\/[^/]+\/[^/]+$/.test(pnCred.rel.slice(pnCred.rel.lastIndexOf('frames/')))) {
+      managedFixed += e.size
+      continue
+    }
+    let born = e.mtime
+    if (v && Number.isFinite(v.manifestAt)) born = v.manifestAt
+    if (v && v.unknownBatch) {
+      // 时间不可核的真实 BV/local 帧批次：整批保留并报原因，不落期限队列，也不落容量候选队列。
+      // 凭证文件（meta.json 等）本就不在删除队列，不必记 protectedNames。
+      if (bdir && batchVerdicts.length < 32 && !batchVerdicts.some((x) => x.dir === relative(cacheDir(), bdir))) {
+        batchVerdicts.push({ dir: relative(cacheDir(), bdir), unknownBatch: true,
+          why: 'time-unverifiable-batch-retained', removable: [], keep: [],
+          unregistered: [], unproven: [], missing: [], keptNoEvidence: [] })
+      }
+      const base = basename(relative(cacheDir(), e.path))
+      if (!PROVEN_FIXED_NAMES.has(base)) {
+        protectedNames.push({ name: relative(cacheDir(), e.path), why: 'time-unverifiable-batch-retained' })
+        protectedFrames.push(relative(cacheDir(), e.path))
+      }
+      // 1708：归属与时间分开判。时间不可核只决定「不可删、报原因」，不等于整批都有归属。
+      //   只有受管凭证文件与原始写入凭证核过的成员（ledger shaVerified）才计入预算；
+      //   混入物（notes.txt）、未登记假帧名、只靠名字/残留 meta 的项排除，不挤正常缓存。
+      if (PROVEN_FIXED_NAMES.has(base) || unknownOwnedOf(bdir).has(base)) managedFixed += e.size
+      continue
+    }
+    if (v) {
+      // 注意：v 到这里只可能是「有可信 manifest」的核验结果（verdictOf 已核）；
+      // 无 manifest 的真实 BV 批次帧在上面 unknownBatch 分支已整批保留并 continue，不会走到这里。
+      const dir = bdir
+      // 批次级核验结果对每个批次只记一次，且必须在任何 continue 之前——
+      // 否则该批只有 keep/凭证成员时（未登记帧被夹入），verdict 永远不进回执，
+      // keptNoEvidence 恒为 0、回执看不到「为何保留未删成员」（应报原因与占用）。
+      if (dir && batchVerdicts.length < 32 && !batchVerdicts.some((x) => x.dir === relative(cacheDir(), dir))) {
+        batchVerdicts.push({ dir: relative(cacheDir(), dir), removable: v.removable, keep: v.keep,
+          unregistered: v.unregisteredMembers, unproven: v.unprovenMembers,
+          missing: v.missing, keptNoEvidence: v.keptNoEvidence })
+      }
+      const base = basename(relative(cacheDir(), e.path))
+      if (PROVEN_FIXED_NAMES.has(base)) { managedFixed += e.size; continue } // 凭证文件计入受管、永不删
+      if (v.keep.includes(base)) {
+        // 1610：未登记/无可靠绑定成员——报原因与占用，但不计入受管预算（不挤正常缓存）。
+        protectedNames.push({ name: relative(cacheDir(), e.path), why: 'batch-kept-member' })
+        continue
+      }
+      if (!v.removable.includes(base)) {
+        // 1610：混入物（notes.txt 等）——同上，只报不算。
+        protectedNames.push({ name: relative(cacheDir(), e.path), why: 'batch-not-removable' })
+        continue
+      }
+    }
+    // 到这里是批次可删成员或非批次对象：计入受管且可删。
+    managedRemovable += e.size
+    bornOf.set(e, born)
+    if (born < cutoff) expired.push(e)
     else fresh.push(e)
   }
-  let total = fresh.reduce((n, e) => n + e.size, 0)
-  if (total > limit) {
-    fresh.sort((a, b) => a.mtime - b.mtime)
-    for (const e of fresh) {
-      doomed.push(e)
-      total -= e.size
-      if (total <= limit) break
-    }
+  const toEntry = (e) => ({ path: e.path, name: relative(cacheDir(), e.path),
+    rel: relative(cacheDir(), e.path).replace(/\\/g, '/'), files: 1, bytes: e.size })
+  // 候选队列：过期项无条件删；容量不足时再按实际生成时间（born=有可信 manifest 者用 at，
+  //   否则 mtime）从旧到新追加未过期候选（不预截断到阈值）。核对点 5：期限与容量同源。
+  // fresh 必须排序：容量按「最旧优先」淘汰，walkEntries 的 readdir 顺序不保证时间序。
+  // 1610：容量口径改成受管总量——受管可删（managedRemovable）+ 受管不可删（managedFixed）。
+  //   批次混入物/未登记/无凭证成员既不在队列也不在这里，只以 protectedBatchBytes 报实际占用。
+  //   共享源在分类循环里计入 managedFixed（受管不可删）：进队列供第二轮判，但不产生可消除超额。
+  //   remainingOverLimit 报「受管余超」= managedTotal - limit，被保护的源不会被移出、留在账上。
+  // 一份受管总量、一套判停：overflow = max(0, total-limit)，每次移出与 total 同扣，
+  //   正值判断与 total>limit 完全等价，不另设 managedFixed>=limit 的整体停清分支。
+  //   fresh 只在 overflow>0 时入队；移出一段减一段，减到 0 即停（达标即停）。
+  let total = managedFixed + managedRemovable   // 受管总量，用于 remainingOverLimit 与队列准入
+  // 混入物/未登记/无凭证成员不计入 total，不会虚高挤掉正常帧；受管不可删项（保护源、
+  //   时间不可核批次）照实计入，remainingOverLimit 如实报受管余超，与 protectedBytes 分口径。
+  let overflow = Math.max(0, total - limit)
+  fresh.sort((a, b) => (bornOf.get(a) ?? a.mtime) - (bornOf.get(b) ?? b.mtime))
+  const capStart = expired.length   // 队列前段=过期项（必删），后段=容量候选（受 overflow 停）
+  const queue = [...expired]
+  if (overflow > 0) queue.push(...fresh)
+
+  let removed = 0
+  let bytes = 0
+  let protectedBytes = 0
+  const protectedSources = []
+  const changed = []
+  let directFiles = 0
+  let recycledFiles = 0
+  const overflowTotal = { count: 0, bytes: 0 }
+  const doDelete = (e) => {
+    const r = deletePaths([toEntry(e)], { mode: cfg.deleteMode, root: cacheDir() })
+    removed += r.removed; bytes += r.bytes
+    directFiles += r.direct.length
+    recycledFiles += r.recycled.length
+    for (const name of r.gone) changed.push({ kind: 'changed', name, why: '处置前已消失' })
+    for (const f of r.failed) failed.push(f)
+    overflowTotal.count += r.overflow.count || 0
+    overflowTotal.bytes += r.overflow.bytes || 0
+    // 1610：受管账面与可消除超额都按实际移出扣减（回收站跳过没删成的，bytes 不减、账面不变）。
+    total -= r.bytes
+    overflow -= r.bytes
   }
-  const r = deletePaths(doomed.map((e) => ({
-    path: e.path, name: relative(cacheDir(), e.path), rel: relative(cacheDir(), e.path).replace(/\\/g, '/'),
-    files: 1, bytes: e.size,
-  })), { mode: cfg.deleteMode, root: cacheDir() })
-  const removed = r.removed
-  const bytes = r.bytes
-  for (const f of r.failed) failed.push(f)
+  // 第一轮：只处理非源文件。帧一律按自身 mtime 淘汰（expired 必删、fresh 仅在容量不足时
+  //   作候选），不再因所属 pN 有新鲜 meta 就整组豁免——新鲜成员只代表有依赖，不构成帧的免死牌。
+  //   源一律跳过——必须在批次帧删完之后，第二轮按处置前范围 + 删后实际残留 + 源自身资格判能否放源。
+  for (let i = 0; i < queue.length; i++) {
+    // 1610：达标即停按 overflow（可消除超额）而非 total——受管账面含不可删项时 total 降不到
+    //   limit，旧判停会把 fresh 全删。overflow 由实际移出扣减，减到 0 就停。
+    if (i >= capStart && overflow <= 0) break
+    const e = queue[i]
+    if (isSharedSource(e)) continue    // 源留到第二轮统一判定
+    doDelete(e)
+  }
+  // 第二轮：共享源按三件事合判，全部满足才删——
+  //   ① 依赖范围删后已清空（sharedSourceProtected 带处置前 scope 判 identity/活锁/读失败）；
+  //   ② 源自身已过期（mtime < cutoff），或仍需靠它回收容量（它在容量候选段且总量仍超限）；
+  //   ③ 未被第一轮保护过（seenSources 去重）。
+  // 关键：不能只靠 sharedSourceProtected——批次删空后它对「源新鲜」样本也会说 free，
+  //   但源自身未过期就不是淘汰对象，不能被容量或依赖判定误伤（组合4）。
+  const seenSources = new Set()
+  const capStartIdx = capStart
+  for (let i = 0; i < queue.length; i++) {
+    const e = queue[i]
+    const s = isSharedSource(e)
+    if (!s || seenSources.has(s.rel)) continue
+    seenSources.add(s.rel)
+    const verdict = sharedSourceProtected(s.pnDir, scopeOf.get(s.pnDir), cutoff)
+    if (verdict.protected) {
+      protectedBytes += verdict.bytes
+      protectedSources.push({ name: s.rel, why: verdict.why, bytes: verdict.bytes })
+      continue
+    }
+    // ② 源自身资格：过期项(i<capStart)必删；未过期项只在容量候选段且总量仍超限时删。
+    const selfExpired = i < capStartIdx
+    // 1610：源为容量而删看 overflow（仍有可消除超额），不看 total（含不可删项会虚高）。
+    const neededForCapacity = i >= capStartIdx && overflow > 0
+    if (!selfExpired && !neededForCapacity) {
+      protectedBytes += e.size
+      protectedSources.push({ name: s.rel, why: 'fresh-kept', bytes: e.size })
+      continue
+    }
+    doDelete(e)                        // 删完按实际移出量更新总量
+  }
   // 放不进回收站的重要文件跳过不删，绝不静默降级成直删；面板标黄一行报数。
-  lastSkippedOverflow = r.overflow.count ? { count: r.overflow.count, bytes: r.overflow.bytes } : null
-  // 清单 1-7：只删文件会留一堆空目录（跑 100 个视频留 100 个空目录）；删完后自底向上清白名单内空目录
+  lastSkippedOverflow = overflowTotal.count ? overflowTotal : null
+  lastSkippedOverflowSource = overflowTotal.count ? 'auto' : null
+  // 清单 1-7：只删文件会留一堆空目录；删完后自底向上清白名单内空目录
   pruneEmptyDirs(cacheDir())
   lastCleanAt = Date.now()
-  // #11：清了东西就让占用缓存失效，否则面板最多 30 秒还在显示清理前的体积
   if (removed) invalidateCacheStat()
-  // A2：staleLocks / truncated 是「清了但有些没查」，不是没清的原因，作平行字段不进 skipReason
-  return { removed, bytes, failed, skippedOverflow: lastSkippedOverflow, deleteMode: cfg.deleteMode, ...parallel }
+  // protectedBytes（因依赖保护保留）与实际剩余超额是不同口径，分开报，不合并。
+  const remainingOverLimit = Math.max(0, total - limit)
+  // 件C：回执带出批次级核验结果，供面板/判据查证（未登记/无凭证成员为何保留、占用多少）。
+  const keptNoEvidence = batchVerdicts.reduce((n, v) => n + (v.keptNoEvidence?.length || 0), 0)
+  const protectedBatchBytes = protectedNames.reduce((n, p) => {
+    const e = entries.find((x) => relative(cacheDir(), x.path) === p.name)
+    return n + (e?.size || 0)
+  }, 0)
+  // 1713 源专项：四态只读快照随回执带出，供面板/判据查证「认得出/失配/无证」各自为何。
+  const sourceStates = [...sourceStateByRel].map(([rel, state]) => ({ rel, state }))
+  const receipt = cleanupReceipt({ bytes, failed, directFiles, recycledFiles, overflow: overflowTotal, skipped: changed,
+    remainingOverLimit, protectedBytes, protectedSources, protectedBatchBytes, protectedNames, sourceStates }, { removedFiles: removed })
+  return { removed, bytes, failed, skippedOverflow: lastSkippedOverflow, deleteMode: cfg.deleteMode, receipt,
+    protectedBytes, protectedSources, protectedFrames, remainingOverLimit,
+    batchVerdicts, protectedNames, keptNoEvidence, protectedBatchBytes, sourceStates, ...parallel }
 }
 
 /** 清理后把插件自己名下（白名单 / BV_*）的空目录也删掉，根目录本身与别人的目录不动。 */
@@ -1451,29 +2165,46 @@ function maskAbs(p) {
 // 只有真换了二进制才重新 spawn 一次 --version。
 let ytdlpVerCache = { key: '', ver: '' }
 let _ytdlpVerPromise = null
+let _ytdlpVerPromiseKey = ''
+let _ytdlpVerPromiseFresh = false
+let _ytdlpVerSeq = 0
+function invalidateYtdlpVersion() {
+  ytdlpVerCache = { key: '', ver: '' }
+  _ytdlpVerPromise = null
+  _ytdlpVerPromiseKey = ''
+  _ytdlpVerPromiseFresh = false
+  _ytdlpVerSeq++
+}
 /** 2026-11-06 面板首屏：改异步 + 在飞 Promise 复用。
  *  键 size:mtimeMs 的缓存在同步时代天然串行、没有竞态；改异步后 4 个并发会同时未命中，
  *  不复用在飞就会同时起 4 个 yt-dlp（单次 1.4 s），比改之前更慢。
  *  execFileP 失败（超时 / ENOENT / 非零退出）一律回空字符串，让 deps 行显示成「没找到」，
- *  绝不把 {ok:false,...} 或 Promise 拼进 detail。 */
-async function ytdlpVersion() {
+ *  绝不把 {ok:false,...} 或 Promise 拼进 detail。
+ *  第二阶段：fresh 越过缓存与在飞旧探测；同键并发合并；旧探测晚到不写回新结果（seq 判据）。 */
+async function ytdlpVersion(opts = {}) {
+  const fresh = opts.fresh === true
   const ytdlp = join(DEPS, isWin() ? 'yt-dlp.exe' : 'yt-dlp')
   if (!existsSync(ytdlp)) return ''
   let key = ''
   try {
     const st = statSync(ytdlp)
-    key = `${st.size}:${st.mtimeMs}`
+    key = `${ytdlp}|${st.size}:${st.mtimeMs}`
   } catch { return '' }
-  if (ytdlpVerCache.key === key) return ytdlpVerCache.ver
-  if (_ytdlpVerPromise) return _ytdlpVerPromise
+  if (!fresh && ytdlpVerCache.key === key) return ytdlpVerCache.ver
+  if (_ytdlpVerPromise && _ytdlpVerPromiseKey === key && (!fresh || _ytdlpVerPromiseFresh)) return _ytdlpVerPromise
+  const seq = ++_ytdlpVerSeq
   // 2026-11-07：与 resolveFfmpeg 同形 —— 只清自己那一轮，别让先完成的旧探测抹掉新一轮的在飞记录
   const p = (async () => {
     const r = await execFileP(ytdlp, ['--version'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
     const ver = r.ok ? String(r.stdout || '').trim().split(/\s+/)[0] : ''
-    ytdlpVerCache = { key, ver }
+    if (seq === _ytdlpVerSeq) ytdlpVerCache = { key, ver }
     return ver
-  })().finally(() => { if (_ytdlpVerPromise === p) _ytdlpVerPromise = null })
+  })().finally(() => {
+    if (_ytdlpVerPromise === p) { _ytdlpVerPromise = null; _ytdlpVerPromiseKey = ''; _ytdlpVerPromiseFresh = false }
+  })
   _ytdlpVerPromise = p
+  _ytdlpVerPromiseKey = key
+  _ytdlpVerPromiseFresh = fresh
   return p
 }
 
@@ -1502,9 +2233,11 @@ let _probePromise = null
 //   用户在面板点了「重置」（比如刚装完 GPU 运行库），旧探测（基于旧环境）落地会把新结论盖掉，
 //   而且盖完又有 5 分钟缓存。序号就是「这次结果还算不算数」的凭据。
 let _gpuSeq = 0
+let _gpuProbeFresh = false
 function resetGpuCache() {
   _gpuCache = { at: 0, val: null }
   _probePromise = null
+  _gpuProbeFresh = false
   _gpuSeq++
 }
 /**
@@ -1529,7 +2262,9 @@ function gpuCacheHit(cache, now, ttl, fresh) {
 function gpuStatus(fresh) {
   // fresh 只由面板手点「刷新」传（/status?fresh=1）；8 秒轮询永远不带，否则每轮都起两个子进程。
   if (gpuCacheHit(_gpuCache, Date.now(), GPU_CACHE_MS, fresh)) return Promise.resolve(_gpuCache.val)
-  if (_probePromise) return _probePromise // 在飞就复用，并发 5 次也只起一套 nvidia-smi
+  // 第二阶段：在飞合并要区分 fresh —— fresh 请求不能被旧的非 fresh 探测挡住（那是旧观察），
+  //   但同一轮 fresh 并发（四并发刷新）应复用同一个在飞 fresh 探测；非 fresh 可复用任意在飞探测。
+  if (_probePromise && (!fresh || _gpuProbeFresh)) return _probePromise
   const mySeq = ++_gpuSeq
   // 2026-11-07：与另外两处同形 —— resetGpuCache() 会置 null 并起新一轮，
   //   旧一轮先完成时不许清掉新一轮的在飞记录
@@ -1539,10 +2274,21 @@ function gpuStatus(fresh) {
     .then((res) => { if (mySeq === _gpuSeq) _gpuCache = nextGpuCache(_gpuCache, res); return res.val })
     .catch((e) => {
       // 探测本身抛异常 → 同样不写缓存（否则一次崩溃锁死 5 分钟假状态）
-      return { deviceCount: 0, dllReady: false, cudaLibs: false, note: `GPU 探测异常，按无卡处理（${String(e?.message ?? e).slice(0, 120)}）` }
+      const obs = {
+        platformSupported: cudaRuntimeSupported(),
+        smiState: cudaRuntimeSupported() ? 'error' : 'skipped',
+        deviceCount: 0, dllReady: false,
+        dllState: cudaRuntimeSupported() ? 'untrusted' : 'skipped',
+        cudaLibs: false, noCard: false, unknown: false,
+        note: `GPU 探测异常，无法确认显卡/运行库状态（${String(e?.message ?? e).slice(0, 120)}）`,
+      }
+      obs.state = classifyCudaState(obs)
+      obs.unknown = obs.state === CUDA_STATES.UNKNOWN
+      return obs
     })
-    .finally(() => { if (_probePromise === p) _probePromise = null })
+    .finally(() => { if (_probePromise === p) { _probePromise = null; _gpuProbeFresh = false } })
   _probePromise = p
+  _gpuProbeFresh = Boolean(fresh)
   return p
 }
 /** execFile 的 Promise 版：不 reject，统一回 {ok, stdout, err}，省得每处都 try。 */
@@ -1623,89 +2369,99 @@ function cudaLibsBytes() {
 }
 
 async function probeGpu() {
+  // 平台判定优先：macOS 整体不适用（含 Apple Silicon 与宿主架构转译场景），
+  //   不跑 nvidia-smi / Python 探测，也不影响 CPU、ASR 或其他依赖。
+  if (!cudaRuntimeSupported()) {
+    return {
+      val: {
+        platformSupported: false, smiState: 'skipped', deviceCount: 0,
+        dllReady: false, dllState: 'skipped', cudaLibs: false,
+        noCard: false, unknown: false, state: CUDA_STATES.NOT_APPLICABLE,
+        note: 'macOS 不支持本插件的 CUDA 运行库安装途径；ASR 使用 CPU，其他依赖不受影响',
+      },
+      confident: true,
+    }
+  }
   const notes = []
   let confident = true // 探测过程没被超时/异常打断，结论可信 → 才允许写缓存
   let deviceCount = 0
-  // 「确定没有卡」单独记一个布尔：面板据此决定给不给「一键下载 GPU 运行库」的按钮。
-  //   不能用 deviceCount === 0 代替 —— nvidia-smi 超时/异常时也是 0，那时我们并不知道有没有卡，
-  //   把按钮藏起来会让有卡的人无从下手。只有 ENOENT（确实没这个命令）才算确定没卡。
-  let noCard = false
-  // 有库但拿不到 nvidia-smi → 不知道有没有卡（第三种状态，见下面的 ENOENT 分支）
-  let noCardUnknown = false
+  let smiState = 'ok'
+  let dllState = 'not_run'
+  let cudaLibsFound = false
   const smi = await probeNvidiaSmi()
   if (smi.ok) {
     deviceCount = smi.stdout.split('\n').filter((l) => /^\s*GPU\s+\d+:/.test(l)).length
+    if (deviceCount === 0) notes.push('nvidia-smi 没有列出 NVIDIA 显卡')
   } else if (smi.err?.code === 'ENOENT') {
-    // 所有候选路径都没有 nvidia-smi。**这仍然不等于「没有卡」**：
+    // 所有候选路径都没有 nvidia-smi。这仍然不等于「没有卡」：
     //   PATH 被裁剪、System32 被移出搜索路径、驱动装在非标准位置，都会得到 ENOENT。
-    //   所以先看一个硬事实：venv 里有没有已经装好的运行库。有 → 用户装过 CUDA，
-    //   继续往下探（`--probe-gpu` 才能答「DLL 到底能不能加载」）；没有 → 才是真的
-    //   「没卡也没库」，这时早退才有意义（issue #10 原话：别再报一条假的「加载失败」）。
+    //   不把它当物理无卡证明：没有运行库时记「未检出」；已有运行库时继续探加载能力。
+    smiState = 'missing'
     const libs = cudaLibsBytes()
     if (libs > 0) {
-      // 第三种状态：库在、但没有 nvidia-smi 能证明「有没有卡」。
-      //   issue #10 建议 1 要的是「没卡就灰」，我的上一版把它做成了「ENOENT 就灰」——
-      //   那会把「PATH 里没有这个命令」误判成「没有卡」（有卡的人看到假话）。
-      //   这里改成：能探出加载能力就照常（绿），探不出就标 unknown 走灰，不报「加载失败」。
-      noCardUnknown = true
+      cudaLibsFound = true
       notes.push(`找不到 nvidia-smi（PATH 与常见绝对路径都没有），但 venv 里已有运行库 ${Math.round(libs / 1048576)} MiB；无法确认显卡，已按 CPU 处理`)
     } else {
-      noCard = true
-      // issue #10 问题 1（2026-11-03）：确定没卡（也没库）就到此为止。
-      //   原来继续往下走：venv 里 find_spec("nvidia")、跑 _bili-asr.py --probe-gpu、再记一条
-      //   「cublas64_12.dll 加载失败」，最后把两条拼成 note。用户看到的是
-      //   「没有 nvidia-smi；cublas64_12.dll 加载失败」——后半句像故障，其实只是没卡。
-      return {
-        val: { deviceCount: 0, dllReady: false, cudaLibs: false, noCard: true, note: '本机无 NVIDIA 显卡，ASR 走 CPU' },
-        // ENOENT 是确定结论（不是超时/异常），可以放心写缓存，不必每 8 秒重探
-        confident: true,
+      const obs = {
+        platformSupported: true, smiState, deviceCount: 0, dllReady: false, dllState: 'skipped',
+        cudaLibs: false, noCard: false, unknown: false,
+        note: '未找到 nvidia-smi（PATH 与常见绝对路径都没有）；无法确认 NVIDIA 显卡状态，不计缺',
       }
+      obs.state = classifyCudaState(obs)
+      obs.unknown = obs.state === CUDA_STATES.UNKNOWN
+      return { val: obs, confident: true }
     }
   } else {
-    confident = false
+    smiState = 'error'
+    if (smi.err?.killed) confident = false
     notes.push(`nvidia-smi 探测失败：${probeWhy(smi)}`)
   }
   const py = venvAsr().find((p) => existsSync(p)) || ''
   let dllReady = false
-  let cudaLibs = false
   if (py) {
     const spec = await execFileP(py, ['-c', 'import importlib.util as u, sys; sys.exit(0 if u.find_spec("nvidia") else 1)'], { timeout: GPU_PROBE_TIMEOUT_MS, encoding: 'utf8' })
-    cudaLibs = spec.ok
+    if (spec.ok) cudaLibsFound = true
     if (!spec.ok && spec.err?.killed) {
       confident = false
+      dllState = 'untrusted'
       notes.push(`venv 里查 nvidia 包超时：${probeWhy(spec)}`)
     }
-    // 2026-10-29 修：原来在这里直接 `ctypes.WinDLL("cublas64_12.dll")`，但 pip 装的
-    //   cublas 在 site-packages/nvidia/*/bin 里、不在默认 DLL 搜索路径 —— 结果是
-    //   「_bili-asr.py 能跑 GPU，面板却说运行库没装」。判据现在改由 ASR 脚本自己答
-    //   （它本来就先跑 _add_nvidia_dll_dirs()），一个实现，两处不会分叉。
-    //
-    // 2026-10-31（issue #5）：原来只有 win32 分支走这条路，非 win32 只 push 一句提示、
-    //   dllReady 保持 false —— Linux 上有卡、运行库也装好了，这一行仍然恒红（面板唯一的
-    //   GPU 状态出口）。现在两个平台统一走 `--probe-gpu`，平台差异全在脚本里：
-    //   win32 用 WinDLL，Linux 先按 RTLD_GLOBAL 预载 nvidia/*/lib 再 CDLL("libcublas.so.12")。
-    const asrPy = join(DEPS, '_bili-asr.py')
-    if (!existsSync(asrPy)) {
-      // 脚本确实不在 = 确定的结论（明确没环境），照常可缓存；不确定的只有「超时/异常」
+    // 判据由新模块选中的 ASR 脚本自己答（与运行时同源，先 DEPS 后 PROJ）：
+    // 两个平台统一走 --probe-gpu。缺脚本并不等于缺运行库/无卡：探测无法执行 = 观察不可信
+    // 交给共享逻辑判为未知并保留诊断；即使显卡可见，也不能由此推断运行库缺失。
+    const asrScript = pyEnv().asr.script
+    const asrPy = asrScript.selected
+    if (!asrScript.found) {
+      dllState = 'untrusted'
       notes.push(`ASR 脚本不存在（${asrPy}），无法探测运行库`)
     } else {
       const dll = await execFileP(py, [asrPy, '--probe-gpu'], { timeout: GPU_PROBE_TIMEOUT_MS, encoding: 'utf8' })
       dllReady = dll.ok
-      if (!dllReady) {
-        // 超时 = 不知道结果（不确定，不写缓存）；正常非 0 退出 = 确定没装/不在搜索路径
-        if (dll.err?.killed) confident = false
-        // unknown（拿不到 nvidia-smi，连有没有卡都不知道）时不写「加载失败」：
-        //   这句话会把「没法验证」说成「库坏了」，正是 issue #10 问题 1 的原文。
-        if (!noCardUnknown) {
+      if (dllReady) {
+        dllState = 'ok'
+      } else if (dll.err?.killed || dll.err?.signal || typeof dll.err?.code === 'string') {
+        // 超时、被信号打断或解释器/脚本起不来：探测不可信，不能据此说缺库，保留诊断后归 unknown。
+        confident = false
+        dllState = 'untrusted'
+        notes.push(`运行库加载探测异常：${probeWhy(dll)}`)
+      } else {
+        dllState = 'failed'
+        // nvidia-smi 本身不可信时不写「加载失败」（避免把探测异常说成缺库/无卡）。
+        if (smiState === 'ok') {
           notes.push(`${isWin() ? 'cublas64_12.dll' : 'libcublas.so.12'} 加载失败：${probeWhy(dll)}`)
         }
       }
     }
   } else {
-    // venv 确实不存在 = 确定的「明确没环境」，可缓存（不必每 8 秒重探）
     notes.push('ASR 环境还没装，装完才能判断 GPU 运行库')
   }
-  return { val: { deviceCount, dllReady, cudaLibs, noCard, unknown: noCardUnknown, note: notes.join('；') }, confident }
+  const obs = {
+    platformSupported: true, smiState, deviceCount, dllReady, dllState,
+    cudaLibs: cudaLibsFound, noCard: false, unknown: false, note: notes.join('；'),
+  }
+  obs.state = classifyCudaState(obs)
+  obs.unknown = obs.state === CUDA_STATES.UNKNOWN
+  return { val: obs, confident }
 }
 
 // C-04（2026-10-29）：面板以前只看 venv 里的 python.exe 在不在就标绿。缺 VC++ Redist 时
@@ -1719,15 +2475,7 @@ const IMPORT_TTL_MS = 5 * 60 * 1000
 //   成功仍 5 分钟：装好了不会自己坏。
 const IMPORT_TTL_FAIL_MS = 30 * 1000
 let importCache = {}
-// OCR 的模块名 1.x 是 rapidocr_onnxruntime、2.x 是 rapidocr，两个都试；
-// 真 __import__ 才能暴露 onnxruntime 的 DLL 问题，find_spec 只查得到包在不在。
-const OCR_IMPORT_CODE =
-  'import importlib.util as u, sys\n' +
-  'for m in ("rapidocr_onnxruntime", "rapidocr"):\n' +
-  '    if u.find_spec(m):\n' +
-  '        __import__(m)\n' +
-  '        sys.exit(0)\n' +
-  'sys.exit(1)\n'
+// OCR/ASR 的 import 探测代码统一由 lib/py-env-plan.mjs 提供（与 doctor/CLI 同源）。
 // 0.4.14 件2-D：半成品 venv 的 detail 要直说「只装了 pip（依赖包未装完）」，
 //   别只甩 ModuleNotFoundError —— 用户会以为环境装完了却不能用。只看 site-packages 里
 //   有没有 pip 以外的包，不动探针、不新增状态源。
@@ -1754,39 +2502,71 @@ function venvOnlyPip(py) {
   return false
 }
 async function pyProbe(py, code, opts = {}) {
-  if (!py) return { ok: false, why: '没有 python 环境' }
+  if (!py) return { ok: false, why: '没有 python 环境', status: 'missing' }
+  const fresh = opts.fresh === true
   let stamp = 0
   try { stamp = statSync(py).mtimeMs } catch {}
   const key = `${py}|${stamp}|${code}`
+  // 第二阶段：并发合并/失效状态挂在函数对象上（F 段探针只带函数体与既有全局变量）。
+  const st = pyProbe._state || (pyProbe._state = { inflight: {}, epoch: 0 })
   const hit = importCache[key]
   const ttl = hit && hit.ok ? IMPORT_TTL_MS : IMPORT_TTL_FAIL_MS
   // fresh 只由面板手点「刷新」传（/status?fresh=1）：用户刚在终端里 pip install 完，
   //   凭什么还要等 30 秒缓存过期。8 秒轮询永远不带 fresh。
-  if (!opts.fresh && hit && Date.now() - hit.at < ttl) return { ok: hit.ok, why: hit.why, cached: true }
-  let ok = false
-  let why = ''
-  // stdio 必须显式写全：默认会把子进程 stderr 直接透到父进程 stderr，
-  // 探测失败时每次都会往 DSH 日志里刷一段 Python traceback。
-  // 2026-11-06 面板首屏：execFileSync → execFileP（不 reject，统一回 {ok, stdout, err}）。
-  //   缓存逻辑一行没动；超时被 kill 的真因照 probeWhy 的分支写，不另写一套。
-  const r = await execFileP(py, ['-c', code], { timeout: 15000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
-  ok = r.ok
-  if (!ok) {
-    const e = r.err
-    if (e?.killed) why = probeWhy(r, 15000)
+  if (!fresh && hit && Date.now() - hit.at < ttl) return { ok: hit.ok, why: hit.why, status: hit.status || (hit.ok ? 'ok' : ''), cached: true }
+  // 同键并发合并：非 fresh 复用任意在飞探测；fresh 只复用同时在飞的 fresh 探测，
+  //   否则越过旧探测另起一轮（旧探测完成时已不是当前 entry → 不写缓存、不覆盖新结果）。
+  const cur = st.inflight[key]
+  if (cur && cur.epoch === st.epoch && (!fresh || cur.fresh)) return cur.promise
+  const entry = { fresh, epoch: st.epoch, promise: null }
+  const p = (async () => {
+    let ok = false
+    let why = ''
+    let status = ''
+    // stdio 必须显式写全：默认会把子进程 stderr 直接透到父进程 stderr，
+    // 探测失败时每次都会往 DSH 日志里刷一段 Python traceback。
+    // 2026-11-06 面板首屏：execFileSync → execFileP（不 reject，统一回 {ok, stdout, err}）。
+    //   缓存逻辑一行没动；超时被 kill 的真因照 probeWhy 的分支写，不另写一套。
+    const r = await execFileP(py, ['-B', '-c', code], { timeout: 15000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    ok = r.ok
+    if (ok) status = 'ok'
     else {
-      const raw = String(e?.stderr || e?.message || e)
-      why = (raw.split('\n').map((s) => s.trim()).filter(Boolean).slice(-1)[0] || '未知原因').slice(0, 160)
+      const e = r.err
+      if (e?.killed) { why = probeWhy(r, 15000); status = 'timeout' }
+      else {
+        const raw = String(e?.stderr || e?.message || e)
+        why = (raw.split('\n').map((s) => s.trim()).filter(Boolean).slice(-1)[0] || '未知原因').slice(0, 160)
+        const codeRaw = e?.code
+        const exit = typeof e?.status === 'number' ? e.status : (typeof codeRaw === 'number' ? codeRaw : 0)
+        status = (codeRaw === 'ENOENT' || codeRaw === 'ENOTDIR')
+          ? 'missing'
+          : (codeRaw === 'EACCES' || codeRaw === 'EPERM' || codeRaw === 'ENOEXEC' || codeRaw === 'EISDIR')
+            ? 'not_executable'
+            : exit !== 0 ? 'nonzero' : 'error'
+      }
     }
-  }
-  // 按 key 存，不能整体替换：depRows 每轮跑两个探针（asr 的 import faster_whisper、
-  //   ocr 的 rapidocr），整体替换会让后跑的挤掉先跑的，两条永远都不命中——5 分钟 TTL 直接失效，
-  //   真装了 ctranslate2 的机器上每 8 秒轮询会起 2 个子进程、阻塞事件循环 2–4 秒。
-  importCache[key] = { at: Date.now(), ok, why }
-  // 防涨：key 只可能来自「venv 路径 × python.exe mtime × 探针代码」这几种组合，正常 ≤4 条。
-  //   超过 8 条说明 mtime 一直在变（venv 反复重装），清掉旧的、只留当前这条。
-  if (Object.keys(importCache).length > 8) importCache = { [key]: importCache[key] }
-  return { ok, why }
+    // 旧结果迟返保护：只有仍是当前 entry 且未被 invalidateImportProbe 作废的那轮才写回缓存。
+    if (st.inflight[key] === entry && entry.epoch === st.epoch) {
+      // 按 key 存，不能整体替换：depRows 每轮跑两个探针（asr 的 import faster_whisper、
+      //   ocr 的 rapidocr），整体替换会让后跑的挤掉先跑的，两条永远都不命中——5 分钟 TTL 直接失效，
+      //   真装了 ctranslate2 的机器上每 8 秒轮询会起 2 个子进程、阻塞事件循环 2–4 秒。
+      importCache[key] = { at: Date.now(), ok, why, status }
+      // 防涨：key 只可能来自「venv 路径 × python.exe mtime × 探针代码」这几种组合，正常 ≤4 条。
+      //   超过 8 条说明 mtime 一直在变（venv 反复重装），清掉旧的、只留当前这条。
+      if (Object.keys(importCache).length > 8) importCache = { [key]: importCache[key] }
+    }
+    return { ok, why, status }
+  })()
+  entry.promise = p
+  st.inflight[key] = entry
+  p.then(() => { if (st.inflight[key] === entry) delete st.inflight[key] })
+  return p
+}
+/** 第二阶段：作废全部 Python import 探针缓存与在飞探测（配置外改/迁移/安装结束）。 */
+function invalidateImportProbe() {
+  importCache = {}
+  const st = pyProbe._state
+  if (st) { st.inflight = {}; st.epoch++ }
 }
 /**
  * 丢掉某些解释器名下的 import 探针缓存。key 的形状是 `${py}|${mtime}|${code}`。
@@ -1818,17 +2598,63 @@ function pysForTarget(target) {
 }
 
 /** 面板上的依赖行：一条依赖一个状态 + 体积 + 是否需要下载。 */
-/** cuda 行该不该「不适用」（灰）。三种情况都要灰：
- *  真没卡、以及「有库但找不找得到 nvidia-smi 都不知道」——
- *  后者不给灰就只能给红，而红的文案是「加载失败」，正是 issue #10 问题 1 抱怨的那句。 */
+/** 兼容壳：判定统一在 lib/cuda-dep.mjs（na 只代表平台不支持/不适用）。 */
 function cudaRowNa(gpu) {
+  return cudaRowFacts(gpu).na
+}
+
+/** cuda 行 detail 由状态驱动；诊断原因保留在 unknown/not_detected 的原文里。 */
+function cudaRowDetail(gpu) {
   const g = gpu || {}
-  return Boolean(g.noCard || (g.unknown && !g.dllReady))
+  const state = classifyCudaState(g)
+  if (state === CUDA_STATES.NOT_APPLICABLE) {
+    return '不适用：macOS 不支持本插件的 CUDA 运行库安装途径（ASR 使用 CPU；其他依赖不受影响）'
+  }
+  if (state === CUDA_STATES.READY) {
+    const count = g.deviceCount ? `（${g.deviceCount} 块 NVIDIA 显卡）` : ''
+    const unconfirmed = g.smiState !== 'ok' ? '；nvidia-smi 未确认显卡数量，加载探针通过不等同于转写实测' : ''
+    return `已就绪：运行库可加载${count}${unconfirmed}`
+  }
+  if (state === CUDA_STATES.MISSING) {
+    if (g.deviceCount) return isWin()
+      ? `检测到 ${g.deviceCount} 块 NVIDIA 显卡，但运行库未就绪；安装完成后转写速度约为当前的 2 倍`
+      : `检测到 ${g.deviceCount} 块 NVIDIA 显卡，但运行库未就绪；请在 ASR 环境中安装 nvidia-cublas-cu12 / nvidia-cudnn-cu12（见 README 的 Linux 安装说明）`
+    return g.note || '运行库未就绪'
+  }
+  if (state === CUDA_STATES.NOT_DETECTED) {
+    return g.smiState === 'missing'
+      ? '未检出 NVIDIA 显卡：未找到 nvidia-smi（不代表没有显卡）；不计缺、不推荐下载'
+      : '未检出 NVIDIA 显卡：nvidia-smi 未列出显卡（不代表没有显卡）；不计缺、不推荐下载'
+  }
+  const why = g.note || '探测结果不可信'
+  return `探测异常，无法确认显卡/运行库状态：${why}；不计缺、不推荐下载`
 }
 
 /** 把落盘的失败现场按目标 id 挂到依赖行上。纯函数，便于 verify 真跑断言（C423）。 */
 function attachRowFails(rows, fails) {
   for (const row of rows) row.fail = fails[row.id] || null
+  return rows
+}
+
+/**
+ * B4②：失败现场与安装回执按目标（同一行）+ 时间先后对齐。
+ *   - 更新的成功回执（ok/skipped）覆盖旧失败现场（终端复检成功 → 旧 fail 不再并排）；
+ *   - 更新的失败现场面前，旧成功回执不再当本次结论；
+ *   - 其余情况（同时间 / 都是失败）两条都保留。
+ * 纯函数，便于 verify 真跑断言。
+ */
+function alignRowRecords(rows) {
+  for (const row of rows) {
+    const f = row.fail
+    const inst = row.install
+    if (!f || !inst) continue
+    const failAt = Number(f.at) || 0
+    const instAt = Number(inst.at) || 0
+    const instOk = inst.status === 'ok' || inst.status === 'skipped'
+    // 当前行仍不可用时，成功的安装回执不能抹掉失败现场（B5 中间态：包已写入但加载探测未通过）。
+    if (instOk && instAt > failAt && row.ok !== false) row.fail = null
+    else if (instOk && failAt > instAt) row.install = null
+  }
   return rows
 }
 
@@ -1840,42 +2666,199 @@ function pickAllFail(fails) {
   return fails && fails.all ? fails.all : null
 }
 
+/** 登录凭证两处位置的残留实况（共享位置 + 旧依赖目录位置）。 */
+function credResidueNow() {
+  return credentialResidue({ shared: SHARED_CRED, legacy: LEGACY_CRED })
+}
+
+/**
+ * 删除资格用的事实：这个目标现在有没有「归插件管的残留」。
+ * /status 的动作资格与 /delete 的内部判断共用这一份；真实删前 deleteDeps 还会再查一次。
+ * model 只看受管安装目录；其它候选位置里的副本算「另有残留」，由删除回执的 remaining 报。
+ */
+function deleteResidueOf(row, extras = {}) {
+  const id = String(row?.id || '')
+  if (id === 'ytdlp') {
+    const p = join(DEPS, isWin() ? 'yt-dlp.exe' : 'yt-dlp')
+    return { present: existsSync(p), absentWhy: '本来就不存在', path: p }
+  }
+  if (id === 'model') {
+    const model = pyEnv().model
+    const info = inspectManagedModel(model.installHome)
+    if (info.state === 'managed') return { present: true, absentWhy: '', path: info.path }
+    const copies = otherModelCopies(model.homes, model.installHome)
+    let why
+    if (info.state === 'absent') {
+      why = copies.length
+        ? `受管模型仓库不存在；另一候选位置仍有模型（不在本面板删除范围）：${copies.map((c) => sanitizeDiagText(c.path)).join('；')}`
+        : '受管模型仓库本来就不存在'
+    } else {
+      why = `受管模型仓库未删除：${info.why}`
+    }
+    return { present: false, absentWhy: why, path: info.path || managedModelRepoPath(model.installHome) }
+  }
+  if (id === 'cuda') {
+    // 与 deleteDeps 操作时同一判据：ASR venv 的 site-packages/nvidia 里真有字节才可删。
+    //   行上的 removable 是「装了没」的展示口径（还看 import 探测），删除资格只认可删事实。
+    return { present: cudaLibsBytes() > 0, absentWhy: '还没装（或装在系统里，不归插件管），没什么可删的', path: '' }
+  }
+  if (id === 'credential') {
+    const cr = extras.credRes || credResidueNow()
+    return { present: cr.present, absentWhy: '两处凭证均不存在，没有可清除的残留', credRes: cr, path: '' }
+  }
+  return { present: false, absentWhy: row?.removableWhy || '不在插件目录内，不能从这里删', path: '' }
+}
+
+/** 进程内正在下载的目标 → 一句忙碌文案；没有则空串。 */
+function activeDownloadText(dl) {
+  const keys = dl instanceof Map ? Array.from(dl.keys()) : (Array.isArray(dl) ? dl.slice() : (dl ? [String(dl)] : []))
+  if (!keys.length) return ''
+  const key = keys.includes('all') ? 'all' : keys[0]
+  const meta = dl instanceof Map ? dl.get(key) : null
+  const label = key === 'all' ? '一键装全部' : key
+  const who = meta
+    ? `pid=${meta.pid ?? '?'}，目标 ${label}，开始于 ${meta.at ? new Date(meta.at).toLocaleString() : '未知时间'}`
+    : `目标 ${label}`
+  return `已有下载在跑（${who}），等它结束再试`
+}
+
+/** 迁移占用（进程内标志或锁 target=deps-migration）时所有依赖操作都忙。 */
+function migrationBusyWhy(ctx = {}) {
+  if (depsMigrationInFlight) return '依赖正在迁移中（把依赖目录搬到包外），等它结束再试'
+  const lock = ctx.lock
+  if (lock && lock.target === 'deps-migration') return '依赖正在迁移中（把依赖目录搬到包外），等它结束再试'
+  return ''
+}
+
+/** 下载按钮的忙碌原因（状态行展示用；真正点下去由 runDownload 再判一次）。 */
+function downloadBusyWhy(ctx = {}) {
+  const mig = migrationBusyWhy(ctx)
+  if (mig) return mig
+  const active = activeDownloadText(ctx.downloading === undefined ? DOWNLOADING : ctx.downloading)
+  if (active) return active
+  return ctx.lock ? lockBusyText(ctx.lock, DEPS_LOCK_FILE) : ''
+}
+
+/**
+ * 删除按钮的忙碌原因。
+ * 迁移占用时所有目标都忙；普通下载（进程内或跨进程下载锁）只阻塞产物类目标
+ * （ytdlp/model/cuda）——登录凭证不经过 fetch-deps，不受普通下载阻塞。
+ */
+function deleteBusyWhy(id, ctx = {}) {
+  const mig = migrationBusyWhy(ctx)
+  if (mig) return mig
+  if (id === 'credential') return ''
+  const active = activeDownloadText(ctx.downloading === undefined ? DOWNLOADING : ctx.downloading)
+  if (active) return active
+  return ctx.lock ? lockBusyText(ctx.lock, DEPS_LOCK_FILE) : ''
+}
+
+/**
+ * 给 /status 的每一行挂 actions（下载/删除资格与忙碌）与凭证残留。
+ * 锁只读一次；资格规则全部来自 lib/dep-actions.mjs，不在这里另写一份判定。
+ */
+function attachRowActions(rows, ctx = {}) {
+  const lock = ctx.lock === undefined ? downloadLockBusy() : ctx.lock
+  const dl = ctx.downloading === undefined ? DOWNLOADING : ctx.downloading
+  const busyCtx = { lock, downloading: dl }
+  const cr = credResidueNow()
+  for (const row of rows) {
+    const residue = deleteResidueOf(row, { credRes: cr })
+    const dg = downloadGate(row)
+    const lg = deleteGate(row, residue.present, residue.absentWhy)
+    const dlBusy = row.id === 'credential' ? '' : downloadBusyWhy(busyCtx)
+    const delBusy = deleteBusyWhy(row.id, busyCtx)
+    row.actions = {
+      download: { allowed: dg.allowed, why: dg.why, busy: Boolean(dlBusy), busyWhy: dlBusy ? sanitizeWhy(dlBusy) : '' },
+      delete: { allowed: lg.allowed, why: lg.why, residue: lg.residue, busy: Boolean(delBusy), busyWhy: delBusy ? sanitizeWhy(delBusy) : '' },
+    }
+    if (row.id === 'credential') {
+      row.credentialResidue = {
+        present: cr.present,
+        locations: cr.locations.map((l) => ({ ...l, path: sanitizeDiagText(l.path) })),
+      }
+    }
+  }
+  return rows
+}
+
 async function depRows(gpuVal, opts = {}) {
   // 0.4.15 T3：带上最近一次下载失败的 outLog 末几行，按目标 id 挂到下面的依赖行上。
   const fails = readDownloadFails()
   // W-57：用 resolveFfmpeg()（同 CLI 口径，含 PATH 试跑）而不是 existsSync 硬查文件
   // 2026-11-06：三处探测都改异步，调用方必须 await；漏一个 await 会把 Promise 当值拼进 detail。
-  const ffmpeg = await resolveFfmpeg()
-  const ffmpegOnPath = ffmpeg === 'ffmpeg'
+  // B3：/status 先取一份 ffInfo 传进来，同一轮探测不跑两遍；没传时自己探。
+  const ffInfo = opts.ffInfo || await resolveFfmpegInfo({ fresh: opts.fresh === true })
+  const ffmpeg = ffInfo.selected ? ffInfo.selected.bin : ''
+  const ffmpegSource = ffInfo.selected ? ffInfo.selected.source : ''
+  const ffmpegOnPath = ffmpegSource === 'path'
+  const ffmpegIsBare = isBareCommand(ffmpeg)
+  const ffmpegSourceLabel = ffmpegSource ? sourceText(ffmpegSource) : ''
+  const ffmpegFallback = ffInfo.fallback
+    ? `；首选候选未通过，已回落到${sourceText(ffInfo.fallback.used.source)}`
+    : ''
+  const ffmpegAttemptsText = ffInfo.attempts
+    .map((a) => `${sourceText(a.source)} ${statusText(a.status)}`)
+    .join('、')
+  // 超时/探测异常是「未证实」，不能按缺失报红；面板按 state=unknown 给中性点并展示尝试记录。
+  const ffmpegUnknown = !ffmpeg && ffInfo.attempts.some((a) => a.status === 'timeout' || a.status === 'error')
   let ffmpegSize = 0
   try {
-    ffmpegSize = (ffmpeg && !ffmpegOnPath) ? statSync(ffmpeg).size : 0
+    ffmpegSize = (ffmpeg && !ffmpegIsBare) ? statSync(ffmpeg).size : 0
   } catch {}
   const ytdlp = join(DEPS, isWin() ? 'yt-dlp.exe' : 'yt-dlp')
   let ytdlpSize = 0
   try {
     ytdlpSize = existsSync(ytdlp) ? statSync(ytdlp).size : 0
   } catch {}
-  const asrPython = venvAsr().find((p) => existsSync(p)) || ''
-  const ocrPython = venvOcr().find((p) => existsSync(p)) || ''
+  const pythonPlan = pyEnv()
+  const asrPython = pythonPlan.asr.python.found ? pythonPlan.asr.python.selected : ''
+  const ocrPython = pythonPlan.ocr.python.found ? pythonPlan.ocr.python.selected : ''
   // issue #11 问题 2：目录存在 ≠ 模型完整。判定与文案都在 lib/model-integrity.mjs，
-  // 这里只把结果接到 /status 的 model 行上；hfHomes() 的两个落点都扫。
-  const modelStatus = modelRow(hfHomes(), { mask: maskAbs, dirStat })
+  // 模型候选与运行时同源（lib/py-env-plan.mjs 的 model.homes / selected）；前端只读这一行。
+  const modelStatus = modelRow(pythonPlan.model.homes, { mask: maskAbs, dirStat })
   // C-04：python.exe 在 ≠ 环境能用。真 import 一次（5 分钟缓存），失败就把原因写进 detail。
   // opts.fresh 由面板手点「刷新」透传（/status?fresh=1），8 秒轮询不带；见 pyProbe 的注释
-  const asrProbe = asrPython ? await pyProbe(asrPython, 'import faster_whisper', opts) : { ok: false, why: '' }
+  const asrProbe = asrPython ? await pyProbe(asrPython, ASR_IMPORT_CODE, opts) : { ok: false, why: '' }
   const ocrProbe = ocrPython ? await pyProbe(ocrPython, OCR_IMPORT_CODE, opts) : { ok: false, why: '' }
+  // R1：就绪阶段与 doctor/CLI 共用 lib/py-env-plan.mjs 的同一判据；面板 ASR/OCR 行只看环境，
+  //   模型仍由独立 model 行承载（同源 modelRow，互不翻绿）。
+  const probePythonStatus = (p) => (p.ok
+    ? PROBE_STATUS.OK
+    : (p.status === PROBE_STATUS.MISSING || p.status === PROBE_STATUS.NOT_EXECUTABLE ? p.status : ''))
+  const asrReady = pythonEnvReadiness({
+    kind: 'asr',
+    pythonFound: Boolean(asrPython),
+    pythonStatus: asrPython ? probePythonStatus(asrProbe) : '',
+    scriptFound: pythonPlan.asr.script.found,
+    importProbe: asrPython ? asrProbe : null,
+    requireModel: false,
+  })
+  const ocrReady = pythonEnvReadiness({
+    kind: 'ocr',
+    pythonFound: Boolean(ocrPython),
+    pythonStatus: ocrPython ? probePythonStatus(ocrProbe) : '',
+    scriptFound: pythonPlan.ocr.script.found,
+    importProbe: ocrPython ? ocrProbe : null,
+    requireModel: false,
+  })
+  const asrUnknown = asrReady.stage === 'python_unproven' || asrReady.stage === 'import_unproven'
+  const ocrUnknown = ocrReady.stage === 'python_unproven' || ocrReady.stage === 'import_unproven'
   // ytdlpVersion 失败一律回空字符串：detail 里只能是路径或「没找到」，不能是 undefined / [object Promise]
-  const ytdlpVer = await ytdlpVersion()
+  const ytdlpVer = await ytdlpVersion(opts)
   const rows = [
     {
       id: 'ffmpeg',
       name: 'ffmpeg（抽帧 / 取音轨）',
       ok: Boolean(ffmpeg),
+      ...(ffmpegUnknown ? { state: 'unknown', missing: false } : {}),
       detail: ffmpeg
-        ? (ffmpegOnPath ? '已就绪，来自系统 PATH' : maskAbs(ffmpeg))
-        : '未找到 ffmpeg，抽帧与转写无法执行；可通过 --ffmpeg 指定路径，或执行 node scripts/fetch-deps.mjs 安装',
-      path: ffmpegOnPath ? 'ffmpeg' : maskAbs(ffmpeg),
+        ? (ffmpegOnPath ? `已就绪，来自${ffmpegSourceLabel}${ffmpegFallback}` : `${maskAbs(ffmpeg)}（来自${ffmpegSourceLabel}${ffmpegFallback}）`)
+        : ffmpegUnknown
+          ? `未能证实 ffmpeg 是否可用（${ffmpegAttemptsText}）；可通过 --ffmpeg 指定路径，或执行 node scripts/fetch-deps.mjs 安装`
+          : `未找到 ffmpeg，抽帧与转写无法执行（${ffmpegAttemptsText}）；可通过 --ffmpeg 指定路径，或执行 node scripts/fetch-deps.mjs 安装`,
+      path: ffmpegIsBare ? ffmpeg : maskAbs(ffmpeg),
+      source: ffmpegSource,
       removable: false,
       removableWhy: ffmpegOnPath ? '来自系统 PATH，不由本插件管理' : '位于插件目录外，不从此处删除',
       size: ffmpegSize,
@@ -1899,13 +2882,22 @@ async function depRows(gpuVal, opts = {}) {
     {
       id: 'asr',
       name: 'ASR 环境',
-      ok: Boolean(asrPython) && asrProbe.ok,
+      ok: asrReady.ok,
+      ...(asrUnknown ? { state: 'unknown', missing: false } : {}),
       detail: !asrPython
-        ? '未找到 Python 环境，无字幕视频无法转写；可执行 node scripts/fetch-deps.mjs asr 安装'
-        : (asrProbe.ok ? maskAbs(asrPython)
-          : venvOnlyPip(asrPython)
-            ? 'venv 存在但只装了 pip（依赖包未装完），跑 node scripts/fetch-deps.mjs asr --force 重装即可'
-            : `Python 环境存在，但无法导入 \`faster_whisper\`：${asrProbe.why || '未知原因'}`),
+        ? (pythonPlan.asr.script.found
+          ? '未找到 Python 环境，无字幕视频无法转写；可执行 node scripts/fetch-deps.mjs asr 安装'
+          : '未找到 Python 环境且缺少 `_bili-asr.py` 脚本，无字幕视频无法转写；可执行 node scripts/fetch-deps.mjs asr 安装')
+        : (!pythonPlan.asr.script.found
+          ? `缺少 \`_bili-asr.py\` 脚本（${maskAbs(pythonPlan.asr.script.selected)}）；请从插件包 deps/_bili-asr.py 复制到依赖目录（见 README）`
+          : (asrProbe.ok ? maskAbs(asrPython)
+            : asrUnknown
+              ? `未能证实 Python 环境是否可用（导入探测${statusText(asrProbe.status)}：${asrProbe.why || '未知原因'}）；稍后刷新重试`
+              : asrReady.stage === 'python_unavailable'
+                ? `Python 环境无法执行（${asrProbe.why || statusText(asrProbe.status)}）；可执行 node scripts/fetch-deps.mjs asr --force 重装`
+                : venvOnlyPip(asrPython)
+                  ? 'venv 存在但只装了 pip（依赖包未装完），跑 node scripts/fetch-deps.mjs asr --force 重装即可'
+                  : `Python 环境存在，但无法导入 \`faster_whisper\`：${asrProbe.why || '未知原因'}`)),
       path: maskAbs(asrPython),
       removable: false,
       // P1-2（2026-10-28 全量检查）：文案原来写「在插件目录外」——错的，默认就装在 deps/.venv-asr。
@@ -1917,10 +2909,20 @@ async function depRows(gpuVal, opts = {}) {
     {
       id: 'ocr',
       name: 'OCR 环境（画面文字）',
-      ok: Boolean(ocrPython) && ocrProbe.ok,
+      ok: ocrReady.ok,
+      ...(ocrUnknown ? { state: 'unknown', missing: false } : {}),
       detail: !ocrPython
-        ? '未找到 Python 环境，画面文字无法识别；可执行 node scripts/fetch-deps.mjs ocr 安装'
-        : (ocrProbe.ok ? maskAbs(ocrPython) : `Python 环境存在，但无法导入 \`rapidocr\`：${ocrProbe.why || '未知原因'}`),
+        ? (pythonPlan.ocr.script.found
+          ? '未找到 Python 环境，画面文字无法识别；可执行 node scripts/fetch-deps.mjs ocr 安装'
+          : '未找到 Python 环境且缺少 OCR 脚本（tools/ocr.py），画面文字无法识别；可执行 node scripts/fetch-deps.mjs ocr 安装')
+        : (!pythonPlan.ocr.script.found
+          ? `缺少 OCR 脚本（${maskAbs(pythonPlan.ocr.script.selected)}），插件安装不完整；请重新安装或检查插件 tools/ 目录`
+          : (ocrProbe.ok ? maskAbs(ocrPython)
+            : ocrUnknown
+              ? `未能证实 Python 环境是否可用（导入探测${statusText(ocrProbe.status)}：${ocrProbe.why || '未知原因'}）；稍后刷新重试`
+              : ocrReady.stage === 'python_unavailable'
+                ? `Python 环境无法执行（${ocrProbe.why || statusText(ocrProbe.status)}）；可执行 node scripts/fetch-deps.mjs ocr --force 重装`
+                : `Python 环境存在，但无法导入 \`rapidocr\`：${ocrProbe.why || '未知原因'}`)),
       path: maskAbs(ocrPython),
       removable: false,
       removableWhy: '环境目录不从这里删（删了要重跑 fetch-deps 装回来）',
@@ -1942,39 +2944,20 @@ async function depRows(gpuVal, opts = {}) {
   //   ——包可能在 site-packages 里而 DLL 在别处（或反之）。removable 只认 pip 装的那份
   //   （系统装的 CUDA Toolkit 不归我们管，面板不给删）。
   const gpu = gpuVal || (await gpuStatus())
-  // 抽成 cudaLibsBytes()：probeGpu 判「没卡」时也要用同一份事实（见 nvidiaSmiCands 的注释）
+  // issue #23：状态 / 缺项计数 / 安装资格都从 lib/cuda-dep.mjs 的唯一判定投影。
   const cudaSize = cudaLibsBytes()
+  const cudaFacts = cudaRowFacts(gpu)
   rows.push({
     id: 'cuda',
     name: 'GPU 运行库（cuBLAS + cuDNN）',
-    ok: gpu.dllReady,
-    // issue #10 问题 1：没 NVIDIA 卡的机器上，这一行不是「坏」，是「不适用」。
-    //   面板据此灰显、不给下载按钮（installable:false 同时管住按钮与「缺 N 个依赖」的计数），
-    //   也不再往 detail 里塞「加载失败」这种像故障的话。
-    // unknown（有库、但找不到 nvidia-smi 证明显卡）：探出加载能力就是绿，探不出就走灰，
-    //   不报「加载失败」——那是 issue #10 问题 1 的原话，不能换台机器又犯一次。
-    na: cudaRowNa(gpu),
-    // 2026-10-31（issue #5）：文案按平台分开 —— Linux 上照 Windows 说「装上快 2-8 倍」
-    //   等于给了个不存在的手工路径（README 那段只写 PowerShell 脚本）。
-    //   「2-8 倍」也改成「约 2 倍」：同机多次测量 1.96–2.24×，
-    //   量级差一档会让复测的人直接怀疑数据。
-    detail: gpu.noCard
-      ? '不适用：本机无 NVIDIA 显卡，转写走 CPU'
-      : (gpu.unknown && !gpu.dllReady)
-      ? '未找到显卡检测工具，无法确认显卡状态；运行库已安装但未能验证加载，转写将使用 CPU'
-      : gpu.dllReady
-      ? `已就绪${gpu.deviceCount ? `（${gpu.deviceCount} 块 NVIDIA 显卡）` : ''}`
-      : (gpu.deviceCount
-        ? (isWin()
-          ? `检测到 ${gpu.deviceCount} 块 NVIDIA 显卡，但运行库未就绪；安装完成后转写速度约为当前的 2 倍`
-          : `检测到 ${gpu.deviceCount} 块 NVIDIA 卡，但运行库没装好——在 ASR 环境里装 nvidia-cublas-cu12 / nvidia-cudnn-cu12（见 README 的 Linux 装法）`)
-        : (gpu.note || '没有 NVIDIA 卡，转写走 CPU')),
-    path: gpu.dllReady ? (isWin() ? 'cublas64_12.dll' : 'libcublas.so.12') : '',
-    // 确定没有 NVIDIA 卡时不给「一键下载」按钮：装了也用不上，Linux 上那是 2.2 GB。
-    //   判据用 noCard（只有 nvidia-smi 是 ENOENT 才为真），不是 deviceCount === 0 ——
-    //   探测超时/异常时 deviceCount 也是 0，那时藏按钮会让有卡的人无从下手。
-    //   client.js 的 canDownloadRow 认这个字段（缺省 = 可下载，向后兼容）。
-    installable: !gpu.noCard,
+    ok: cudaFacts.ok,
+    state: cudaFacts.state,
+    missing: cudaFacts.missing,
+    na: cudaFacts.na,
+    detail: cudaRowDetail(gpu),
+    path: cudaFacts.ok ? (isWin() ? 'cublas64_12.dll' : 'libcublas.so.12') : '',
+    // 支持平台允许显式安装（含未知/未检出时由用户手选）；macOS 不适用，后端也会拒绝。
+    installable: cudaFacts.installable,
     // issue #10 问题 1 的副作用（2026-11-03 自审）：无卡早退之后 cudaLibs 恒为 false，
     //   于是「拔了卡但 pip 装的运行库还在」的机器上，这一行会失去「删除」按钮 ——
     //   那些文件白占 1.4 GB 还没法从面板清。cudaSize 是查目录得到的（不跑 python），
@@ -2003,6 +2986,13 @@ async function depRows(gpuVal, opts = {}) {
     estimate: '扫码登录',
   })
   attachRowFails(rows, fails)
+  // 第二阶段：每行带上最近一次安装复检结果（只读字段，不改旧字段）；没有则 null。
+  const installs = readInstallResults()
+  for (const row of rows) row.install = installs.steps[row.id] || null
+  alignRowRecords(rows)
+  // 2026-12-23 面板首批：每行带动作资格/忙碌原因与凭证残留（只读字段）。放最后，
+  //   让资格判定看到的是已对齐后的 row（ok/install/na）。
+  attachRowActions(rows, { lock: opts.lock })
   return rows
 }
 
@@ -2056,26 +3046,35 @@ function downloadConflict(target, running) {
  * @returns {string} 空串 = 没读出占用方
  */
 function lockBusyText(cur, lockPath) {
-  if (!cur || !Number.isFinite(cur.pid)) return ''
+  if (!cur) return ''
+  if (cur.state === 'pending') {
+    return `安装锁文件刚出现但内容还没写完整，可能有另一个安装进程刚启动；请稍后重试（锁文件：${lockPath}）`
+  }
+  if (cur.state === 'unreadable') {
+    return `安装锁文件存在但读不出来（${cur.code || 'UNKNOWN'}），无法确认是否被占用；请检查文件权限后重试（锁文件：${lockPath}）`
+  }
+  if (!Number.isFinite(cur.pid)) return ''
   const since = Number.isFinite(cur.startedAt) ? new Date(cur.startedAt).toLocaleString() : '未知时间'
   return `已经有一个安装进程在跑（pid=${cur.pid}，目标 ${cur.target || '?'}，开始于 ${since}）；锁文件：${lockPath}`
 }
 /**
- * 同步读一次跨进程锁：只认 live（pid 活着且没过 6 小时窗口），与 CLI 侧 lockState 同结论。
- * 锁文件根本不存在 = 没锁，静默放行；文件在但读不出合法锁体 = corrupt，按「不占用」
- * 放行，同时在 download.log 点名 corrupt，留下「为什么放行」的痕迹 —— 一个坏 JSON
- * 不该把面板永久卡死，但也不能悄悄当作什么都没发生。
+ * 同步读一次跨进程锁（文件级读数只看 lib/deps-lock.mjs 的 inspectDepsLockFile）：
+ *   - live → 返回占用锁体；
+ *   - pending（刚出现、内容还没写完整）/ unreadable（文件存在但读不了）→ 返回占用型提示，
+ *     保守拒绝操作、不删文件，避免把正在写的锁误判为坏锁后双持；
+ *   - stale（残留 / 过期）→ 不挡操作，下一次 acquireDepsLock 会清理后重抢；
+ *   - corrupt（可解析但无合法 pid，或超过宽限的坏 JSON）→ 放行，并写 download.log 留痕；
+ *     下一次下载/删除/迁移的 acquireDepsLock 会清掉它重写；
+ *   - absent → 没锁。
  */
 function downloadLockBusy() {
-  let raw
-  try { raw = readFileSync(DEPS_LOCK_FILE, 'utf8') } catch { return null }
-  let cur = null
-  try { cur = JSON.parse(raw) } catch {}
-  const v = depsLockVerdict(cur)
-  if (v.state === 'live') return cur
-  if (v.state === 'corrupt') {
+  const info = inspectDepsLockFile(DEPS_LOCK_FILE)
+  if (info.state === 'live') return info.cur
+  if (info.state === 'pending') return { state: 'pending', why: info.why, target: '', pid: null, startedAt: null }
+  if (info.state === 'unreadable') return { state: 'unreadable', code: info.code, why: info.why, target: '', pid: null, startedAt: null }
+  if (info.state === 'corrupt') {
     try {
-      appendFileSync(DOWNLOAD_LOG, `[${new Date().toISOString()}] 跨进程锁读不出来（corrupt），按不占用处理；锁文件：${DEPS_LOCK_FILE}\n`, 'utf8')
+      appendBoundedLog(DOWNLOAD_LOG, `[${new Date().toISOString()}] ${sanitizeLogLine(`跨进程锁损坏（corrupt：${info.why}），按不占用处理；锁文件：${DEPS_LOCK_FILE}`)}`)
     } catch {}
   }
   return null
@@ -2145,7 +3144,8 @@ function downloadVerdict(target, code, signal, rows, ctx = {}) {
   // 优先原样透出来（pid / 目标 / 开始时刻 / 锁路径），别让面板只看到一个数字。
   if (ctx.lockBusy) return { ok: false, note: ctx.lockBusy }
   if (signal) return { ok: false, note: `信号 ${signal}` }
-  if ((code ?? 0) !== 0) return { ok: false, note: `退出码 ${code ?? 'null'}` }
+  // 退出码为 null 且没有信号 = 子进程根本没起来（spawn 失败也发 close）；不能当成 0 放过去。
+  if (code !== 0) return { ok: false, note: `退出码 ${code ?? 'null'}` }
   // issue #12 R：退出码 0、但子进程输出一个字节都没长 —— 这不是「装到一半」也不是
   //   「产物没就绪」，是脚本根本没被执行（Electron 宿主把 execPath 当成了 app 本体）。
   //   结论里带上 shell=，让人第一眼看出解释器不对；不许再写死「宿主被关掉时下载进程
@@ -2154,14 +3154,45 @@ function downloadVerdict(target, code, signal, rows, ctx = {}) {
     return { ok: false, note: `退出码 0，但子进程没有执行脚本（解释器不对？）shell=${ctx.shell ?? '?'}；详见 deps\\download.out.log` }
   }
   const ids = DOWNLOAD_TARGET_DEPS[target] || []
+  // 第二阶段：有本次安装器逐项复检结果时，以它为准判定（PATH/env 可用不能替安装目标证明成功）。
+  // B5：只有 ffmpeg / all 用安装回执判成功；其余目标（如 cuda）仍走下面的 depRows 复核。
+  const inst = ctx.install && ctx.install.steps ? ctx.install.steps : null
+  if (inst && (target === 'ffmpeg' || target === 'all')) {
+    const present = ids.filter((id) => inst[id])
+    // B4①：退出码 0 不等于装成了——没有本次回执就无法证实，不能拿 PATH/旧副本顶上。
+    if (!present.length) {
+      return { ok: false, note: `退出码 0，但没有本次安装复检结果（未证实）：${ids.join('、')}；详见 deps\\download.out.log` }
+    }
+    const bad = present.filter((id) => {
+      const s = String(inst[id].status || '')
+      return s !== 'ok' && s !== 'skipped'
+    })
+    const missing = ids.filter((id) => !inst[id])
+    if (bad.length) {
+      const detail = bad.map((id) => `${id}（${inst[id].status === 'guide' ? '仅指引、未安装' : (inst[id].note || inst[id].status || '失败')}）`).join('、')
+      return { ok: false, note: `安装失败：${detail}${code !== 0 ? `（退出码 ${code}）` : ''}` }
+    }
+    if (missing.length) return { ok: false, note: `退出码 ${code ?? 'null'}，但没有本次安装复检结果：${missing.join('、')}` }
+    if ((code ?? 0) !== 0) return { ok: false, note: `退出码 ${code ?? 'null'}` }
+    if (ctx.emptyOutput) {
+      return { ok: false, note: `退出码 0，但子进程没有执行脚本（解释器不对？）shell=${ctx.shell ?? '?'}；详见 deps\\download.out.log` }
+    }
+    return { ok: true, note: '安装器逐项复检通过' }
+  }
   // 查不到就退一步说「退出码 0」，不谎称成功也不谎称失败——但要把原因写清楚
   if (!Array.isArray(rows)) return { ok: false, note: `退出码 0，但没能复查产物（depRows 失败）` }
   const miss = ids.filter((id) => !((rows.find((r) => r && r.id === id) || {}).ok))
   if (miss.length) {
-    // issue #10 问题 2：原来这里把原因写死成「宿主被关掉时下载进程会被连带杀掉」，
+    // issue #10 问题 2：旧版在这里把原因写死成「宿主被关掉时下载进程…」，
     //   但用户日志里那条失败是「退出码 0、时间戳对不上」，真因是探针跑在 venv 写完之前。
     //   不写死的判据：只陈述「退出码 0 但 X 仍不可用」，把已知几种可能并列，让日志读者自己判。
-    return { ok: false, note: `退出码 0，但 ${miss.join('、')} 仍不可用（可能装到一半被中断、装到了别的解释器，或包装上了但 import 仍失败；详见 deps\\download.out.log）` }
+    // B5：本次安装回执显示 ok/skipped 但当前行仍不可用 → 明确说包已写入但探测未通过。
+    const missNote = miss.map((id) => {
+      const st = inst && inst[id]
+      const instOk = st && (st.status === 'ok' || st.status === 'skipped')
+      return instOk ? `${id}（安装包已写入，但${id === 'cuda' ? '加载探测' : ''}未通过）` : id
+    }).join('、')
+    return { ok: false, note: `退出码 0，但 ${missNote} 仍不可用（可能装到一半被中断、装到了别的解释器，或包装上了但 import 仍失败；详见 deps\\download.out.log）` }
   }
   return { ok: true, note: `退出码 0，产物已复查` }
 }
@@ -2172,6 +3203,7 @@ function downloadVerdict(target, code, signal, rows, ctx = {}) {
  *  管不到 GPU 行，必须单独作废。hooks 注入是为了能真跑断言（C147），这段逻辑在事件回调里测不到。 */
 function beforeRecheck(target, hooks = {}) {
   if (target === 'cuda' && typeof hooks.resetGpu === 'function') hooks.resetGpu()
+  if ((target === 'ffmpeg' || target === 'all') && typeof hooks.resetFfmpeg === 'function') hooks.resetFfmpeg()
 }
 
 /** 一键下载：异步拉起插件自带的 fetch-deps 脚本，立刻返回日志路径（不等下载结束）。 */
@@ -2184,19 +3216,29 @@ function runDownload(target) {
   //   现在脚本有 cuda 分支，这里放行。
   const allowed = ['ffmpeg', 'ytdlp', 'asr', 'ocr', 'model', 'cuda', 'all']
   if (!allowed.includes(target)) return { started: false, why: `不支持的依赖：${target}` }
+  // issue #23：后端复核安装资格 —— 平台不适用时直接拒绝，不占用下载状态、不拉子进程。
+  if (target === 'cuda' && !cudaRuntimeSupported()) {
+    return { started: false, why: '不适用：macOS 不支持本插件的 CUDA 运行库安装途径（ASR 使用 CPU；其他依赖不受影响）' }
+  }
   // issue #10 问题 3：同一目标（或与 all 交叉）重复点击必须直接拒，不能让两个子进程同时动 venv。
   const conflict = downloadConflict(target, DOWNLOADING)
   if (conflict) return { started: false, why: conflict }
   // 跨进程：本进程的 DOWNLOADING 是空的，但磁盘上的锁可能正被另一个宿主/窗口持有。
   // 回包是 targets.map 同步发出的，等不到子进程退出，所以这里同步读一次锁，
   // 能读到占用方就直接放进 results[i].why；锁在 spawn 之后才出现的那一半竞态，
-  // 由下面 child.on('exit') 读 outLog 本次增量那路兜住（两条路共用 lockBusyText 口径）。
+  // 由下面 child.on('close') 读 outLog 本次增量那路兜住（两条路共用 lockBusyText 口径）。
   const busy = downloadLockBusy()
   if (busy) return { started: false, why: lockBusyText(busy, DEPS_LOCK_FILE) }
   DOWNLOADING.set(target, { at: Date.now(), pid: process.pid })
-  try {
-    appendFileSync(DOWNLOAD_LOG, `[${new Date().toISOString()}] 开始下载 ${target}\n`, 'utf8')
-  } catch {}
+  // 第二阶段：本次安装的起点 —— 收尾只认 at >= startedAt 且 target 匹配的逐项复检结果。
+  const startedAt = Date.now()
+  // A 批第 2 段：宿主侧下载日志单行脱敏/限长（rules all in lib/diag.mjs）。
+  const dlLog = (msg) => {
+    try {
+      appendBoundedLog(DOWNLOAD_LOG, `[${new Date().toISOString()}] ${sanitizeLogLine(msg)}`)
+    } catch {}
+  }
+  dlLog(`开始下载 ${target}`)
   // 2026-11-02（fetch-deps 合一）：脚本从「Windows 走 powershell -File .ps1 / 其它走 bash .sh」
   //   改成两个平台都用 node 跑同一份 .mjs。
   //   用 process.execPath 而不是裸 'node'：保证子进程用的是同一个解释器；用户机器上
@@ -2232,10 +3274,12 @@ function runDownload(target) {
   let outFd = null
   try { outFd = openSync(outLog, 'a') } catch {}
   let child = null
+  // stdout 和 stderr 分别持有解码器与行缓冲，避免不同流的字节或半行混接；
+  //   完整行先按共享规则脱敏/限长，再立即写入 outLog（空行保留，outLog 增量口径不变）。
   try {
     child = runSpawn(cmd, args, {
       windowsHide: true,
-      stdio: outFd === null ? 'ignore' : ['ignore', outFd, outFd],
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached,
       // G-04：显式透传环境变量——DSH 的 .env 代理机制（HTTP_PROXY/HTTPS_PROXY）靠子进程继承，
       //   不能指望 spawn 默认行为在以后被改掉。
@@ -2245,18 +3289,23 @@ function runDownload(target) {
   } catch (e) {
     if (outFd !== null) try { closeSync(outFd) } catch {}
     DOWNLOADING.delete(target)
+    try { invalidateDepsProbeCaches() } catch {}
     return { started: false, why: String(e?.message ?? e) }
   }
-  try {
-    appendFileSync(
-      DOWNLOAD_LOG,
-      // issue #12 Q：这次定位成本几乎全花在「看不出 shell= 这个值有问题」上，
-      //   所以把「解释器到底是谁」一起写进日志，三个字段缺一不可（C142 探针盯着）。
-      `[${new Date().toISOString()}] ${target} 进程已拉起：pid=${child.pid ?? '?'} detached=${detached} ` +
-        `shell=${cmd} electron=${isElectron} runAsNode=${runAsNode === '1'}\n`,
-      'utf8',
-    )
-  } catch {}
+  dlLog(`${target} 进程已拉起：pid=${child.pid ?? '?'} detached=${detached} ` +
+    `shell=${cmd} electron=${isElectron} runAsNode=${runAsNode === '1'}`)
+  // A 批第 3 轮：使用共享流式原语 createStreamLineSanitizer；每路独立 decoder/行缓冲。
+  const outStreams = []
+  for (const stream of [child.stdout, child.stderr]) {
+    if (!stream) continue
+    const lines = createStreamLineSanitizer((safe) => {
+      try {
+        if (outFd !== null) writeSync(outFd, safe + '\n')
+      } catch {}
+    })
+    outStreams.push(lines)
+    stream.on('data', (chunk) => lines.push(chunk))
+  }
   // 子进程拿的是自己那份句柄（Windows 继承 / POSIX fork），父进程这份等它退出/报错后再关
   let outClosed = false
   const closeOut = () => {
@@ -2269,9 +3318,8 @@ function runDownload(target) {
   }
   // 非 detached 的子进程同样会异步报 spawn 失败（ENOENT/EACCES），必须接 error，否则带崩宿主
   child.on('error', (e) => {
-    try {
-      appendFileSync(DOWNLOAD_LOG, `[${new Date().toISOString()}] 启动失败 ${target}：${e?.message ?? e}\n`, 'utf8')
-    } catch {}
+    dlLog(`启动失败 ${target}：${e?.message ?? e}`)
+    try { invalidateDepsProbeCaches() } catch {}
     closeOut()
   })
   // A-下载黑洞（后半）：记退出码。以前脚本崩在 pip install / 模型下载中途，
@@ -2279,7 +3327,10 @@ function runDownload(target) {
   // E1-01（2026-10-30，P0）：退出码 0 不再直接写「成功」——先回查产物（depRows 会真跑
   //   resolveFfmpeg、在 venv 里真 import 一次）。异步，所以写完日志再 closeOut。
   //   失败路径不复查（省几秒），只有退出码 0 才值得问一句「东西真装上了吗」。
-  child.on('exit', (code, signal) => {
+  child.on('close', (code, signal) => {
+    // 收尾：先把各流的解码器尾字节冲掉，再各自把管道里最后一行没有换行的输出
+    //   也脱敏落盘，然后判空/判锁/落失败现场。
+    for (const lines of outStreams) lines.end()
     // issue #12：退出码 0 但 outLog 一个字节没长 → 脚本根本没跑起来。现场必须传进
     //   downloadVerdict，否则 R 分支永远走不到（C32 盯着 verdictCtx 这条链）。
     let emptyOutput = false
@@ -2302,36 +3353,43 @@ function runDownload(target) {
       } catch {}
     }
     const verdictCtx = { emptyOutput, shell: cmd, lockBusy }
+    // 第二阶段：安装一结束（成功、失败、信号）就让所有依赖探测缓存失效，含在飞旧探测；
+    //   否则 300s/5min 的旧正负缓存会盖住本次刚装好的结果。
+    try { invalidateDepsProbeCaches() } catch {}
+    const installStore = readInstallResults()
+    const installSteps = installStepsForRun(installStore, target, startedAt)
+    const hasInstallSteps = Object.keys(installSteps).length > 0
+    const runVerdictCtx = { ...verdictCtx, install: { steps: installSteps, target } }
     const finish = (rows) => {
       let v = { ok: false, note: '' }
       try {
-        v = downloadVerdict(target, code, signal, rows, verdictCtx)
-        appendFileSync(
-          DOWNLOAD_LOG,
-          `[${new Date().toISOString()}] ${target} 结束，${v.note}${v.ok ? '（成功）' : '（失败）'}（详细输出见 deps\\download.out.log）\n`,
-          'utf8',
-        )
+        v = downloadVerdict(target, code, signal, rows, runVerdictCtx)
+        dlLog(`${target} 结束，${v.note}${v.ok ? '（成功）' : '（失败）'}（详细输出见 deps\\download.out.log）`)
       } catch {}
-      // 0.4.15 T3：失败原因透面板 —— 本次 outLog 末几行落盘，下一次 /status 的 deps 行带上它；
-      //   成功则清掉上一次的失败现场，免得面板成功后仍挂着旧 traceback。
-      setDownloadFail(target, outText, v.note, v.ok)
+      // 0.4.15 T3 + 第二阶段：失败记录按本次安装复检结果逐项归因 ——
+      //   PATH/env 可用不能替安装目标证明成功；all 部分失败只标实际失败项；成功清对应项。
+      try { persistInstallFails(target, outText, v, installSteps) } catch {}
       closeOut()
     }
-    if ((code ?? 0) !== 0 || signal) { finish(null); return }
+    if (code !== 0 || signal) {
+      // 有逐项结果（例如 all 部分失败、或退出码非 0 但已写出各步结论）→ 按结果归因；
+      //   没有逐项结果（锁占用、spawn 失败、被杀早退）→ 只写目标级失败、不动子项旧记录。
+      finish(null); return
+    }
     // 先作废「装完就过期」的缓存，再复查：cuda 走 GPU 缓存，asr/ocr 走 import 探针缓存
-    beforeRecheck(target, { resetGpu: resetGpuCache })
+    beforeRecheck(target, { resetGpu: resetGpuCache, resetFfmpeg: invalidateFfmpegPolicy })
     depRows()
       .then((rows) => {
-        const v = downloadVerdict(target, code, signal, rows, verdictCtx)
+        const v = downloadVerdict(target, code, signal, rows, runVerdictCtx)
         if (v.ok) return finish(rows)
         // issue #10 问题 2：判失败先清掉目标 venv 的 import 探针缓存，再复查一次。
         //   探针可能在 venv 写完之前就跑过（用户日志：21:18:31 复查、python.exe mtime 21:19:50），
         //   那条 false 会被缓存挡住真正的重探。
+        //   第二阶段：安装器已给出逐项复检结论时，成败以它为准，不再用 import 探针重探翻案。
+        if (hasInstallSteps) return finish(rows)
         const dropped = dropImportCacheUnder(importCache, pysForTarget(target))
         if (!dropped) return finish(rows)
-        try {
-          appendFileSync(DOWNLOAD_LOG, `[${new Date().toISOString()}] ${target} 复查失败，已清 ${dropped} 条探针缓存后重探\n`, 'utf8')
-        } catch {}
+        dlLog(`${target} 复查失败，已清 ${dropped} 条探针缓存后重探`)
         return depRows().then(finish).catch(() => finish(rows))
       })
       .catch(() => finish(null))
@@ -2340,72 +3398,253 @@ function runDownload(target) {
   return { started: true, log: DOWNLOAD_LOG, outLog }
 }
 
-/**
- * 删除插件 deps\ 里的依赖。
- * 只认这三个：yt-dlp、模型目录、登录凭证；ffmpeg / ASR / OCR 在插件目录外，一律跳过。
- */
-function deleteDeps(targets) {
-  const map = {
-    ytdlp: join(DEPS, isWin() ? 'yt-dlp.exe' : 'yt-dlp'),
-    model: join(DEPS, '.hf-home'),
+/** 删 yt-dlp：只 unlink 插件依赖目录里那一个文件/链接；目录保留并说明，绝不递归删。 */
+function deleteOneYtdlp() {
+  const p = join(DEPS, isWin() ? 'yt-dlp.exe' : 'yt-dlp')
+  const loc = (state, existed, why = '') => ({ id: 'ytdlp-bin', label: '插件依赖目录里的 yt-dlp', managed: true, existedBefore: existed, state, why, path: sanitizeDiagText(p) })
+  let st
+  try {
+    st = lstatSync(p)
+  } catch (e) {
+    if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') return makeDeleteResult('ytdlp', 'skipped', '本来就不存在', [loc('absent', false)])
+    const why = sanitizeWhy(`无法检查 yt-dlp 路径（${e?.code || e?.name || 'UNKNOWN'}）`, 300)
+    return makeDeleteResult('ytdlp', 'failed', why, [loc('failed', true, why)], [{ id: 'ytdlp-bin', label: '插件依赖目录里的 yt-dlp', managed: true, path: sanitizeDiagText(p), why }])
   }
-  const deleted = []
-  const skipped = []
-  for (const t of targets) {
-    if (t === 'credential') {
-      // 凭证可能在新共享位置或旧 deps 位置，两个都删才算真删掉
-      let anyDeleted = false
-      for (const p of [SHARED_CRED, LEGACY_CRED]) {
-        try {
-          if (!existsSync(p)) continue
-          rmSync(p, { recursive: true, force: true })
-          anyDeleted = true
-        } catch (e) {
-          skipped.push({ id: t, why: String(e?.message || e) })
-        }
+  if (!st.isFile() && !st.isSymbolicLink()) {
+    const why = 'yt-dlp 路径不是可删除的普通文件或链接（目录保留未动）'
+    return makeDeleteResult('ytdlp', 'skipped', why, [loc('kept', true, why)])
+  }
+  try {
+    unlinkSync(p)
+    try {
+      lstatSync(p)
+      const why = '删除后文件仍然存在'
+      return makeDeleteResult('ytdlp', 'failed', why, [loc('failed', true, why)], [{ id: 'ytdlp-bin', label: '插件依赖目录里的 yt-dlp', managed: true, path: sanitizeDiagText(p), why }])
+    } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+        const why = sanitizeWhy(`删除后无法确认 yt-dlp 状态（${e?.code || e?.name || 'UNKNOWN'}）`, 300)
+        return makeDeleteResult('ytdlp', 'failed', why, [loc('failed', true, why)], [{ id: 'ytdlp-bin', label: '插件依赖目录里的 yt-dlp', managed: true, path: sanitizeDiagText(p), why }])
       }
-      if (anyDeleted) deleted.push(t)
-      else skipped.push({ id: t, why: '本来就不存在' })
+    }
+    return makeDeleteResult('ytdlp', 'deleted', '', [loc('deleted', true)])
+  } catch (e) {
+    const why = sanitizeWhy(String(e?.message || e), 300)
+    return makeDeleteResult('ytdlp', 'failed', why, [loc('failed', true, why)], [{ id: 'ytdlp-bin', label: '插件依赖目录里的 yt-dlp', managed: true, path: sanitizeDiagText(p), why }])
+  }
+}
+
+/**
+ * 删模型（K1 D-O33/D-O34/G02-F04）：只删 installHome 下 hub/models--Systran--faster-whisper-small。
+ * 混在受管目录/仓库外的文件不动并进 kept；其它候选位置只读报告、不删。
+ * 判据在 lib/model-delete.mjs（不收这里重写链接/realpath 判定）。
+ */
+function deleteOneModel() {
+  const model = pyEnv().model
+  const installHome = model.installHome
+  const p = managedModelRepoPath(installHome)
+  const copies = otherModelCopies(model.homes, installHome)
+  const otherRemaining = copies.map((c) => ({ id: 'other-home', label: '其它候选模型位置', managed: false, path: sanitizeDiagText(c.path), why: '不在受管安装目录内，本次不删除' }))
+  const foldKept = (items) => {
+    const list = Array.isArray(items) ? items : []
+    const out = list.slice(0, 20).map((k) => ({
+      id: 'kept-entry',
+      label: k.kind === 'dir' ? '受管目录内保留未动的目录' : '受管目录内保留未动的条目',
+      managed: false,
+      path: sanitizeDiagText(k.path),
+      why: '不属于受管模型仓库（混放/容器/锁残留），保留未动',
+    }))
+    if (list.length > 20) out.push({ id: 'kept-more', label: `另外 ${list.length - 20} 项保留未动`, managed: false, path: '', why: '仅列前 20 项' })
+    return out
+  }
+  const attachKept = (r, kept) => {
+    if (kept.length) r.kept = kept
+    return r
+  }
+  const loc = (state, existed, why = '', label = '受管模型仓库') => ({ id: 'model-home', label, managed: true, existedBefore: existed, state, why, path: sanitizeDiagText(p) })
+  const ownRemaining = (why) => ({ id: 'model-home', label: '受管模型仓库', managed: true, path: sanitizeDiagText(p), why: sanitizeWhy(why, 300) })
+  const info = inspectManagedModel(installHome)
+  if (info.state !== 'managed') {
+    let rawKept = []
+    try { rawKept = listKeptModelEntries(installHome) } catch {}
+    const kept = foldKept(rawKept)
+    if (info.state === 'absent') {
+      const why = otherRemaining.length ? '受管模型仓库本来就不存在，但其它候选位置仍有模型文件' : '受管模型仓库本来就不存在'
+      return attachKept(makeDeleteResult('model', 'skipped', why, [loc('absent', false)], otherRemaining), kept)
+    }
+    const why = `受管模型仓库未删除：${info.why || info.state}`
+    return attachKept(makeDeleteResult('model', 'skipped', sanitizeWhy(why, 300), [loc('kept', true, sanitizeWhy(info.why || '', 300))], otherRemaining), kept)
+  }
+  try {
+    const outcome = removeManagedModel(installHome)
+    const kept = foldKept(outcome.kept)
+    if (!outcome.removed) {
+      const skip = outcome.state === 'protected' || outcome.state === 'not-dir'
+      const rawWhy = outcome.why || '受管模型仓库未能删除'
+      const why = sanitizeWhy(`受管模型仓库未删除：${rawWhy}`, 300)
+      const locs = [loc(skip ? 'kept' : 'failed', true, skip ? sanitizeWhy(rawWhy, 300) : why)]
+      const rem = skip ? otherRemaining : [ownRemaining(rawWhy), ...otherRemaining]
+      return attachKept(makeDeleteResult('model', skip ? 'skipped' : 'failed', why, locs, rem), kept)
+    }
+    if (otherRemaining.length) {
+      const why = outcome.completeBefore === false
+        ? '受管模型仓库已删除（原本不完整），但其它候选位置仍有模型文件'
+        : '受管模型仓库已删除，但其它候选位置仍有模型文件'
+      return attachKept(makeDeleteResult('model', 'partial', why, [loc('deleted', true)], otherRemaining), kept)
+    }
+    const why = outcome.completeBefore === false ? '受管模型仓库已删除（原本不完整）' : ''
+    return attachKept(makeDeleteResult('model', 'deleted', why, [loc('deleted', true)]), kept)
+  } catch (e) {
+    const why = sanitizeWhy(String(e?.message || e), 300)
+    return makeDeleteResult('model', 'failed', why, [loc('failed', true, why)], [ownRemaining(why), ...otherRemaining])
+  }
+}
+
+/**
+ * 删登录凭证：共享位置与旧依赖目录位置逐个看、逐个删、删后回读。
+ * 两处都不存在 → skipped；删了一处另一处失败 → partial + remaining；全删掉才是 deleted。
+ */
+function deleteOneCredential() {
+  const spots = [
+    { id: 'shared', label: '共享位置', path: SHARED_CRED },
+    { id: 'legacy', label: '旧依赖目录位置', path: LEGACY_CRED },
+  ]
+  const locations = []
+  const remaining = []
+  let anyDeleted = false
+  let anyFailed = false
+  for (const s of spots) {
+    let st
+    try {
+      st = lstatSync(s.path)
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ENOTDIR') {
+        locations.push({ id: s.id, label: s.label, managed: true, existedBefore: false, path: sanitizeDiagText(s.path), state: 'absent', why: '' })
+        continue
+      }
+      anyFailed = true
+      const why = sanitizeWhy(`无法检查凭证位置（${e?.code || e?.name || 'UNKNOWN'}）`, 300)
+      locations.push({ id: s.id, label: s.label, managed: true, existedBefore: true, path: sanitizeDiagText(s.path), state: 'failed', why })
+      remaining.push({ id: s.id, label: s.label, managed: true, path: sanitizeDiagText(s.path), why })
       continue
     }
-    if (t === 'cuda') {
-      // 必须走 pip uninstall——只删目录会留下 *.dist-info，
-      //   重装时 pip 报「已安装」但文件没了。失败把 stderr 放进 skipped。
-      const py = venvAsr().find((p) => existsSync(p)) || ''
-      if (!py) { skipped.push({ id: t, why: 'ASR 环境还没装，没有 GPU 运行库可删' }); continue }
-      try {
-        runExecFileSync(py, ['-m', 'pip', 'uninstall', '-y', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12', 'nvidia-cuda-nvrtc-cu12'], {
-          timeout: 120000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-        })
-        deleted.push(t)
-        resetGpuCache() // 清探测缓存，面板下一次轮询就能看到「已删」
-      } catch (e) {
-        skipped.push({ id: t, why: String(e?.stderr || e?.message || e).slice(-300) })
-      }
-      continue
-    }
-    const p = map[t]
-    if (!p) {
-      skipped.push({ id: t, why: '不在插件目录内，不能从这里删' })
+    const base = { id: s.id, label: s.label, managed: true, existedBefore: true, path: sanitizeDiagText(s.path) }
+    if (st.isDirectory() && !st.isSymbolicLink()) {
+      anyFailed = true
+      const why = '凭证路径是目录，保留未动（不递归删）'
+      locations.push({ ...base, state: 'kept', why })
+      remaining.push({ id: s.id, label: s.label, managed: true, path: sanitizeDiagText(s.path), why })
       continue
     }
     try {
-      if (!existsSync(p)) {
-        skipped.push({ id: t, why: '本来就不存在' })
-        continue
+      // 只 unlink 这份文件/链接本身；不递归删目录、不跟随链接。
+      unlinkSync(s.path)
+      try {
+        lstatSync(s.path)
+        anyFailed = true
+        const why = '删除后文件仍然存在'
+        locations.push({ ...base, state: 'failed', why })
+        remaining.push({ id: s.id, label: s.label, managed: true, path: sanitizeDiagText(s.path), why })
+      } catch (e) {
+        if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+          anyFailed = true
+          const why = sanitizeWhy(`删除后无法确认凭证状态（${e?.code || e?.name || 'UNKNOWN'}）`, 300)
+          locations.push({ ...base, state: 'failed', why })
+          remaining.push({ id: s.id, label: s.label, managed: true, path: sanitizeDiagText(s.path), why })
+        } else {
+          anyDeleted = true
+          locations.push({ ...base, state: 'deleted', why: '' })
+        }
       }
-      rmSync(p, { recursive: true, force: true })
-      deleted.push(t)
     } catch (e) {
-      skipped.push({ id: t, why: String(e?.message || e) })
+      anyFailed = true
+      const why = sanitizeWhy(String(e?.message || e), 300)
+      locations.push({ ...base, state: 'failed', why })
+      remaining.push({ id: s.id, label: s.label, managed: true, path: sanitizeDiagText(s.path), why })
     }
   }
-  return { deleted, skipped }
+  if (!anyDeleted && !anyFailed) return makeDeleteResult('credential', 'skipped', '两处凭证均不存在，没有可清除的残留', locations)
+  if (anyDeleted && !anyFailed) return makeDeleteResult('credential', 'deleted', '', locations)
+  if (anyDeleted && anyFailed) return makeDeleteResult('credential', 'partial', '部分位置未能删除', locations, remaining)
+  const firstFail = locations.find((l) => l.state === 'failed')
+  return makeDeleteResult('credential', 'failed', firstFail?.why || '删除失败', locations, remaining)
+}
+
+/**
+ * 删 GPU 运行库：必须走 pip uninstall——只删目录会留下 *.dist-info，
+ * 重装时 pip 报「已安装」但文件没了。pip 返回后再回读 site-packages/nvidia：
+ * 退出码 0 不等于清空。失败把脱敏后的 stderr 放 why。
+ */
+function deleteOneCuda() {
+  const label = 'ASR 环境中的 GPU 运行库'
+  const loc = (state, existed, why = '') => ({ id: 'nvidia-libs', label, managed: true, existedBefore: existed, state, why, path: '' })
+  const rem = (why) => ({ id: 'nvidia-libs', label, managed: true, path: '', why })
+  const py = venvAsr().find((p) => existsSync(p)) || ''
+  if (cudaLibsBytes() <= 0) return makeDeleteResult('cuda', 'skipped', '还没装（或装在系统里，不归插件管），没什么可删的', [loc('absent', false)])
+  if (!py) {
+    const why = 'ASR 环境找不到，无法卸载 GPU 运行库'
+    return makeDeleteResult('cuda', 'skipped', why, [loc('failed', true, why)], [rem(why)])
+  }
+  try {
+    runExecFileSync(py, ['-m', 'pip', 'uninstall', '-y', 'nvidia-cublas-cu12', 'nvidia-cudnn-cu12', 'nvidia-cuda-nvrtc-cu12'], {
+      timeout: 120000, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (e) {
+    try { resetGpuCache() } catch {}
+    const why = sanitizeWhy(String(e?.stderr || e?.message || e), 300)
+    const still = cudaLibsBytes() > 0
+    return makeDeleteResult('cuda', 'failed', why, [loc('failed', true, why)], still ? [rem(why)] : [])
+  }
+  try { resetGpuCache() } catch {} // 清探测缓存，面板下一次轮询就能看到结果
+  if (cudaLibsBytes() > 0) {
+    const why = 'pip 卸载已返回，但 site-packages 下仍有 nvidia 运行库残留'
+    return makeDeleteResult('cuda', 'failed', why, [loc('failed', true, why)], [rem(why)])
+  }
+  return makeDeleteResult('cuda', 'deleted', '', [loc('deleted', true)])
+}
+
+/**
+ * 删除插件 deps 里的依赖（yt-dlp、模型目录、GPU 运行库、登录凭证）。
+ * 2026-12-23 面板首批：返回逐目标 results（每项带 status/locations/remaining）与汇总
+ *   { status, deleted, skipped }；只执行、不判「凭证确认值」——那条闸在 /delete 路由。
+ * 迁移占用（进程内或锁 target=deps-migration）时所有目标都跳过；普通下载占用只跳过
+ *   依赖类目标（yt-dlp/model/cuda）——凭证不经过 fetch-deps，不受普通下载阻塞。
+ * 会改依赖目录的操作在整段执行期间持跨进程依赖锁（target=deps-delete），finally 必释放。
+ */
+function deleteDeps(targets) {
+  const results = []
+  const lockNow = downloadLockBusy()
+  const depsIds = new Set(['ytdlp', 'model', 'cuda'])
+  const busy = new Map()
+  for (const t of targets) {
+    const why = deleteBusyWhy(t, { lock: lockNow })
+    if (why) busy.set(t, why)
+  }
+  let lock = null
+  try {
+    const needLock = targets.some((t) => depsIds.has(t) && !busy.has(t))
+    if (needLock) lock = acquireDepsLock(DEPS, 'deps-delete')
+    for (const t of targets) {
+      if (busy.has(t)) { results.push(makeDeleteResult(t, 'skipped', sanitizeWhy(busy.get(t), 300))); continue }
+      if (depsIds.has(t) && !lock) { results.push(makeDeleteResult(t, 'skipped', '另一个依赖操作正占用依赖锁，等它结束再删')); continue }
+      if (t === 'ytdlp') results.push(deleteOneYtdlp())
+      else if (t === 'model') results.push(deleteOneModel())
+      else if (t === 'cuda') results.push(deleteOneCuda())
+      else if (t === 'credential') results.push(deleteOneCredential())
+      else results.push(makeDeleteResult(t, 'skipped', deleteGate({ id: t }, false, '').why))
+    }
+  } finally {
+    if (lock) { try { releaseDepsLock(lock) } catch {} }
+  }
+  // 第二阶段：真的删掉了东西就整组作废依赖探测缓存，含在飞旧探测。
+  if (results.some((r) => r.status === 'deleted' || r.status === 'partial')) { try { invalidateDepsProbeCaches() } catch {} }
+  return { results, ...summarizeDeleteResults(results) }
 }
 
 function sendJson(res, code, obj) {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
-  res.end(JSON.stringify(obj))
+  // A 批第 2 段：失败响应的 why 字段统一脱敏/限长；成功响应的数据字段保持原样。
+  const out = obj && typeof obj === 'object' && obj.ok === false ? sanitizeWhyFields(obj) : obj
+  res.end(JSON.stringify(out))
 }
 
 /** 写端点的同源闸：Host 必须是回环（挡 DNS rebinding），Origin 主机名须等于 Host，sec-fetch-site 只认 same-origin/none。 */
@@ -2429,6 +3668,13 @@ function sameOriginBlocked(req) {
   const peer = String(req.socket?.remoteAddress || '')
   if (peer && !/^(::1|::ffff:127\.|127\.)/.test(peer)) {
     return `非本机请求被拒绝（对端地址 ${peer} 不是回环）`
+  }
+  // K3 A07-F01（2026-12-24）：真实宿主 dsh-host-webserver 把 http.createServer 的原生 IncomingMessage 直传路由，
+  // TCP 连接必有 socket.remoteAddress。缺对端无法确认是不是本机，写请求一律 fail-closed；GET/HEAD 只读仍交给 Host 等判据。
+  // 缺 Origin 不一概拒（见下方 issue #2 P1-1：桌面壳同源 fetch 不带 Origin），两种情形分开验。
+  {
+    const m = String(req.method || 'GET').toUpperCase()
+    if (!peer && m !== 'GET' && m !== 'HEAD') return '无法确认对端地址（缺少 socket.remoteAddress），写请求已拒绝'
   }
   const host = hostNameOf(req.headers?.host)
   // DNS rebinding：攻击者把自己的域名解析到 127.0.0.1，Origin 与 Host 就都是他自己的域名，
@@ -2467,116 +3713,171 @@ function sameOriginBlocked(req) {
 }
 
 /**
- * 读 POST 的小 JSON body；读不到就返回 {}，端点自己决定默认值。
+ * 读 POST 的小 JSON body（64 KB 字节上限），返回 plain object。
  *
- * 2026-11-01（P0）：64 KB 闸原来是 `req.destroy()` 了事，两个后果都是真测出来的
- *   （`tools/fixtures/readbody-probe.mjs`，真 server + 真 70 KB POST）：
- *     ① `IncomingMessage.destroy()` 不带 error 参数时**不 emit 'error'**，'end' 也不会来
- *        → 这个 Promise 永远 pending，闭包里那份 `raw` 跟着一起泄漏（每个超限请求一份）；
- *     ② socket 被销毁 → 200 写不回去，客户端拿到的是 ECONNRESET / socket hang up，
- *        面板上表现为一个**英文网络错误**，没有任何人话提示。
- *   现在改成「超过闸就丢掉后续分片、不再攒」，让 'end' 正常来、Promise 正常落地：
- *   内存有界（最多 64 KB 一份且随即清空）、socket 不毁、端点照常按 {} 处理。
- *
- *   没有顺手改成「回 413」：那要在每个端点各写一遍响应，超出这条函数的职责；
- *   而且 `resolve({})` 与「body 不是合法 JSON」走同一条既有路径，端点不用改。
- *   代价：超限的写入会被当成空 body 处理（保存类端点会写默认值），但这类请求
- *   在面板里只可能来自异常客户端——保留注释在此，别当成「没这回事」。
+ * 状态通过不可枚举 Symbol.for('bili-watch.bodyState') 携带，由 readBodyOrReply 决定回包：
+ *   empty（空体/空白）→ {}；ok → 解析后的对象；
+ *   too-large → 413；bad-json / bad-shape / incomplete → 400（详见 readBodyOrReply）。
+ * 超 65536 字节的当刻立即结算，不等 end，不 destroy socket（C118 防挂死契约）；
+ * 超限与坏 JSON 绝不会被保存类端点当成 {} 写默认值（K3 A07-F04）。
+ * 函数内只用全局标识符，保持 C118 用 new Function 逐字抠出独立运行可测。
  */
 function readJsonBody(req) {
+  // K3 A07-F04（2026-12-24）：结果值保持可 JSON 序列化的 plain object（C118 契约与路由 `{}` 用法不变），
+  // 用不可枚举的 Symbol 标记区分空体/正常/超限/坏JSON/非对象JSON/截断或中断，由 readBodyOrReply 决定是否回 400/413。
+  // 函数内只用全局（Promise/Buffer/JSON/Object/Symbol），保证 C118 用 new Function 逐字抠函数可独立运行。
   return new Promise((resolve) => {
-    let raw = ''
+    let settled = false
     let tooBig = false
+    let size = 0
+    let chunks = []
+    const finish = (obj, state) => {
+      if (settled) return
+      settled = true
+      try { Object.defineProperty(obj, Symbol.for('bili-watch.bodyState'), { value: state, enumerable: false }) } catch {}
+      resolve(obj)
+    }
+    // 上游已把流读完（例如测试把 Readable 先 pipe 过）：立即按空体结算，防永久挂起
+    if (req && req.readableEnded === true) return finish({}, 'empty')
     req.on('data', (d) => {
-      if (tooBig) return
-      raw += d
-      if (raw.length > 65536) { tooBig = true; raw = '' }
+      if (settled || tooBig) return
+      const buf = Buffer.isBuffer(d) ? d : Buffer.from(d)
+      size += buf.length
+      if (size > 65536) { tooBig = true; chunks = []; size = 0; return finish({}, 'too-large') }
+      chunks.push(buf)
     })
     req.on('end', () => {
-      if (tooBig) return resolve({})
-      try {
-        resolve(JSON.parse(raw))
-      } catch {
-        resolve({})
-      }
+      if (settled) return
+      if (tooBig) return finish({}, 'too-large')
+      if (req.complete === false) return finish({}, 'incomplete')
+      const text = Buffer.concat(chunks).toString('utf8').trim()
+      if (!text) return finish({}, 'empty')
+      let parsed
+      try { parsed = JSON.parse(text) } catch { return finish({}, 'bad-json') }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return finish({}, 'bad-shape')
+      finish(parsed, 'ok')
     })
-    req.on('error', () => resolve({}))
+    req.on('aborted', () => finish({}, 'incomplete'))
+    req.on('error', () => finish({}, 'incomplete'))
+    req.on('close', () => {
+      if (settled) return
+      // 'end' 在真实 Node IncomingMessage 上先于 'close' 触发；走到这里说明流没正常收尾就关了
+      finish({}, 'incomplete')
+    })
   })
 }
+/**
+ * 保存/执行类端点统一读取入口：坏 JSON / 非对象 JSON / 超 64 KB / 截断或连接中断一律在写入前回 4xx 并返回 null，
+ * 不再静默按 `{}` 继续执行（以前超限/坏 JSON 会被当空对象写默认值）。
+ * 合法空体与 `{}` 返回 {}（各端点自行决定省略默认值或要求必填内容）。
+ */
+async function readBodyOrReply(req, res) {
+  const body = await readJsonBody(req)
+  const state = body && body[Symbol.for('bili-watch.bodyState')]
+  if (!state || state === 'ok' || state === 'empty') return body || {}
+  const status = state === 'too-large' ? 413 : 400
+  const why = state === 'too-large'
+    ? '请求体超过 64 KB 上限，未执行任何写入或操作'
+    : state === 'bad-json'
+      ? '请求体不是有效的 JSON，未执行任何写入或操作'
+      : state === 'bad-shape'
+        ? '请求体必须是 JSON 对象，未执行任何写入或操作'
+        : '请求体未完整送达或连接中断，未执行任何写入或操作'
+  if (!res.writableEnded && !res.destroyed) sendJson(res, status, { ok: false, why, code: state })
+  return null
+}
 
-/** 把 "text BV1xx --cred path --step 2" 拆成 { command, bv, extra }。 */
+/**
+ * 把 "text BV1xx --cred path --step 2" 拆成斜杠层要用的结构（1544 起由 SLASH_FLAGS 驱动）。
+ *
+ * `opts` 是**一次解析的结果**：子进程 argv（extra）和宿主自己的截断（full / head）都从它取，
+ * 不再各拿原始字符串再猜一遍。
+ *
+ * 三条原来会出错的口径：
+ *   · `--x=值` 的值不再塞回 tokens —— 原来 `--fresh=0` 把 `0` 顶成 BV（真 BV 退成第二个位置参数），
+ *     `--fresh=false` 回退成「开关开启 + 多一个没人读的位置参数」；
+ *   · 布尔值走 boolValueOf（与 CLI 的 flagFromArgv 同一份 FALSY 表）：`=false/=0/=off/=空` 是关；
+ *   · 带值选项后面紧跟另一个 `--flag`、或已经到结尾时记 missingValues，
+ *     不再把下一个选项吞成值（原来 `--step --fresh` 会把 `--fresh` 当成 step 的值）。
+ */
 function parseCommandLine(raw) {
-  const tokens = String(raw ?? '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-  const command = tokens.shift()
+  const tokens = String(raw ?? '').trim().split(/\s+/).filter(Boolean)
+  const command = tokens.shift() || ''
   const positionals = []
   const extra = []
+  const opts = Object.create(null)
+  const equalsValues = new Set()
   const unknownFlags = []
-  let step = ''
-  let cred = ''
+  const missingValues = []
   let badOut = false
   while (tokens.length) {
-    let t = tokens.shift()
-    // T15-4：支持 --option=value（原来整串被当位置参数静默吞掉）
-    if (t.startsWith('--') && t.includes('=')) {
-      const eq = t.indexOf('=')
-      tokens.unshift(t.slice(eq + 1))
-      t = t.slice(0, eq)
-    }
-    if (t === '--step' && tokens.length) {
-      step = tokens.shift()
-      extra.push('--step', step)
-    } else if (t === '--p' && tokens.length) {
-      extra.push('--p', tokens.shift())
-    } else if (t === '--cred' && tokens.length) {
-      cred = tokens.shift()
-      extra.push('--cred', cred)
-    } else if (t === '--days' && tokens.length) {
-      extra.push('--days', tokens.shift())
-    } else if (t === '--limit' && tokens.length) {
-      extra.push('--limit', tokens.shift())
-    } else if (t === '--order' && tokens.length) {
-      extra.push('--order', tokens.shift())
-    } else if (t === '--grid' && tokens.length) {
-      extra.push('--grid', tokens.shift())
-    } else if (t === '--out' && tokens.length) {
-      const out = tokens.shift()
-      // 斜杠命令层与工具层同一口径：只允许工作区内的相对路径
-      if (/^([/\\]|[A-Za-z]:|~)|\.\./.test(out)) badOut = true
-      else extra.push('--out', out)
-    } else if (t === '--ffmpeg' && tokens.length) {
-      extra.push('--ffmpeg', tokens.shift())
-    } else if (t === '--head' && tokens.length) {
-      extra.push('--head', tokens.shift())
-    } else if (t === '--at' && tokens.length) {
-      // 2026-10-31 P1：这张 if-else 链才是「收不收」的唯一判据（KNOWN_FLAGS 只喂提示）。
-      //   --at 是 0.3.9 新增（frames 精确定点），漏在这儿 → /bili frames --at 750 直接被拒执行。
-      extra.push('--at', tokens.shift())
-    } else if (t === '--asr-max' && tokens.length) {
-      // 老洞：10-28 补进了 KNOWN_FLAGS，提示不报了，但这里仍然拒执行（当时注释写反了）
-      extra.push('--asr-max', tokens.shift())
-    } else if (t === '--key' && tokens.length) {
-      // login --poll --key <code> 扫码轮询要用；表里有、这里没有 → 扫码登录在斜杠层走不通
-      extra.push('--key', tokens.shift())
-    } else if (t === '--no-time') {
-      extra.push(t)
-    } else if (t === '--full' || t === '--verify') {
-      extra.push(t)
-    } else if (t === '--format' && tokens.length) {
-      extra.push('--format', tokens.shift())
-    } else if (t === '--fresh' || t === '--ocr' || t === '--poll' || t === '--check' || t === '--fast' || t === '--scene' || t === '--mark-seen') {
-      extra.push(t)
-    } else if (t.startsWith('--')) {
-      // 2026-10-26：未知 flag 不再静默吞，收集后给拼写提示（与终端 look.mjs 对齐）
-      unknownFlags.push(t)
-    } else {
+    const t = tokens.shift()
+    if (!t.startsWith('--')) {
       // 非选项 token 都当位置参数收着：BV / 搜索词 / 评论条数都可能出现在选项前后
       positionals.push(t)
+      continue
     }
+    const eq = t.indexOf('=')
+    const name = (eq >= 0 ? t.slice(0, eq) : t).slice(2)
+    const kind = SLASH_KIND.get(name)
+    if (!kind) {
+      // 未知 flag 不再静默吞，收集后给拼写提示（与终端 look.mjs 对齐）
+      unknownFlags.push(`--${name}`)
+      continue
+    }
+    if (kind === 'bool') {
+      const on = eq >= 0 ? boolValueOf(t.slice(eq + 1)) : true
+      // 与 CLI 的 flagFromArgv 一致，重复布尔选项取首次出现的值。
+      if (!(name in opts)) opts[name] = on
+      continue
+    }
+    let value
+    if (eq >= 0) {
+      value = t.slice(eq + 1)
+    } else if (tokens.length && !tokens[0].startsWith('--')) {
+      value = tokens.shift()
+    } else {
+      missingValues.push(`--${name}`)
+      continue
+    }
+    // 斜杠命令层与工具层同一口径：--out 只允许工作区内的相对路径
+    if (name === 'out' && /^([/\\]|[A-Za-z]:|~)|\.\./.test(value)) {
+      badOut = true
+      continue
+    }
+    // 与 CLI 的 optFromArgv 一致，首个等号值优先，否则取首个空格值。
+    if (!(name in opts) || (eq >= 0 && !equalsValues.has(name))) opts[name] = value
+    if (eq >= 0) equalsValues.add(name)
   }
-  return { command, bv: positionals[0] || '', positionals, extra, step, cred, badOut, unknownFlags }
+  // 只转发已经选定的有效值，宿主截断也读 opts。
+  // --head / --full 是宿主回复层参数：只有 CLI 自己接受该命令的 flag 时才交给子进程，
+  // 其余命令由 trimForModel 消费，别让 CLI 对不支持命令打 ⚠ 或误消费。
+  const cliAccept = acceptedFlagsFor(command, { entry: 'cli' })
+  for (const [name, value] of Object.entries(opts)) {
+    if (!cliAccept.has(name)) continue
+    if (SLASH_KIND.get(name) === 'bool') {
+      if (value) extra.push(`--${name}`)
+    } else if (value === '' || value.startsWith('--')) {
+      // 保留显式空值，以及以 -- 开头的值，避免被 CLI 当成缺值或另一个开关。
+      extra.push(`--${name}=${value}`)
+    } else extra.push(`--${name}`, value)
+  }
+  return { command, bv: positionals[0] || '', positionals, extra, opts, badOut, unknownFlags, missingValues }
+}
+
+// 斜杠入口的 G06 严格校验：值域（与 CLI/工具共用 flagValueError）+ 命令接受度。
+// 未知 flag / 缺值仍由 lookup 报（parseCommandLine 已收集），这里只管已解析出来的已知参数。
+// 与 CLI 的 warn-only 不同：斜杠入口在 spawn 之前直接拒绝，别把无效参数交给子进程。
+function slashArgsError(command, opts) {
+  const errors = []
+  for (const [name, value] of Object.entries(opts)) {
+    if (SLASH_KIND.get(name) === 'bool') continue
+    const bad = flagValueError(name, value)
+    if (bad) errors.push(bad)
+  }
+  const unaccepted = unacceptedFlagNames(command, Object.keys(opts).filter((n) => SLASH_KIND.has(n)), { entry: 'slash' })
+  if (unaccepted.length) errors.push(`command=${command} 不接受参数 ${unaccepted.map((n) => `--${n}`).join('、')}`)
+  return errors.join('；')
 }
 
 // 编辑距离（Levenshtein 简化）：给未知 flag 找最像的已知 flag，距离 ≤2 才提示「你是想用 X 吗」
@@ -2595,7 +3896,9 @@ function suggestFlag(unknown) {
       dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
     if (dp[m][n] < bestDist) { bestDist = dp[m][n]; best = k }
   }
-  return bestDist <= 2 ? `未知参数 ${unknown}，你是想用 ${best} 吗` : `未知参数 ${unknown}`
+  // 自指不算建议：表里不再有 CLI 专属词之后，这条仍然要防「未知参数 X，你是想用 X 吗」。
+  if (bestDist <= 2 && best && best !== unknown) return `未知参数 ${unknown}，你是想用 ${best} 吗`
+  return `未知参数 ${unknown}`
 }
 
 // 0.4.16 施工二：text 失败回退时，CLI 把可原样执行的下一步单独打一行（前缀同源 consts）。
@@ -2612,11 +3915,15 @@ function splitNextStep(command, err) {
   return { nextStep, restErr: rest.join('\n').trim() }
 }
 
-async function lookup({ command, bv, positionals = [], extra = [], badOut = false, unknownFlags = [], signal = null }) {
+async function lookup({ command, bv, positionals = [], extra = [], badOut = false, unknownFlags = [], missingValues = [], signal = null }) {
   if (badOut) return { ok: false, text: '--out 只接受工作区内的相对路径（不能用绝对路径、盘符、~ 或 ..）' }
   if (unknownFlags.length) return { ok: false, text: unknownFlags.map(suggestFlag).join('；') }
-  if (!command || !COMMANDS.includes(command)) {
-    return { ok: false, text: `用法：/bili <${COMMANDS.join('|')}> <BV> [--step 2] [--cred 凭证路径]` }
+  // 1544：带值选项缺值单独报，别让用户以为「参数没生效是因为命令不认它」。
+  if (missingValues.length) {
+    return { ok: false, text: missingValues.map((m) => `${m} 需要一个值（写成 ${m} 值 或 ${m}=值）`).join('；') }
+  }
+  if (!command || !SLASH_COMMAND_NAMES.includes(command)) {
+    return { ok: false, text: `用法：/bili <${SLASH_COMMAND_NAMES.join('|')}> <BV> [--step 2] [--cred 凭证路径]` }
   }
   if (!['clean', 'login', 'hot', 'search'].includes(command) && !bv) {
     return { ok: false, text: `缺少 BV 号，用法：/bili ${command} <BV>` }
@@ -2671,7 +3978,16 @@ async function lookup({ command, bv, positionals = [], extra = [], badOut = fals
     }
   }
   if (warnLines.length) parts.push('警告：' + warnLines.join('；'))
-  return { ok: !failed, text: parts.join(String.fromCharCode(10)) }
+  // A 批第 2 段：工具失败的文本回包会拼子进程 stdout/stderr 与错误退出码，统一脱敏/限长；
+  // 成功分支的正文与警告保持原样（正常成功输出不改）。
+  if (failed && command === 'text' && r.verifiedFrame) {
+    // 单独交付受信 IPC 结果；stderr/stdout（包括长诊断和格式化输出）仍完整走原脱敏。
+    const head = parts.shift()
+    const guide = NEXT_STEP_PREFIX + 'read_image ' + r.verifiedFrame
+    return { ok: false, text: [head, guide, sanitizeWhy(parts.join('\n'))].filter(Boolean).join('\n'), unit: r.unit }
+  }
+  const text = parts.join('\n')
+  return failed ? { ok: false, text: sanitizeWhy(text), unit: r.unit } : { ok: true, text, unit: r.unit }
 }
 
 // ── apply() 的五个子系统（2026-10-31）─────────────────────────────
@@ -2711,16 +4027,31 @@ function registerSlashCommand(ctx) {
     name: 'bili',
     description: '看 B 站视频内容：字幕 → 本地转写 → 抽帧 OCR，输出最可信的一份文本',
     input: {
-      hint: '<search 关键词|hot|peek|view|sub|comments|danmaku|asr|frames|sheet|substrip|ocr|text|login|clean> [BV] [--p N] [--step 2] [--days 3] [--order pubdate|click] [--cred 凭证路径] [--fast] [--scene] [--grid 3x3] [--at 12:30] [--format srt|json|md|txt] [--out 文件（需配合 --format）] [--limit N] [--head N] [--full] [--verify] [--ffmpeg 路径] [--fresh] [--ocr] [--poll] [--check] [--mark-seen] [--no-time] [--asr-max 60000] [--key 轮询码]',
+      hint: `<${SLASH_COMMAND_NAMES.map((name) => (name === 'search' ? 'search 关键词' : name)).join('|')}> [BV] [--p N] [--step 2] [--days 3] [--order pubdate|click] [--cred 凭证路径] [--fast] [--scene] [--grid 3x3] [--at 12:30] [--format 值] [--out 路径] [--limit N] [--head N] [--full] [--verify] [--ffmpeg 路径] [--fresh] [--ocr] [--poll] [--check] [--mark-seen] [--no-time] [--asr-max 60000] [--key 轮询码]（${slashOutputHint()}）`,
     },
     handler: async (invocation) => {
-      const { command, bv, positionals, extra, badOut } = parseCommandLine(invocation?.rawInput)
-      const r = await lookup({ command, bv, positionals, extra, badOut })
-      // A8：斜杠命令带了 --full / --head 也透给 trimForModel（由它按 tuning 里的头长/总字数夹紧），这里不截断
-      const fullOn = (extra || []).includes('--full')
-      const hi = (extra || []).indexOf('--head')
-      const headOn = hi >= 0 && Number(extra[hi + 1]) ? Number(extra[hi + 1]) : null
-      return { kind: r.ok ? 'success' : 'error', text: trimForModel(r.text, command, bv, false, { full: fullOn, head: headOn, noPersist: r.ok !== true }) }
+      const rawInput = String(invocation?.rawInput ?? '').trim()
+      const { command, bv, positionals, extra, opts, badOut, unknownFlags, missingValues } = parseCommandLine(rawInput)
+      const orderBad = orderError(opts.order)
+      if (orderBad) return { kind: 'error', text: orderBad }
+      // lookup 只会执行裸 clean。按原始输入检查，避免丢失预演、范围或删除方式。
+      if (command === 'clean' && rawInput !== 'clean') {
+        return { kind: 'error', text: '未执行清理。/bili clean 只支持无参数的全局普通清理。请在面板选择清理范围，或在命令行使用 bili-watch clean 加参数。' }
+      }
+      // G06：值域 / 命令接受度在 spawn 前拒绝（CLI 仍是 warn-only；入口契约不同，判据同源）。
+      const slashBad = slashArgsError(command, opts)
+      if (slashBad) return { kind: 'error', text: slashBad }
+      // P2-18（2345 单）：unknownFlags 必须透给 lookup，否则拼错选项的 suggestFlag 提示永不触发。
+      const r = await lookup({ command, bv, positionals, extra, badOut, unknownFlags, missingValues })
+      // 直接返回清理回执，避免在刚清理过的缓存里再生成 clean.*.tool.txt。
+      if (command === 'clean') return { kind: r.ok ? 'success' : 'error', text: r.text }
+      // A8：斜杠命令带了 --full / --head 也透给 trimForModel（由它按 tuning 里的头长/总字数夹紧），这里不截断。
+      //   1544：值取自 parseCommandLine 的 opts（同一次解析），不再回头扫 extra —— 那样 `--head=50` 会漏、
+      //   `--full=false` 会被 `includes('--full')` 误判成开启。
+      const fullOn = opts.full === true
+      const headNum = Number(opts.head)
+      const headOn = Number.isFinite(headNum) && headNum > 0 ? Math.floor(headNum) : null
+      return { kind: r.ok ? 'success' : 'error', text: trimForModel(r.text, command, bv, false, { full: fullOn, head: headOn, unit: r.unit, noPersist: r.ok !== true }) }
     },
   })
 }
@@ -2741,7 +4072,7 @@ function registerAutoHint(ctx) {
         const line = r.kind === 'short'
           // 短链：look.mjs 会先按公共 DNS 展开；展开失败才让用户贴 BV 号
           ? '[bili-watch] 这条消息只有一条 b23.tv 短链。要读内容就调 bili_watch，它会先按公共 DNS 展开短链；只有展开失败时才请用户贴 BV 号。不要凭短链猜内容。'
-          : `[bili-watch] 这条消息只有一条 B 站视频链接（BV ${r.bv}）。要读内容就调 bili_watch（command=peek：需下载 360p 约每分钟 1 MB + 抽帧约 2 秒）；用户没说要看时不要自己跑。`
+          : `[bili-watch] 这条消息只有一条 B 站视频链接（BV ${r.bv}）。要读内容就调 bili_watch（command=peek：先试 B 站 videoshot 官方截帧，成功时不下视频；取不到才回落下载 360p 约每分钟 1 MB + 抽帧约 2 秒）；用户没说要看时不要自己跑。`
         return createUserMessage({
           content: [{ type: 'text', text: line }],
           source: { kind: name, form: 'notice', summary: boundContextSummary?.('检测到单条 B 站视频链接') ?? '检测到单条 B 站视频链接' },
@@ -2786,12 +4117,12 @@ function registerTool(ctx) {
   toolsSvc.register(defineTool({
     name: 'bili_watch',
     description:
-      '用户给出 B 站视频链接 / BV 号，要我看、总结、判断这条视频讲了什么、有没有坑、值不值得看时使用。读取一个 B 站视频的内容材料（只读、匿名）。优先级：字幕 → 本地 ASR 转写 → 抽帧 OCR。command=peek：只拿标题/简介/热评 + 均匀 5 帧（需下载 360p 视频约每分钟 1 MB + 抽帧约 2 秒），用来先判断是口播还是画面，再决定走 text 还是 ocr；command=text 会按优先级自动降级并返回最可信的一份文本（推荐）；view=元数据与热评；comments=评论区；asr=强制本地转写；frames=抽帧（可加 ocr=true 顺带识别画面文字）；ocr=抽帧并识别画面文字；sub=只要字幕；search=按关键词搜视频（配 days 可只留最近 N 天发布的，结果按播放量降序，用来看「这几天有什么值得看」）；hot=综合热门榜（B 站按热度排的前 N 条）；danmaku=弹幕热区（观众在哪一段反应最集中，判断名场面在哪）；sheet=把 N 帧拼成九宫格一张图（看图省 token）；substrip=把底部字幕逐段竖拼成一张图（硬字幕视频最省）。多 P 视频用 p 指定第几个分P（默认 P1）。拿到文本后由你负责理解与总结。',
+      '用户给出 B 站视频链接 / BV 号，要我看、总结、判断这条视频讲了什么、有没有坑、值不值得看时使用。读取一个 B 站视频的内容材料（只读、匿名）。优先级：字幕 → 本地 ASR 转写 → 抽帧 OCR。command=peek：只拿标题/简介/热评 + 均匀 5 帧（先试 B 站 videoshot 官方截帧接口，成功时不下视频；取不到才回落下载 360p 视频约每分钟 1 MB + 抽帧约 2 秒），用来先判断是口播还是画面，再决定走 text 还是 ocr；command=text 会按优先级自动降级并返回最可信的一份文本（推荐）；view=元数据与热评；comments=评论区；asr=强制本地转写；frames=抽帧（可加 ocr=true 顺带识别画面文字）；ocr=抽帧并识别画面文字；sub=只要字幕；search=按关键词搜视频（配 days 可只留最近 N 天发布的，结果按播放量降序，用来看「这几天有什么值得看」）；hot=综合热门榜（B 站按热度排的前 N 条）；danmaku=弹幕热区（观众在哪一段反应最集中，判断名场面在哪）；sheet=把 N 帧拼成九宫格一张图（看图省 token）；substrip=把底部字幕逐段竖拼成一张图（硬字幕视频最省）；local=本地视频/音频文件（路径传给 bv 字段，先尝试本地转写；带 ocr=true 时转写尝试后抽帧并识别画面文字；工具层没有只抽帧开关，也不访问 B 站网络）。多 P 视频用 p 指定第几个分P（默认 P1）。拿到文本后由你负责理解与总结。',
     parameters: {
       command: {
         type: 'string',
         required: true,
-        enum: ['search', 'hot', 'peek', 'view', 'sub', 'comments', 'danmaku', 'asr', 'frames', 'sheet', 'substrip', 'ocr', 'text', 'local'],
+        enum: [...TOOL_COMMAND_NAMES],
         description: '要看哪一类材料；想要「讲了什么」的原料用 text，想先看有什么可看的用 search/hot。',
       },
       keyword: {
@@ -2799,21 +4130,21 @@ function registerTool(ctx) {
         description: 'command=search 时的搜索关键词（如「DeepSeek」「AI 编程」）。',
       },
       days: {
-        type: 'number',
-        description: 'command=search 时只保留最近 N 天发布的（再按播放量降序）；不传则不限时间。',
+        type: 'integer',
+        description: 'command=search 时只保留最近 N 天发布的（非负整数，0 表示不限；再按播放量降序）；不传则不限时间。',
       },
-      bv: { type: 'string', description: 'BV 号（如 BV1xx411c7mD），或直接贴 B 站分享链接（https://www.bilibili.com/video/BV.../?...），会自动提取 BV 号。search/hot 不需要。' },
+      bv: { type: 'string', description: 'BV 号（如 BV1xx411c7mD），或直接贴 B 站分享链接（https://www.bilibili.com/video/BV.../?...），会自动提取 BV 号。search/hot 不需要；command=local 时传入本地视频/音频文件路径（含空格原样传入，不要求 BV 或 URL）。' },
       p: {
-        type: 'number',
-        description: '多 P 视频的分P序号（1 起）；不传默认 P1。',
+        type: 'integer',
+        description: '多 P 视频的分P序号（正整数，1 起）；不传默认 P1。',
       },
       step: {
         type: 'number',
-        description: '抽帧间隔秒数（frames/ocr/text 用）；不传则按视频时长自适应（长视频更疏，省 CPU）。',
+        description: '抽帧间隔秒数（非负秒数，0 表示自动；frames/ocr/text 用）；不传则按视频时长自适应（长视频更疏，省 CPU）。',
       },
       ocr: {
         type: 'boolean',
-        description: 'command=frames 时是否顺带识别画面文字。',
+        description: 'command=frames 时顺带识别画面文字；command=local 时在本地转写尝试后抽帧并识别画面文字（不要求 --frames，工具层也没有只抽帧开关）。',
       },
       fast: {
         type: 'boolean',
@@ -2835,8 +4166,8 @@ function registerTool(ctx) {
       },
       order: {
         type: 'string',
-        enum: ['pubdate', 'click'],
-        description: 'command=search 的结果排序：pubdate 按发布时间、click 按播放量；不传用默认综合抓取。',
+        enum: FLAGS.order.values,
+        description: 'command=search 的结果排序：只接受 pubdate（按发布时间）或 click（按播放量）；不传/空值用默认综合抓取。',
       },
       at: {
         type: 'string',
@@ -2847,8 +4178,8 @@ function registerTool(ctx) {
         description: 'ffmpeg 可执行文件路径；不传按 deps 目录 / PATH 依次找。',
       },
       asrMax: {
-        type: 'number',
-        description: '转写时长闸门（毫秒）；超过就只出画面描述，不跑本地转写。',
+        type: 'integer',
+        description: '转写时长闸门（正整数，毫秒），仅 B 站 text/asr 的本地转写生效（通用 URL 与 local 不应用）；超过就只出画面描述，不跑本地转写。',
       },
       markSeen: {
         type: 'boolean',
@@ -2860,35 +4191,39 @@ function registerTool(ctx) {
       },
       format: {
         type: 'string',
-        description: 'command=sub 时可选 srt、json、md 或 txt（srt/md 带官方时间戳，md 的时间戳可跳回原片，txt 是一行一句）；command=text 时可选 json（含时间轴口径：字幕 exact，转写与 OCR 是估算）或 md；command=comments/danmaku 时可选 json（stdout 只有 JSON）。不传默认纯文本。',
+        description: '成功输出格式（按小写；缺省值见各命令）。规则由 lib/output-contract.mjs 派生：' +
+          TOOL_COMMAND_NAMES.map((c) => `command=${c}：${toolFormatDescription(c)}`).join('；') +
+          '。srt/md 等格式的时间戳与内容语义见 HELP/README。',
       },
       out: {
         type: 'string',
-        description: 'command=sub/text/comments/danmaku 且传了 format 时，把结果写到这个文件（只接受工作区内的相对路径）；不传打印到标准输出。',
+        description: '输出文件/目录（规则由 lib/output-contract.mjs 派生；只接受工作区内的相对路径）：' +
+          TOOL_COMMAND_NAMES.map((c) => `command=${c}：${toolOutDescription(c)}`).join('；') +
+          '。不传时结果打印到标准输出（图片类走默认落点）。',
       },
       head: {
-        type: 'number',
-        description: '只取前 N 字（text/sub/asr 用）。超过默认上限时返回摘要与全文路径；需要完整内容时传入该参数；command=comments 时由工具层按 head 截断回给模型的文本',
+        type: 'integer',
+        description: '只取前 N 字/句（正整数，宿主回复层参数）：CLI 侧仅 B 站 text/sub/asr 的普通文本输出生效并给全文路径；--format json/srt/md/txt 等数据输出不截断、不应用 --head，通用 URL 的 text/asr 分支当前也不应用。comments --head 仅宿主回复层（斜杠与工具）生效，CLI comments 不生效（不认 --head，已按整体预算裁剪，--full 才放宽到 20000 并展开楼中楼）。宿主回复层按 head 截断回给模型的文本；超长 JSON 会整体落盘并返回文件路径，不截成半截 JSON。',
       },
       full: {
         type: 'boolean',
-        description: '直接返回全文（text/sub/asr 用）。长视频文本较长，会占用较多上下文；仅在需要完整内容时使用；command=comments 时工具层放宽回传上限，CLI 直出全文',
+        description: '直接返回全文（工具层传 --full）。CLI 侧对 B 站 text/sub/asr 的普通文本输出直接打全文（--format json/srt/md/txt 等数据输出本身不截断；通用 URL 的 text/asr 当前不应用 --full）；comments 的 --full 用于展开楼中楼并放宽整体预算。宿主层把总上限提高到 20000 字（comments 同时展开楼中楼，仍受整体预算约束）；超长 JSON 整体落盘并返回路径，不返回半截 JSON。长视频文本较长，仅在需要完整内容时使用。',
       },
       verify: {
         type: 'boolean',
-        description: 'command=text 时加一次钓鱼核对：抽首尾帧 OCR，和字幕比对，判断「字幕是不是和画面无关的诱饵」。默认不抽（省时间），遇到可疑字幕再用。',
+        description: 'command=text 的 B 站字幕分支：仅当字幕可疑（语速不在 2–8.5 字/秒，语速阈值可在设置中调整；字幕自称实验/钓鱼；关键词低命中只在语速异常时作补充）且 OCR 环境可用时，才抽 5 帧 OCR 与字幕比对，判断字幕是否与画面无关的诱饵。5 帧沿用 peek 的帧缓存（先试 B 站 videoshot 官方截帧，失败才回落下载抽帧；已有 peek 帧可复用），每次重新 OCR 比对；正常字幕不触碰画面，默认不开启。',
       },
       fresh: {
         type: 'boolean',
-        description: 'command=frames/peek 时强制重新下载与重新抽帧，忽略已有缓存（默认复用缓存）。只在怀疑缓存损坏/过期时用，会多花下载与抽帧时间。',
+        description: 'command=B站 frames/peek/sheet/substrip 或 local 时跳过已有缓存强制重做：B 站 frames/sheet/substrip 重下源视频并重抽帧；peek 跳过 5 帧缓存，先重试 B 站 videoshot 官方截帧（成功时不下视频），失败才重下视频并抽帧；local 跳过本地转写与抽帧缓存重做。通用 URL 的 frames 分支当前不读取此参数（可能复用已有抽帧）；text/sub/asr 不接受 --fresh。默认复用缓存，只在怀疑缓存损坏或过期时用。',
       },
       limit: {
-        type: 'number',
-        description: 'command=hot/search 的结果条数（hot 默认 10，search 默认 10）。',
+        type: 'integer',
+        description: 'command=hot/search 的结果条数（正整数，hot 默认 10，search 默认 10）。',
       },
       num: {
-        type: 'number',
-        description: 'command=comments 时取多少条顶层评论（默认 10）；只管顶层根数，每根楼中楼显示几条由输出策略决定，不合并成一个数。',
+        type: 'integer',
+        description: 'command=comments 时取多少条顶层评论（正整数，默认 10）；只管顶层根数，每根楼中楼显示几条由输出策略决定，不合并成一个数。',
       },
     },
     output: {
@@ -2918,26 +4253,37 @@ function registerTool(ctx) {
     },
     execute: async (args, execCtx) => {
       try {
+      // G06：工具入口先按共享参数表校验——未知键、缺/错类型、非整数/越界、命令不接受字段
+      //   全在 spawn 前拒绝；不再用手写 if 把无效值静默丢掉（CLI 仍是 warn-only）。
+      const badArgs = toolArgsError(args)
+      if (badArgs) return { ok: false, text: badArgs }
+      // 三侧同一口径：--order 在组装子进程参数/调用 lookup 之前拒绝非法值（toolArgsError 已覆盖）。
+      const orderBad = orderError(args.order)
+      if (orderBad) return { ok: false, text: orderBad }
       // 14-7：模型取消这次工具调用时，把 abort signal 透传到看视频的子进程，1 秒内杀掉
       const signal = execCtx?.signal || null
       const extra = []
       extra.push('--quiet') // B33：工具层所有命令走 clean stdout（look.mjs 侧解析 --quiet）
-      if (typeof args.p === 'number' && Number.isInteger(args.p) && args.p > 0) extra.push('--p', String(args.p))
-      if (typeof args.step === 'number' && Number.isFinite(args.step) && args.step > 0) extra.push('--step', String(args.step))
-      if (args.ocr) extra.push('--ocr')
-      if (args.fast) extra.push('--fast')
-      if (args.scene) extra.push('--scene')
-      if (typeof args.grid === 'string' && args.grid.trim()) extra.push('--grid', args.grid.trim())
-      if (typeof args.days === 'number' && args.days > 0) extra.push('--days', String(Math.floor(args.days)))
-      if (typeof args.limit === 'number' && args.limit > 0) extra.push('--limit', String(Math.floor(args.limit)))
-      if (typeof args.format === 'string' && args.format.trim()) extra.push('--format', args.format.trim())
+      // 校验通过后显式值一律透传（含 days=0 / step=0）；只有未传才省略，别让默认值吞掉显式 0。
+      if (args.p !== undefined) extra.push('--p', String(args.p))
+      if (args.step !== undefined) extra.push('--step', String(args.step))
+      if (args.ocr === true) extra.push('--ocr')
+      if (args.fast === true) extra.push('--fast')
+      if (args.scene === true) extra.push('--scene')
+      if (args.grid !== undefined) extra.push('--grid', args.grid.trim())
+      if (args.days !== undefined) extra.push('--days', String(args.days))
+      if (args.limit !== undefined) extra.push('--limit', String(args.limit))
+      if (args.format !== undefined && args.format.trim() !== '') extra.push('--format', args.format.trim())
       // 2026-10-26（T01/T05/T06/T23 五份报告）：这三个之前只有斜杠命令能用，工具层 schema 没暴露，
       //   等于降级链做了但模型没入口。补上透传。
-      if (typeof args.head === 'number' && Number.isFinite(args.head) && args.head > 0) extra.push('--head', String(Math.floor(args.head)))
-      if (args.full) extra.push('--full')
-      if (args.verify) extra.push('--verify')
-      if (args.fresh) extra.push('--fresh') // T06-P2-6：fresh 强制重抽帧，schema 与透传一起暴露
-      if (typeof args.out === 'string' && args.out.trim()) {
+      // --head / --full 是宿主回复层参数：只有 CLI 自己接受该命令时才交给子进程，
+      // 其余命令（comments/search/view/frames/hot 等）由 trimForModel 消费，不污染 CLI 警告流。
+      const cliAccept = acceptedFlagsFor(args.command, { entry: 'cli' })
+      if (args.head !== undefined && cliAccept.has('head')) extra.push('--head', String(args.head))
+      if (args.full === true && cliAccept.has('full')) extra.push('--full')
+      if (args.verify === true) extra.push('--verify')
+      if (args.fresh === true) extra.push('--fresh') // T06-P2-6：fresh 强制重抽帧，schema 与透传一起暴露
+      if (args.out !== undefined && args.out.trim() !== '') {
         const out = args.out.trim()
         // 工具层是模型可调的：只允许写工作区内的相对路径，挡住绝对路径 / 盘符 / .. 与家目录
         if (/^([/\\]|[A-Za-z]:|~)|\.\./.test(out)) {
@@ -2947,31 +4293,32 @@ function registerTool(ctx) {
       }
       // C201/C202/C203：与上面 schema 一一对应的透传。CLI 层本就消费这些 flag，
       //   这里只负责把模型给的值原样拼进 argv，不做二次解释。
-      if (typeof args.cred === 'string' && args.cred.trim()) extra.push('--cred', args.cred.trim())
-      if (typeof args.order === 'string' && args.order.trim()) extra.push('--order', args.order.trim())
-      if (typeof args.at === 'string' && args.at.trim()) extra.push('--at', args.at.trim())
-      if (typeof args.ffmpeg === 'string' && args.ffmpeg.trim()) extra.push('--ffmpeg', args.ffmpeg.trim())
-      if (typeof args.asrMax === 'number' && Number.isFinite(args.asrMax) && args.asrMax > 0) extra.push('--asr-max', String(Math.floor(args.asrMax)))
-      if (args.markSeen) extra.push('--mark-seen')
-      if (args.noTime) extra.push('--no-time')
+      if (args.cred !== undefined) extra.push('--cred', args.cred.trim())
+      if (args.order !== undefined && args.order.trim() !== '') extra.push('--order', args.order.trim())
+      if (args.at !== undefined) extra.push('--at', args.at.trim())
+      if (args.ffmpeg !== undefined) extra.push('--ffmpeg', args.ffmpeg.trim())
+      if (args.asrMax !== undefined) extra.push('--asr-max', String(args.asrMax))
+      if (args.markSeen === true) extra.push('--mark-seen')
+      if (args.noTime === true) extra.push('--no-time')
       if (args.command === 'hot') {
         const r = await lookup({ command: 'hot', bv: '', extra, signal })
-        return { ok: r.ok, text: trimForModel(r.text, 'hot', '_hot') }
+        return { ok: r.ok, text: trimForModel(r.text, 'hot', '_hot', false, { full: args.full === true, head: args.head }) }
       }
       const target = args.command === 'search' ? String(args.keyword ?? '').trim() : String(args.bv ?? '').trim()
       if (args.command === 'search' && !target) return { ok: false, text: 'search 需要 keyword 参数（要搜什么词）' }
       if (!target) return { ok: false, text: '缺少 BV 号或分享链接' }
       // 0.4.12 G：num 是 comments 的第二个位置参数（lookup 认 positionals[1]）。
       //   只加这一个顶层条数维度；每根楼中楼显示几条是输出策略，不另设参数。
-      const positionals = (args.command === 'comments' && typeof args.num === 'number' && Number.isFinite(args.num) && args.num > 0)
-        ? ['', String(Math.floor(args.num))]
+      const positionals = args.command === 'comments' && args.num !== undefined
+        ? ['', String(args.num)]
         : []
       const r = await lookup({ command: args.command, bv: target, positionals, extra, signal })
-      return { ok: r.ok, text: trimForModel(r.text, args.command, target, false, { full: args.full, head: args.head, noPersist: r.ok !== true }) }
+      return { ok: r.ok, text: trimForModel(r.text, args.command, target, false, { full: args.full === true, head: args.head, unit: r.unit, noPersist: r.ok !== true }) }
       } catch (e) {
         // T41：别的 defineTool 都包了 try/catch，我们没包——runLook 抛错会让整轮失败
         // 9-10：除 text 外带 code/retryable/after，让调度层能区分可重试错误
-        return { ok: false, text: `工具执行异常：${String(e?.message || e)}；可以先用 --fast 或换一个 BV 再试`, code: 'INTERNAL_ERROR', retryable: true, after: 5000 }
+        // A 批第 2 段：失败回包里的异常文本按统一规则脱敏/限长。
+        return { ok: false, text: `工具执行异常：${sanitizeWhy(String(e?.message || e))}；可以先用 --fast 或换一个 BV 再试`, code: 'INTERNAL_ERROR', retryable: true, after: 5000 }
       }
     },
   }))
@@ -2984,6 +4331,15 @@ function registerTool(ctx) {
 /** ⑤ 设置页端点 /api/bili-watch：读盘状态 + 清缓存（唯一写操作是删本机缓存）。返回 dispose。 */
 function registerPanelRoute(ctx) {
   // ③ 设置页：读盘状态 + 清缓存（只读优先；唯一写操作是删本机抽帧缓存目录）
+  //   可选依赖 ctx.biliWatchOpenDir 仅服务判据：传了就用它开目录（假 opener 只记路径，
+  //   不弹资源管理器），产品默认不传、照走系统文件管理器。
+  //   ⚠ 必须包 try：cordis 的 ctx 是 Proxy，读**未声明**的属性直接 throw（不是返回
+  //   undefined），`typeof ctx.x === 'function'` 也挡不住——它先抛再谈类型。判据夹具传的是
+  //   普通对象，所以这条在夹具里永远绿、在真宿主里必炸（2026-12-03 实测：整个插件
+  //   "1 entry did not activate" 没加载）。ctx.get?.() 走服务解析，查不到返回 null 不抛。
+  const openDir = (() => {
+    try { return typeof ctx.biliWatchOpenDir === 'function' ? ctx.biliWatchOpenDir : null } catch { return null }
+  })()
   const ROUTE = '/api/bili-watch'
   // 多实例/重放路由守卫：同一路径只注册一次，后续实例跳过（T41-P0-1）。
   //   2026-11-04：认领必须先于 ctx.effect，**不能**改成「先注册成功再认领」——
@@ -3001,17 +4357,52 @@ function registerPanelRoute(ctx) {
             try {
               const url = new URL(req.url, 'http://127.0.0.1')
               if (req.method === 'GET' && url.pathname === '/api/bili-watch/status') {
-                let cleaned = autoCleanCache()
-                // A2（0.4.8）：节流命中的那一轮不代表「上次为什么没清」。用最近一次非 throttled
-                //   的结果覆盖，否则面板 10 分钟里 74 次显示「节流中」、1 次才显示 locked/unknown。
-                if (cleaned?.skipReason?.state === 'throttled' && lastRealClean) cleaned = lastRealClean
-                else recordClean(cleaned)
+                // 缓存子系统降级边界：autoCleanCache() 的结果本就只进 data.cache.lastAutoClean，
+                //   与 cache 统计同属 cache 子系统，包进同一个 try。任一步抛错（典型：缓存根初始化
+                //   失败时 cacheDir() 抛）就地转成结构化不可用态，其余子系统字段照常返回 200。
+                //   绝不靠两处各判一次「初始化失没失败」——那会在将来改动时不同步。
+                let cacheBlock
+                try {
+                  let cleaned = autoCleanCache()
+                  // A2（0.4.8）：节流命中的那一轮不代表「上次为什么没清」。用最近一次非 throttled
+                  //   的结果覆盖，否则面板 10 分钟里 74 次显示「节流中」、1 次才显示 locked/unknown。
+                  if (cleaned?.skipReason?.state === 'throttled' && lastRealClean) cleaned = lastRealClean
+                  else recordClean(cleaned)
+                  cacheBlock = {
+                    cache: { ...cacheStat(), ...cacheCfg(), dir: maskAbs(cacheDir()), lastAutoClean: cleaned,
+                      defaultOut: String(depsCfg()?.defaultOut || ''), archive: archiveStatusSummary(), initFailed: false },
+                  }
+                } catch (e) {
+                  const raw = String(e?.message || e)
+                  // 1421 第3条：原始系统错误只进诊断侧；可见文案用受控中文。
+                  //   cacheDir() 未初始化时抛的已是受控句，保留原样；其余（如运行期 EACCES）按错误类别归一。
+                  const controlledPrefix = '缓存初始化失败，本次不使用缓存目录：'
+                  const why = raw.startsWith(controlledPrefix) ? raw : initFailureWhy(e)
+                  cacheBlock = {
+                    cache: { ...cacheCfg(), dir: null, initFailed: true, why, error: 'cache-init',
+                      // 1421 第3条：原始写盘错误只进诊断侧，面板不渲染；可见文案用受控中文。
+                      diagnostic: [...initDiagnostic(), { target: 'status-cache-block', code: e?.code || '', raw }],
+                      defaultOut: String(depsCfg()?.defaultOut || ''), archive: archiveStatusSummary(),
+                      lastAutoClean: { removed: 0, bytes: 0, skipped: true, failed: [],
+                        skipReason: { state: 'init-unavailable', why } } },
+                  }
+                }
+                const cleaned = cacheBlock.cache.lastAutoClean
                 // 2026-11-03 自审：?fresh=1 只由面板手点「刷新」带（8 秒轮询不带），
                 //   用它跳过 GPU 的 5 分钟缓存与 import 探针的 30 秒缓存 —— 用户刚在终端里
                 //   装完东西点刷新，不该看到 5 分钟前的结论。
                 const fresh = url.searchParams.get('fresh') === '1'
+                // 第二阶段：依赖配置（deps-config.json / 两个 FFmpeg 环境变量 / DEPS 根）被外部改了，
+                //   不必等 TTL —— 先比指纹，变了就把全部依赖探测缓存失效再探。
+                try { syncDepsCfgChange() } catch {}
                 // GPU 探测一次就够：depRows 的 cuda 行与 data.gpu 用同一份结果，别各探一遍
                 const gpuNow = await gpuStatus(fresh)
+                // B3：FFmpeg 探测同样只探一次——结果连同探测轮次序号一起给面板判新旧。
+                const ffInfo = await resolveFfmpegInfo({ fresh })
+                // 2026-12-23 面板首批：锁只读一次，depRows 的行级动作资格（actions.*.busy）
+                //   与下面 data.lock 用同一份读数，不在同一份回包里出现两个时刻的结论。
+                const lockNow = downloadLockBusy()
+                const depsNow = await depRows(gpuNow, { fresh, ffInfo, lock: lockNow })
                 return sendJson(res, 200, {
                   ok: true,
                   data: {
@@ -3021,8 +4412,11 @@ function registerPanelRoute(ctx) {
                     // C236b：面板「因回收站空间不足跳过 N 项 / X MB」的数据源，
                     //   只读进程内最近一次真实清理的结果，不在这里查回收站（单次 87ms，禁进轮询）。
                     skippedOverflow: lastSkippedOverflow || { count: 0, bytes: 0 },
+                    skippedOverflowSource: lastSkippedOverflowSource,
                     credential: credState(),
-                    deps: await depRows(gpuNow, { fresh }),
+                    // B3：本次 FFmpeg 探测轮次；面板按它判断旧探测结果是否晚到。
+                    ffmpegProbeSeq: ffInfo.probeSeq ?? null,
+                    deps: depsNow,
                     // T1（C423）：一键装全部的失败现场不挂单项行，顶层单独带给面板顶部提示。
                     allFail: pickAllFail(readDownloadFails()),
                     // issue #10 问题 3 建议 1 的后半句（「面板把按钮置灰」）：宿主内存里本来就有
@@ -3032,7 +4426,7 @@ function registerPanelRoute(ctx) {
                     //   （与 /download 预检、CLI lockState 同一份三态判定），不另写一套。
                     //   只带三个标量字段，不把锁文件绝对路径带进面板回包。
                     lock: (() => {
-                      const lk = downloadLockBusy()
+                      const lk = lockNow
                       if (!lk) return null
                       return { pid: lk.pid ?? null, target: lk.target ?? '', startedAt: lk.startedAt ?? 0 }
                     })(),
@@ -3044,20 +4438,29 @@ function registerPanelRoute(ctx) {
                     // GPU 三态给面板用（有卡有库 / 有卡无库 / 无卡）。
                     //   探测结果 5 分钟缓存，不随 8 秒轮询跑子进程。
                     gpu: gpuNow,
-                    cache: { ...cacheStat(), ...cacheCfg(), dir: maskAbs(cacheDir()), lastAutoClean: cleaned, defaultOut: String(depsCfg()?.defaultOut || ''), archive: archiveStatusSummary() },
+                    // cache 降级边界的产物（见上方 try 块）：initFailed 时是结构化不可用态，
+                    //   面板据此显示「缓存目录不可用」，不渲染任何占用数字。
+                    cache: cacheBlock.cache,
+                    // 2026-12-03 C+D：旧缓存位置清单 + 可清理项 + 当前写入根，与 doctor 同一份 discover。
+                    legacyCache: legacyStatus(),
                     tuning: readTuning(),
                     tuningDefaults: tuningDefaults(),
                     tuningRanges: tuningRanges(),
                     lastRun: readLastRun(),
                     ui: uiCfg(),
-                    // 追加四（2026-10-29）：旧缓存提示走 warnings，与 CLI clean 的那行同源。
                     // 配置告警改成数组（坏文件 / 缓存回退各一条，不再互相覆盖）。
-                    warnings: [...cfgWarnings, toolsWarning, depsWarning,
+                    // 2026-12-03 C+D：旧缓存提示不再走 warnings 里的全盘扫描，
+                    //   改由面板「旧缓存」区（legacyCache 字段 + legacyViewThrottled）承载。
+                    warnings: [...cfgWarnings, toolsWarning, depsWarning, ...tuningFallbackWarnings(),
                       ...(() => {
-                        // 走节流壳（lib 里那份是纯函数，每 8 秒轮询都全盘 walk 会顶穿面板超时）
-                        const a = adoptNoticeThrottled()
-                        if (!a) return []
-                        return [`发现旧缓存 ${maskAbs(a.old)}（${a.files} 项，${a.mb} MB），已改用 ${maskAbs(a.next)}；它没有 bili-watch 的标记，插件不会动它（要清理请手动删）。`]
+                        // 工作根末段永远保证专用名（2026-12-03）：用户配了非专用名目录时，
+                        //   实际写入其下的专用名子目录，用户配的原目录原地不动。
+                        //   这条把「你配的」和「实际写入的」两处位置摆出来，避免误以为写进了原目录。
+                        const wantDir = cacheWant()
+                        if (!wantDir || isSpecialRootName(wantDir)) return []
+                        let dir
+                        try { dir = cacheDir() } catch { return [] }
+                        return [`你配置的缓存位置 ${maskAbs(wantDir)} 不是专用根，实际写入 ${maskAbs(dir)}；原目录原地保留，不会被清理。`]
                       })(),
                     ].filter(Boolean),
                   },
@@ -3087,39 +4490,106 @@ function registerPanelRoute(ctx) {
               // C236b：确认框要算「将删除 N 项 / X MB」，只在点按钮那一下扫，绝不进 /status。
               // issue #15：同一个入口顺带给「占用 X / 本次可删 Y / 认不出 Z」三个数。
               // 2128 续派：面板挂载会显式请求一次；/status 的 8 秒轮询不走这里。
-              //   一次请求只做一次带内容摘要的枚举，清单/foreign/三数同源；占用仍独立 dirStat。
+              // 首屏只统计。显式全清预览另取含内容摘要的确认清单。
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/cache/preview') {
-                return sendJson(res, 200, { ok: true, data: cachePreview(cacheDir(), { logsDir: defaultLogsRoot() }) })
+                const dm = clearDeleteModeOf()
+                if (dm.bad) return sendJson(res, 400, { ok: false, why: dm.why })
+                if (url.searchParams.get('summary') === '1') {
+                  const breakdown = cacheBreakdown(cacheDir(), { logsDir: defaultLogsRoot() })
+                  return sendJson(res, 200, { ok: true, data: { breakdown } })
+                }
+                return sendJson(res, 200, { ok: true, data: fullClearPreview(dm.mode) })
+              }
+              // 仅在用户点选时准备清单，确认时消费同类预览的 token。
+              const scopeRoute = /^\/api\/bili-watch\/cache\/(gen|bv|other)\/(preview|clear)$/.exec(url.pathname)
+              if (req.method === 'POST' && scopeRoute) {
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                const [, family, action] = scopeRoute
+                const bv = family === 'bv'
+                const [preview, clear] = {
+                  bv: [bvUnitPreview, removeBvUnits],
+                  gen: [genUnitPreview, removeGenUnits],
+                  other: [otherUnitPreview, removeOtherUnits],
+                }[family]
+                // C624：删除方式与 /cache/clear、/cache/legacy/clear 共用同一份取法。
+                //   配置显式非法或读不出来时 400 停手（文件保留），请求体只是一次性覆盖。
+                const dm = clearDeleteModeOf(body, { field: 'deleteMode', allowOverride: action === 'preview' || !bv || body?.videoAction === undefined })
+                if (dm.bad) return sendJson(res, 400, { ok: false, why: dm.why })
+                const mode = dm.mode
+                if (action === 'preview' || (body?.confirmed !== true && Number(body?.confirmed) !== 1)) {
+                  const data = preview(cacheDir(), { mode })
+                  if (action === 'clear') data.needConfirm = true
+                  return sendJson(res, 200, { ok: true, data: { ...data, mode } })
+                }
+                if (!Array.isArray(body?.tokens) || (body.extraTokens !== undefined && !Array.isArray(body.extraTokens)) ||
+                  (body.sourceTokens !== undefined && !Array.isArray(body.sourceTokens))) {
+                  return sendJson(res, 200, { ok: false, why: '确认清单缺失或格式不对，已停止清理（没有删除任何文件）。请重新预览点选', data: { removed: 0, needRepreview: true } })
+                }
+                if (!body.tokens.length) {
+                  return sendJson(res, 200, { ok: false, why: '没有选择单元或帧批次', data: { removed: 0 } })
+                }
+                const ls = family === 'gen' ? genScopeLockStateForPanel(cacheDir(), body.tokens) : {}
+                // 单元外的活锁只作如实回执，不阻塞——它不在本次删除对象里，扫到也不授予删除。
+                const outsideNote = ls.outsideLive ? `；检测到单元外有活动任务锁（${ls.outsideLive}），与本次清理范围无关，未处理` : ''
+                if (ls.state === 'locked' || ls.live) {
+                  return sendJson(res, 200, { ok: false, why: '正在被占用：所选单元/批次有活动任务锁，已取消清理。等任务结束再清' + outsideNote, data: { removed: 0, locked: true, outsideLive: ls.outsideLive } })
+                }
+                if (ls.state === 'unknown') {
+                  return sendJson(res, 200, { ok: false, why: `所选范围有目录读不出来（${ls.code}），已拒绝清理` + outsideNote, data: { removed: 0, unknown: true, reason: ls.reason, outsideLive: ls.outsideLive } })
+                }
+                // 与 legacy 路由同构的可选注入 ctx.biliWatchRecycleProbe：仅服务判据隔离环境依赖，
+                //   回收站特有的容量闸 / 回收失败两档靠它把环境依赖换成确定性桩。真宿主不设这个属性，
+                //   probe 为 null，clear 内部走 defaultProbe，生产行为完全不变。
+                //   ⚠ 必须包 try：cordis Proxy 读未声明属性直接抛，typeof 也挡不住。
+                const cleared = clear(cacheDir(), { mode, tokens: body.tokens, extraTokens: body.extraTokens, ttlMs: lockTtlMs(),
+                  ...(bv ? { sourceTokens: body.sourceTokens, videoAction: body.videoAction } : {}),
+                  ...cleanupProbeOf(ctx) })
+                const changedCount = (cleared.skipped || []).filter((s) => s?.kind === 'changed').length
+                // K4-B X06-F13：清理回执对顶层 why 与 data 内嵌套 why 统一按错误出口口径脱敏
+                //   （不依赖 status code 是否失败；正常短诊断原样保留）。
+                return sendJson(res, 200, sanitizeWhyFields({
+                  ok: cleared.failed.length === 0,
+                  why: (cleared.failed.length ? '部分删除失败' : undefined),
+                  data: { removed: cleared.removedFiles, bytes: cleared.bytes, items: cleared.items,
+                    skipped: cleared.skipped, failed: cleared.failed, mode, overflow: cleared.overflow, keptFiles: cleared.keptFiles,
+                    ...(bv ? { removedPaths: [...cleared.direct, ...cleared.recycled], recycled: cleared.recycled, direct: cleared.direct,
+                      sources: cleared.sources, sourceReport: cleared.sourceReport } : {}),
+                    outsideLive: ls.outsideLive, outsideNote,
+                    needRepreview: changedCount > 0, receipt: cleanupReceipt(cleared, { removedFiles: cleared.removedFiles }) },
+                }))
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/cache/clear') {
-                const body = await readJsonBody(req)
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                // K3 A07-F04：显式给出的规则值非法时写入前 400，不静默丢掉让清理继续跑
+                if ((body.days !== undefined && (typeof body.days !== 'number' || !Number.isFinite(body.days) || body.days <= 0)) ||
+                  (body.maxMb !== undefined && (typeof body.maxMb !== 'number' || !Number.isFinite(body.maxMb) || body.maxMb <= 0)) ||
+                  (body.autoClean !== undefined && typeof body.autoClean !== 'boolean')) {
+                  return sendJson(res, 400, { ok: false, why: '清理规则参数非法（days/maxMb 需为正数 number，autoClean 需为布尔值），未执行清理' })
+                }
                 const all = body?.all === true || Number(body?.all) === 1
                 const confirmed = body?.confirmed === true || Number(body?.confirmed) === 1
-                // X13-F2：cache-config.json 里显式写了但认不出的 deleteMode，删除前先停下。
-                //   cacheCfg() 会把非法值归一成 permanent，拿不到原值，所以这里单独读原始配置判断。
-                //   缺省（键不存在 / 文件不存在）与三合法值不拦，只在显式非法时返回 400。
-                // N-F1：坏 JSON / 读失败时薄壳只回 value({}) 会丢 problem 放行。这里直接读原始
-                //   {value,problem}，problem 一并喂 invalidDeleteModeOf，并自行 pushWarn 保住告警。
-                const cfgRaw = readJsonOrBackupRaw(CACHE_CFG, {})
-                if (cfgRaw.problem) pushWarn(cfgProblemText(CACHE_CFG, cfgRaw.problem))
-                const badCfgMode = invalidDeleteModeOf(cfgRaw.value, cfgRaw.problem)
-                if (badCfgMode !== null) {
-                  const hint = badCfgMode.problem
-                    ? `配置文件读取/解析失败（${badCfgMode.problem}${badCfgMode.detail ? '：' + badCfgMode.detail : ''}），原文件保留未动，请修改其中的 deleteMode`
-                    : (badCfgMode.shape ? `配置顶层必须是对象` : `缓存配置里的删除方式 ${JSON.stringify(badCfgMode.value)} 无法识别`)
-                  return sendJson(res, 400, {
+                // 全清确认只授权预览所示的配置档。普通清理仍接受请求体的一次性覆盖。
+                const dm = clearDeleteModeOf(body, { allowOverride: !all })
+                if (dm.bad) return sendJson(res, 400, { ok: false, why: dm.why })
+                const mode = dm.mode
+                if (all && confirmed) {
+                  const problem = fullClearConfirmationProblem(body, mode)
+                  if (problem) return sendJson(res, 200, {
                     ok: false,
-                    why: `${hint}，已停止清理（没有删除任何文件）。合法值只有 permanent / recycle / smart，请修改 cache-config.json 中的 deleteMode 后重试`,
+                    why: `${problem}，没有删除任何文件。请重新预览后再确认`,
+                    data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true },
                   })
                 }
-                const mode = normalizeDeleteMode(body?.mode || cacheCfg().deleteMode)
                 // 第三件（0.4.11）：includeUnknown = 用户在确认框勾选后一次性显式授权删第二类文件。
                 //   只在 removeAllOwned 的 all 分支透传；removeOwned（立即清理）永远只删第一类。
                 const includeUnknown = body?.includeUnknown === true || Number(body?.includeUnknown) === 1
                 // A1：patch 形态，只传这次真要改的字段（漏传 = 不改，不会抹掉 autoClean）
                 const cfgPatch = {}
-                if (Number.isFinite(body?.days)) cfgPatch.days = Math.max(1, body.days)
-                if (Number.isFinite(body?.maxMb)) cfgPatch.maxMb = Math.max(100, body.maxMb)
+                if (Number.isFinite(body?.days)) cfgPatch.days = Math.max(1, Math.floor(body.days))
+                if (Number.isFinite(body?.maxMb)) cfgPatch.maxMb = Math.max(100, Math.floor(body.maxMb))
+                if (typeof body?.autoClean === 'boolean') cfgPatch.autoClean = body.autoClean
                 if (Object.keys(cfgPatch).length) {
                   const wc = writeCacheCfg(cfgPatch)
                   if (!wc.ok) return sendJson(res, 500, { ok: false, why: `清理规则保存失败：${wc.why || '未知错误'}` })
@@ -3130,19 +4600,7 @@ function registerPanelRoute(ctx) {
                   // 与 /cache/preview 共用单次快照实现；confirmed 真删分支仍从磁盘重新枚举。
                   return sendJson(res, 200, {
                     ok: true,
-                    data: { needConfirm: true, ...cachePreview(cacheDir(), { logsDir: defaultLogsRoot() }), mode },
-                  })
-                }
-                // B-4（1805）：面板的确认请求（all && confirmed，即两步确认的第二步）必须携带
-                //   合法清单——数组，含空数组（空清单=确认时没有可删对象）。缺 tokens 字段或
-                //   tokens 不是数组，一律拒绝执行并提示重新预览，绝不默认为「对当下全部对象的授权」。
-                //   CLI 走 tools/look.mjs 直接调 removeAllOwned（不经本路由、不传 tokens），契约不变。
-                //   区分口径靠 confirmed=1（面板确认第二步才有），不靠猜 tokens 的内容。
-                if (all && confirmed && !Array.isArray(body?.tokens)) {
-                  return sendJson(res, 200, {
-                    ok: false,
-                    why: '确认清单缺失或格式不对，已停止清理（没有删除任何文件）。请重新打开面板预览确认后再清理',
-                    data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true },
+                    data: { needConfirm: true, ...fullClearPreview(mode) },
                   })
                 }
                 // A7（2026-10-27）：先查锁再清理——frames 下若有正在跑的抽帧锁，直接拒绝，
@@ -3150,7 +4608,14 @@ function registerPanelRoute(ctx) {
                 // A-3（2026-10-28 阶段A）：递归扫所有会写盘的子目录（限深度 3）。
                 // C1（0.4.8）：升级成三态。locked 一律拒绝；unknown 默认拒绝，只有显式
                 //   forceUnknown=1 且当前确实 unknown 才放行 —— 面板不给按钮，能力只走 CLI/API。
-                const ls = lockState(cacheDir(), lockTtlMs())
+                // 活锁检查范围：带 tokens 的确认清理只扫「用户确认要删的那些顶层 entry」反推的 BV 子树
+                //   与根级 meta 锁，避免删 BV_A 被 BV_B 正在写的活锁挡住；无 tokens 的老调用方走全根兜底。
+                const confirmedTokens = Array.isArray(body?.tokens) ? body.tokens : null
+                const clearScopes = confirmedTokens && confirmedTokens.length
+                  ? scopesFromEntryNames(cacheDir(), confirmedTokens)
+                  : rootScopes(cacheDir(), 'clear-root')
+                const clearTtlMs = lockTtlMs()
+                const ls = lockState(cacheDir(), clearTtlMs, { scopes: clearScopes })
                 const forceUnknown = body?.forceUnknown === true || Number(body?.forceUnknown) === 1
                 // forceUnknown 与 includeUnknown 语义不同，不许合并、不许互相复用：
                 //   · forceUnknown 是「缓存根有目录读不出来（三态里的 unknown）时强制放行」，
@@ -3187,14 +4652,30 @@ function registerPanelRoute(ctx) {
                 // T35/T40-A1：只清插件自己的数据（BV_*、_logs、frames 等白名单），共享目录里别人的文件不碰
                 // N-F2：把确认时的稳定标识清单带进 removeAllOwned，执行前逐个核对；
                 //   没带 tokens 的老调用方（CLI / 直接打 API）走老路，保持兼容。
-                const confirmedTokens = Array.isArray(body?.tokens) ? body.tokens : null
-                const cleared = all
-                  ? removeAllOwned(cacheDir(), { mode, includeUnknown, ...(confirmedTokens ? { tokens: confirmedTokens } : {}) })
-                  : removeOwned(cacheDir(), { mode })
+                // 空间全清（all）在 dispatch 前先验本次有效根身份；拿不到/标记失效
+                //   一律拒绝并要求重预览，不返回默认根。普通清理（removeOwned）与纯函数夹具契约不变。
+                let cleared
+                if (all) {
+                  const id = fullClearRootIdentity()
+                  if (!id.ok) {
+                    return sendJson(res, 200, {
+                      ok: false, why: id.why,
+                      data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true },
+                    })
+                  }
+                  // 闸已确认 id.dir 就是本进程权威根；这里仍读 cacheDir() 保持与后续清理同一取入口。
+                  cleared = removeAllOwned(cacheDir(), { mode, includeUnknown, ttlMs: clearTtlMs,
+                    ...(confirmedTokens ? { tokens: confirmedTokens } : {}), ...cleanupProbeOf(ctx) })
+                } else {
+                  cleared = removeOwned(cacheDir(), { mode, ttlMs: clearTtlMs, ...cleanupProbeOf(ctx) })
+                }
                 // 两个入口的 files 语义不同：removeOwned 是真删文件数，removeAllOwned 是计划数。
                 //   --all 一律改读 removedFiles，让 removed 在这条接口上恒为「真删文件数」。
                 const removedFiles = all ? (cleared.removedFiles ?? 0) : cleared.files
-                if (cleared.overflow?.count) lastSkippedOverflow = { count: cleared.overflow.count, bytes: cleared.overflow.bytes }
+                if (cleared.overflow?.count) {
+                  lastSkippedOverflow = { count: cleared.overflow.count, bytes: cleared.overflow.bytes }
+                  lastSkippedOverflowSource = 'manual'
+                }
                 if (ls.state === 'unknown') {
                   try { ctx.logger?.warn?.(`[dsh-bili-watch] 强制清理完成：已忽略 ${ls.reason}，实际清理 ${removedFiles} 个文件`) } catch {}
                 }
@@ -3209,6 +4690,8 @@ function registerPanelRoute(ctx) {
                 //   全过期必须 ok:false（否则前端报「已彻底清空」、用户以为清完了）。
                 const skippedList = Array.isArray(cleared.skipped) ? cleared.skipped : []
                 const changedCount = skippedList.filter((s) => s?.kind === 'changed').length
+                const locked = skippedList.some((s) => s?.kind === 'locked')
+                const unreadable = skippedList.some((s) => s?.kind === 'unreadable')
                 const emptyList = skippedList.some((s) => s?.kind === 'empty')
                 const failedCount = cleared.failed.length
                 const overflowCount = cleared.overflow?.count || 0
@@ -3225,9 +4708,15 @@ function registerPanelRoute(ctx) {
                 if (clearState === 'all-stale') reasons.push(`0 个已清理；${changedCount} 个在你确认之后新增或内容变了，已保留，请重新预览确认后再清理`)
                 if (failedCount) reasons.push(`部分失败：${failedCount} 项`)
                 if (overflowCount) reasons.push(`回收站空间不足跳过 ${overflowCount} 项`)
-                const partial = failedCount > 0 || overflowCount > 0 || clearState === 'all-stale'
+                if (locked) reasons.push(all ? '有 gen 帧批次正在被占用，已保留相应条目，请等任务结束后重新预览'
+                  : '有视频帧批次或共享源正在使用，已保留相关视频，请等任务结束后再清理')
+                if (unreadable) reasons.push(all ? '有 gen 帧批次无法核实，已保留相应条目，请重新预览'
+                  : '有视频帧批次或共享源无法核对，已保留相关视频，请重试')
+                const partial = failedCount > 0 || overflowCount > 0 || clearState === 'all-stale' || locked || unreadable
+                const needRepreview = clearState === 'all-stale' || clearState === 'partial-stale' || locked || unreadable
                 const why = partial ? reasons.join('；') : undefined
-                return sendJson(res, 200, {
+                // K4-B X06-F13：清理回执对顶层 why 与 data 内嵌套 why 统一按错误出口口径脱敏。
+                return sendJson(res, 200, sanitizeWhyFields({
                   ok: !partial,
                   why,
                   // 这里的 skipped 是 removeOwned 的清单**数组**，与 autoCleanCache 的布尔同名不同义，不许统一
@@ -3235,23 +4724,194 @@ function registerPanelRoute(ctx) {
                     bytes: cleared.bytes, skipped: cleared.skipped, failed: cleared.failed,
                     mode, items: cleared.items ?? cleared.plan?.length ?? 0,
                     // needRepreview 从这里起真被前端消费（缺/无效清单守卫那处也用它），不再是死字段。
-                    ...(all && confirmed ? { clearState, changedCount,
-                      needRepreview: clearState === 'all-stale' || clearState === 'empty' || clearState === 'partial-stale' } : {}),
-                    skippedOverflow: cleared.overflow || { count: 0, bytes: 0 }, fallback: cleared.fallback || [] },
+                    ...(all && confirmed ? { clearState, changedCount, needRepreview } : {}),
+                    ...(locked ? { locked: true } : {}), ...(unreadable ? { unknown: true } : {}),
+                    skippedOverflow: cleared.overflow || { count: 0, bytes: 0 },
+                    direct: cleared.direct || [],
+                    receipt: cleanupReceipt(cleared, { removedFiles, removedItems: cleared.removedItems,
+                      needRepreview: all && (locked || unreadable) }) },
+                }))
+              }
+              // 2026-12-03 C+D 合并步：旧缓存区的三条路由（预览 / 清理 / 打开目录）。
+              // 前端只拿得到脱敏名字，不接触真实路径；执行时按名字重算并核对，防确认期间变化。
+              if (req.method === 'POST' && url.pathname === '/api/bili-watch/cache/legacy/preview') {
+                const legacyBody = await readBodyOrReply(req, res)
+                if (!legacyBody) return
+                const dm = clearDeleteModeOf(legacyBody)
+                if (dm.bad) return sendJson(res, 400, { ok: false, why: dm.why })
+                return sendJson(res, 200, { ok: true, data: legacyStatus(dm.mode) })
+              }
+              if (req.method === 'POST' && url.pathname === '/api/bili-watch/cache/legacy/clear') {
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                // 旧缓存清理收敛成「校验 + 执行」：预览与确认清单完全由 /legacy/preview 负责。
+                //   confirmed:false 那条第一步分支在生产里没有调用方（前端只走 confirmed:true），
+                //   留着只会让「第一步有两个入口」的结构一直存在——删掉它，第一步只留 preview 一个。
+                const confirmed = body?.confirmed === true || Number(body?.confirmed) === 1
+                if (!confirmed) {
+                  return sendJson(res, 200, { ok: false,
+                    why: '旧缓存清理只接受确认后的清单（confirmed），请走预览接口重新确认',
+                    data: { removed: 0, needRepreview: true } })
+                }
+                // 核验删除方式：与当前根清理、gen 清理共用同一份取法（非法值先停，请求体只是一次性覆盖）。
+                const dm = clearDeleteModeOf(body)
+                if (dm.bad) return sendJson(res, 400, { ok: false, why: dm.why })
+                const mode = dm.mode
+                // 确认清单是这一步的全部输入：缺了就停，绝不对「当下全部对象」授权。
+                //   协议只认 items 一个字段（confirmItems 是两步确认错误结构留下的别名）。
+                //   传了已废弃的 confirmItems 一律拒绝，不静默走另一条路。
+                if (body && Object.prototype.hasOwnProperty.call(body, 'confirmItems')) {
+                  return sendJson(res, 200, { ok: false,
+                    why: '确认清单字段名已收敛为 items，confirmItems 不再接受。请重新预览后按 items 提交',
+                    data: { removed: 0, needRepreview: true } })
+                }
+                const confirmedItems = Array.isArray(body?.items) ? body.items : null
+                if (!confirmedItems?.length) {
+                  return sendJson(res, 200, { ok: false,
+                    why: '确认清单缺失，已停止（没删任何文件）。请重新预览确认',
+                    data: { removed: 0, needRepreview: true } })
+                }
+                const v = legacyViewThrottled(true) // 新检查只负责拒绝失去资格的对象。
+                const fresh = v.planned?.items || []
+                const targets = []
+                const stale = []
+                const seen = new Set()
+                const previewId = typeof confirmedItems[0]?.confirmToken === 'string' ? confirmedItems[0].confirmToken.split('.')[0] : null
+                const saved = legacyPreviews.get(previewId)
+                const preview = saved && saved.mode === mode && saved.expires > Date.now() ? saved : null
+                for (const ci of confirmedItems) {
+                  if (seen.has(ci?.id)) continue
+                  seen.add(ci?.id)
+                  const hit = fresh.find((f) => f.id === ci?.id)
+                  const hasTok = typeof ci?.confirmToken === 'string' && ci.confirmToken.length > 0
+                  const match = preview?.items.get(ci?.id)
+                  const item = hasTok && match?.confirmToken === ci.confirmToken ? match : null
+                  if (item && legacyItemStillMatches(item, hit)) targets.push(item)
+                  else {
+                    const blocked = item && (v.planned?.skipped || []).find((s) => s.path === item.lockRoot || s.path === item.path)
+                    stale.push({ kind: blocked?.kind || 'changed', name: item?.name || String(ci?.name || ci?.id || ''),
+                      why: !hasTok ? '这次没有确认凭据，已保留，请重新预览'
+                        : !item ? '这次的确认凭据用不了（可能是旧预览），已保留，请重新预览'
+                        : blocked?.reason ? `${blocked.reason}。请重新预览`
+                        : '预览后内容已变化（同长改写也算）或清理资格已失效，已保留，请重新预览' })
+                  }
+                }
+                if (!targets.length) {
+                  // stale 明细必须带回：缺凭据与验不过的 why 不同，全失败时更要让前端看得到区分，
+                  //   否则上面刚写好的「没有确认凭据 / 内容已变化」两种提示在这条早返回里被丢掉。
+                  return sendJson(res, 200, { ok: false,
+                    why: '这些条目这次都没能核实，一个都没删。请重新预览确认',
+                    data: { removed: 0, needRepreview: true, skipped: stale,
+                      receipt: cleanupReceipt({ skipped: stale }, { removedFiles: 0, removedItems: 0, needRepreview: true }) } })
+                }
+                // 可选注入 ctx.biliWatchRecycleProbe：仅服务判据隔离环境依赖（与 ctx.biliWatchOpenDir
+                //   同一套做法）。真宿主不设这个属性，照走 defaultProbe，行为完全不变。
+                //   ⚠ 必须包 try：cordis Proxy 读未声明属性直接抛，typeof 也挡不住。
+                const r = clear({ items: targets }, {
+                  mode, root: legacyHome(), lockTtlMs: lockTtlMs(),
+                  ...cleanupProbeOf(ctx),
                 })
+                legacyViewAt = 0 // 清完让旧缓存视图失效，下一次 /status 看到真实结果
+                invalidateCacheStat()
+                const partial = r.failed.length > 0 || (r.overflow?.count || 0) > 0
+                const skippedNote = r.failed.length ? `；${r.failed.length} 项删不掉` : ''
+                try { ctx.logger?.info?.(`[dsh-bili-watch] 旧缓存清理：删 ${r.removed} 项 / ${r.bytes} 字节${skippedNote}`) } catch {}
+                const skipped = [...stale, ...r.changed]
+                // K4-B X06-F13：清理回执顶层/嵌套 why 统一脱敏（含 stale 条目的原因与失败项）。
+                return sendJson(res, 200, sanitizeWhyFields({ ok: !partial && !(skipped.length && r.removed === 0),
+                  why: partial ? `部分失败：${r.failed.length} 项删不掉${r.overflow?.count ? `，回收站空间不足跳过 ${r.overflow.count} 项` : ''}` : undefined,
+                  data: { removed: r.removed, bytes: r.bytes, failed: r.failed, skipped, needRepreview: skipped.length > 0, mode,
+                    receipt: cleanupReceipt({ ...r, skipped }, { removedFiles: r.removedFiles, removedItems: r.removed, needRepreview: skipped.length > 0 }),
+                    recycled: r.recycled || [], direct: r.direct || [], overflow: r.overflow || { count: 0, bytes: 0 } } }))
+              }
+              if (req.method === 'POST' && url.pathname === '/api/bili-watch/cache/open') {
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                // 只接受「当前写入根」和 discover 报出的旧根，绝不打开前端传入的任意路径。
+                const v = legacyViewThrottled(true)
+                const cur = v.discovered?.currentRoot
+                const which = String(body?.which || 'current')
+                let target = null
+                if (which === 'current') target = cur
+                else if (which.startsWith('id:')) {
+                  // 稳定 id（路径摘要），刷新/重排后仍指向用户点的那一处；失效时明确 410。
+                  const want = which.slice('id:'.length)
+                  const known = [...(v.discovered?.found || []), ...(v.discovered?.unreadable || [])]
+                  const hit = known.find((c) => itemId(c.path) === want)
+                  if (hit) target = hit.path
+                  else return sendJson(res, 410, { ok: false, why: '你点开的旧缓存位置已不在列表中（可能已刷新或清理），请重新查看后再打开' })
+                } else if (which.startsWith('candidate:')) {
+                  // 兼容老前端：按 found 下标定位，新面板不再用这条路。
+                  const n = Number(which.slice('candidate:'.length))
+                  const c = (v.discovered?.found || [])[n]
+                  if (c) target = c.path
+                }
+                if (!target || !existsSync(target)) {
+                  return sendJson(res, 400, { ok: false, why: '只能打开当前缓存目录或面板列出的旧缓存目录，路径无效' })
+                }
+                try {
+                  // 用入口已经解析好的 openDir；越权请求到不了这里（比只看 400 更严）。
+                  if (openDir) openDir(target)
+                  else if (isWin()) runSpawn('explorer.exe', [target], { detached: true, stdio: 'ignore' }).unref?.()
+                  else runSpawn('open', [target], { detached: true, stdio: 'ignore' }).unref?.()
+                  return sendJson(res, 200, { ok: true, data: { opened: maskAbs(target) } })
+                } catch (e) {
+                  return sendJson(res, 500, { ok: false, why: `打开目录失败：${String(e?.message || e)}` })
+                }
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/download') {
-                const body = await readJsonBody(req)
-                const targets = Array.isArray(body?.targets) ? body.targets.map(String) : [String(body?.target ?? '')]
-                const results = targets.map((t) => runDownload(t))
-                const started = results.filter((r) => r.started).length
-                return sendJson(res, started ? 200 : 400, { ok: started > 0, data: { results, started } })
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                // K3 A07-F04：缺目标 / 空目标 / 非字符串目标在启动下载与扫描依赖之前 400 拒绝（以前空 body 会变成 [''] 调 runDownload('')）
+                const rawTargets = Array.isArray(body.targets) ? body.targets : (body.target !== undefined ? [body.target] : [])
+                if (!rawTargets.length || !rawTargets.every((t) => typeof t === 'string' && t.trim().length > 0)) {
+                  return sendJson(res, 400, { ok: false, why: '缺少有效的下载目标（target 或 targets），未启动任何下载' })
+                }
+                const targets = rawTargets.map((t) => t.trim())
+                // 2026-12-23 面板首批（D-O30）：操作时重判下载资格，不是只信面板按钮的置灰。
+                //   资格规则来自 lib/dep-actions.mjs（与 /status 行上的 actions.download 同一份）：
+                //   已就绪、平台不适用、不可安装、凭证一律拒绝且不拉子进程；忙碌给具体原因。
+                //   'all' 与未知目标不进行表，交给 runDownload 自己的白名单/冲突判定。
+                let rowsNow = []
+                try { rowsNow = await depRows() } catch {}
+                const rowById = new Map(rowsNow.map((r) => [r.id, r]))
+                const decided = targets.map((t) => {
+                  const row = rowById.get(t)
+                  if (!row) return { t, gate: null }
+                  return { t, gate: row.actions?.download || null }
+                })
+                const results = decided.map(({ t, gate }) => {
+                  if (gate && gate.allowed === false) return { started: false, why: gate.why || `不支持的依赖：${t}` }
+                  if (gate && gate.busy) return { started: false, why: gate.busyWhy || '已有依赖操作在跑，等它结束再试' }
+                  return runDownload(t)
+                })
+                // A 批第 2 段：部分目标启动失败时 ok 可能是 true，results[].why 仍可能是带本机路径的
+                // 锁占用/不支持目标文本，统一在失败说明字段上脱敏（成功结果的 log/outLog 字段不动）。
+                const safeResults = results.map((r) => (r && typeof r.why === 'string' ? { ...r, why: sanitizeWhy(r.why) } : r))
+                const started = safeResults.filter((r) => r.started).length
+                return sendJson(res, started ? 200 : 400, { ok: started > 0, data: { results: safeResults, started } })
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/delete') {
-                const body = await readJsonBody(req)
-                const targets = Array.isArray(body?.targets) ? body.targets.map(String) : [String(body?.target ?? '')]
-                const r = deleteDeps(targets)
-                return sendJson(res, 200, { ok: true, data: r })
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                const targets = normalizeDeleteTargets(body?.targets ?? body?.target)
+                const confirmed = isCredentialConfirmed(body?.confirmed)
+                // 2026-12-23 面板首批（G02-F11）：凭证确认闸在后端，不靠前端先弹窗。
+                //   未确认时只把 credential 切出（其它目标照常执行），结果按原 targets 顺序
+                //   混在同一份 results/deleted/skipped 里；确认值只认 true / 1 / '1'。
+                //   deleteDeps 只执行、不判确认值，内部按 id 逐目标回执。
+                const credBlocked = !confirmed && targets.includes('credential')
+                const runTargets = credBlocked ? targets.filter((t) => t !== 'credential') : targets
+                const core = deleteDeps(runTargets)
+                let out = core
+                if (credBlocked) {
+                  const blockedWhy = '删除登录凭证需要显式确认（confirmed: true），本次未执行'
+                  const byId = new Map(core.results.map((x) => [x.id, x]))
+                  byId.set('credential', makeDeleteResult('credential', 'skipped', blockedWhy))
+                  const ordered = targets.map((t) => byId.get(t)).filter(Boolean)
+                  out = { ...summarizeDeleteResults(ordered), results: ordered }
+                }
+                return sendJson(res, 200, { ok: true, data: { targets, confirmed, ...out } })
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/qr') {
                 const r = await loginQr()
@@ -3267,14 +4927,16 @@ function registerPanelRoute(ctx) {
                   // 兜底异常只回固定短语；原始异常留宿主日志。日志只记异常类型与简短消息，
                   //   且剥掉可能的凭证字段名——常驻进程日志也不写凭证内容。
                   const em = String(e?.message || e)
-                  const safe = em.replace(/sessdata|bili_jct|buvid3|buvid4|cookie/gi, '[redacted]').slice(0, 160)
+                  // A 批第 2 段：共用脱敏规则，同时保留登录日志原有的字段名剥离与 160 字符短日志口径。
+                  const safe = sanitizeLoginLogMessage(em)
                   try { ctx.logger?.warn?.(`[dsh-bili-watch] 检查登录状态失败（${e?.name || 'Error'}）：${safe}`) } catch {}
                   r = { ok: false, state: 'unknown', why: '暂时无法确认：本地检查过程出错' }
                 }
                 return sendJson(res, 200, r)
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/login/poll') {
-                const body = await readJsonBody(req)
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
                 // E4-03（2026-10-30，P1）：轮询里 fetch 抛错（断网 / 8 秒超时）原来直接冒到最外层 catch，
                 //   回 { ok:false, why }——没有 state。前端拿 state 分分支，认不出就按「等待中」无限重试。
                 //   轮询接口的返回形状必须永远带 state，异常也在这里就地收口。
@@ -3288,41 +4950,60 @@ function registerPanelRoute(ctx) {
                 return sendJson(res, 200, r)
               }
               if (req.method === 'POST' && url.pathname === '/api/bili-watch/config') {
-                const body = await readJsonBody(req)
+                const body = await readBodyOrReply(req, res)
+                if (!body) return
+                // K3 A07-F04：先做全部字段的纯校验，任一非法在任何写盘之前 400（原来先写 ui-config 再发现 deleteMode 非法，
+                // 或先写 ui/cache/deps 再发现调参非法，留下半份已写入状态）。合法空对象 {} 不写任何文件、直接回当前配置。
+                const hasOwn = (k) => Object.prototype.hasOwnProperty.call(body, k)
+                for (const k of ['hintDismissed', 'activationSeen', 'showInSettings', 'autoHint']) {
+                  if (hasOwn(k) && typeof body[k] !== 'boolean') return sendJson(res, 400, { ok: false, why: `${k} 必须是布尔值，未写入任何配置` })
+                }
                 const patch = {}
                 if (typeof body?.hintDismissed === 'boolean') patch.hintDismissed = body.hintDismissed
                 if (typeof body?.activationSeen === 'boolean') patch.activationSeen = body.activationSeen
                 if (typeof body?.showInSettings === 'boolean') patch.showInSettings = body.showInSettings
                 if (typeof body?.autoHint === 'boolean') patch.autoHint = body.autoHint
-                const next = writeUiCfg(patch)
-                // A2（2026-10-27）：面板「保存规则」把 days/maxMb POST 到这里，以前被静默丢。
-                //   落到 cache-config.json（与 /cache/clear 同源），不写进 ui-config.json。
-                let rule = null
-                let cacheErr = null
-                // A1（0.4.8）：原来两段分支各自调 writeCacheCfg(days, maxMb) 整体覆写，
-                //   只传 maxMb 的那段就是漏点。合成一个 patch 一次写盘，「漏传 = 不改」。
+                if ((hasOwn('days') && (typeof body.days !== 'number' || !Number.isFinite(body.days) || body.days <= 0)) ||
+                  (hasOwn('maxMb') && (typeof body.maxMb !== 'number' || !Number.isFinite(body.maxMb) || body.maxMb <= 0))) {
+                  return sendJson(res, 400, { ok: false, why: 'days / maxMb 必须是正数 number，未写入任何配置' })
+                }
+                if (hasOwn('autoClean') && typeof body.autoClean !== 'boolean') {
+                  return sendJson(res, 400, { ok: false, why: 'autoClean 必须是布尔值，未写入任何配置' })
+                }
                 const cachePatch = {}
                 if (Number.isFinite(body?.days) && body.days > 0) cachePatch.days = Math.max(1, Math.floor(body.days))
                 if (Number.isFinite(body?.maxMb) && body.maxMb > 0) cachePatch.maxMb = Math.max(100, Math.floor(body.maxMb))
                 if (typeof body?.autoClean === 'boolean') cachePatch.autoClean = body.autoClean
-                // 0.4.10 第 4 项：三档删除方式进面板。非法值直接 400，不静默回落成 permanent，
-                //   否则用户选了 A、界面显示 B、clean 又按 B 执行，失败时无从定位。
-                if (typeof body?.deleteMode === 'string') {
-                  if (!DELETE_MODES.includes(body.deleteMode)) {
-                    return sendJson(res, 400, { ok: false, why: '删除方式须为 permanent / recycle / smart' })
+                if (hasOwn('deleteMode')) {
+                  if (typeof body.deleteMode !== 'string' || !DELETE_MODES.includes(body.deleteMode)) {
+                    return sendJson(res, 400, { ok: false, why: '删除方式须为 permanent / recycle（旧值 smart 读作 recycle）' })
                   }
                   cachePatch.deleteMode = body.deleteMode
                 }
-                // 0.4.10 第 3 项：默认输出目录与 CLI 共用 deps-config.json 的 defaultOut，
-                //   走 writeDepsCfg 合并写（保留用户原有配置），不另开第四份配置文件。
-                let outErr = null
                 let outValue = null
-                if (typeof body?.defaultOut === 'string') {
+                if (hasOwn('defaultOut')) {
+                  if (typeof body.defaultOut !== 'string') {
+                    return sendJson(res, 400, { ok: false, why: '默认输出目录必须是字符串（清空请传空字符串），未写入任何配置' })
+                  }
                   const v = body.defaultOut.trim()
-                  if (v.length > 500) return sendJson(res, 400, { ok: false, why: '默认输出目录过长（上限 500 字符）' })
+                  if (v.length > 500) return sendJson(res, 400, { ok: false, why: '默认输出目录过长（上限 500 字符），未写入任何配置' })
+                  outValue = v
+                }
+                const tuneBody = TUNING_KEYS.some((k) => hasOwn(k)) ? body : null
+                if (tuneBody) {
+                  const pre = validateTuningPatch(tuneBody)
+                  if (!pre.ok) return sendJson(res, 400, { ok: false, why: `参数保存失败：${pre.bad.join('；')}` })
+                }
+
+                // —— 校验全部通过后才进入写盘阶段 ——
+                const next = Object.keys(patch).length ? writeUiCfg(patch) : uiCfg()
+                let rule = null
+                let cacheErr = null
+                let outErr = null
+                if (outValue !== null) {
+                  const v = outValue
                   const w = writeDepsCfg({ defaultOut: v })
                   if (!w.ok) outErr = w.why || '未知错误'
-                  else outValue = v
                 }
                 if (Object.keys(cachePatch).length) {
                   const wc = writeCacheCfg(cachePatch)
@@ -3332,16 +5013,11 @@ function registerPanelRoute(ctx) {
                   if (typeof body?.deleteMode === 'string') rule.deleteMode = saved.deleteMode
                 }
                 if (outErr) return sendJson(res, 500, { ok: false, why: `默认输出目录保存失败：${outErr}` })
-                // 参数分层（阶段B）：白名单键写进 deps-config.json，表外的键忽略、不报错。
-                // 值为 null = 恢复默认（从文件里删掉该键，回落到常量）；值非法 = 400 报错（D-01/D-02）。
-                let tuneErr = null
-                let tuneCode = 500
-                if (TUNING_KEYS.some((k) => body && Object.prototype.hasOwnProperty.call(body, k))) {
-                  const w = writeTuning(body)
-                  if (!w.ok) { tuneErr = w.why || '未知错误'; tuneCode = w.code || 500 }
-                }
-                if (tuneErr) return sendJson(res, tuneCode, { ok: false, why: `参数保存失败：${tuneErr}` })
                 if (cacheErr) return sendJson(res, 500, { ok: false, why: `清理规则保存失败：${cacheErr}` })
+                if (tuneBody) {
+                  const w = writeTuning(tuneBody)
+                  if (!w.ok) return sendJson(res, w.code || 500, { ok: false, why: `参数保存失败：${w.why || '未知错误'}` })
+                }
                 return sendJson(res, 200, { ok: true, data: { ...next, ...(rule || {}), ...(outValue !== null ? { defaultOut: outValue } : {}), tuning: readTuning() } })
               }
               sendJson(res, 404, { ok: false, why: 'not found' })

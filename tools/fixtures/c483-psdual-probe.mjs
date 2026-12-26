@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { mkdtempSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
+import { createResumePowerShellRunner } from './resume-powershell-utf8.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -22,6 +23,7 @@ const PS51 = 'C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
 const PS7 = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'pwsh.exe')
 
 const tmp = mkdtempSync(join(tmpdir(), 'psdual-'))
+const runUtf8 = createResumePowerShellRunner(tmp)
 const emptyCfg = join(tmp, 'empty.gitconfig'); writeFileSync(emptyCfg, '')
 const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: emptyCfg, GIT_CONFIG_SYSTEM: emptyCfg,
   GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' }
@@ -56,10 +58,8 @@ const apiBase = `http://127.0.0.1:${port}`
 const runOne = (exe, name) => {
   const { repo } = setup(name)
   const body = join(tmp, name + '-body.md'); writeFileSync(body, 'dual run body\n', 'utf8')
-  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', REL,
-    '-Source', source, '-Release', repo, '-ResumeGit', '-ReleaseApiBase', apiBase,
-    '-ResumeBodyFile', body, '-ResumeTimeoutSec', '20']
-  const r = spawnSync(exe, args, { cwd: repo, env: gitEnv, encoding: 'utf8', timeout: 90000, maxBuffer: 4 * 1024 * 1024 })
+  const r = runUtf8(exe, { script: REL, source, release: repo, apiBase, bodyFile: body, timeoutSec: 20 },
+    { cwd: repo, env: gitEnv })
   const out = (r.stdout || '') + (r.stderr || '')
   const ls = git(['ls-remote', 'origin'], repo)
   return {

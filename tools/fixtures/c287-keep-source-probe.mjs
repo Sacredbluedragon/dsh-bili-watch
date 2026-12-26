@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as paramsNs from '../../lib/params.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 // 命名空间 + 可选调用：实现未落地时夹具仍能把主态实验跑完（只是纯函数那组为 undefined），
 // 不把「脚本崩」伪装成判据红。夹具 stdout 与 stderr 会被拼起来当 JSON 解析，禁止写调试输出。
@@ -41,7 +42,7 @@ function mkEnv(cache) {
 
 function seed(dir) {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   mkdirSync(join(dir, BV), { recursive: true })
   writeFileSync(join(dir, BV, 'meta.json'), JSON.stringify({ bv: BV }) + '\n')
   writeFileSync(join(dir, BV, 'text.txt'), 'A'.repeat(111))
@@ -84,6 +85,8 @@ function run(look, args, cache) {
 
 /** 一组完整实验：造树 → 前快照 → 真跑 CLI → 后快照。不在夹具里下结论。 */
 function experiment(look, args, cache) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache)
   const before = snap(cache)
   const cli = run(look, args, cache)
@@ -102,7 +105,7 @@ try {
   result.plain = experiment(LOOK, ['clean', '--all'], join(tmp, 'cache-plain'))
   // ③ 带值写法与 --help 优先，都是同一个出口的边界。
   result.eqForm = experiment(LOOK, ['clean', '--all', '--keep-source=1'], join(tmp, 'cache-eq'))
-  result.help = run(LOOK, ['clean', '--help', '--keep-source'], join(tmp, 'cache-keep'))
+  result.help = run(LOOK, ['clean', '--help', '--keep-source'], join(tmp, 'cache-keep', SPECIAL_ROOT_NAME))
 
   // 副本树：结构上与仓库同形，look.mjs 的 ../lib 解析到副本里的参数表。
   // 逐文件复制：Windows 上整目录 cpSync 在这台机器会把进程直接带走（rc=127、无异常）。

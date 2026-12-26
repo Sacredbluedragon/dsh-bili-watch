@@ -21,12 +21,12 @@
  */
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { join, dirname } from 'node:path'
+import { join, dirname, relative, isAbsolute } from 'node:path'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, copyFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { startMockBili } from './bili-mock.mjs'
 import { findFfmpeg } from '../../lib/media.mjs'
-import { framesDir, framesDirName } from '../../lib/frames.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = fileURLToPath(import.meta.url)
 const ROOT = join(dirname(HERE), '..', '..')
@@ -50,19 +50,25 @@ const out = {
 
 // 独立临时树：缓存 / home / 工作目录 / 看守日志 / guard 脚本全在这里，跑完清理。
 const temp = mkdtempSync(join(tmpdir(), 'bw-c529-'))
-const cache = join(temp, 'cache')
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cache = join(temp, SPECIAL_ROOT_NAME)
 const home = join(temp, 'home')
 const work = join(temp, 'work')
 const escapeLog = join(temp, 'escape.jsonl')
 const selftestLog = join(temp, 'selftest-escape.jsonl')
 const guardFile = join(temp, 'guard-preload.mjs')
 mkdirSync(cache, { recursive: true })
-writeFileSync(join(cache, '.bili-watch-root'), '') // 让 pickCacheDir 不拼子目录
+writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() })) // 根标记（现在不参与认领，写上无害）
 mkdirSync(home, { recursive: true })
 mkdirSync(work, { recursive: true })
 writeFileSync(escapeLog, '')
 writeFileSync(selftestLog, '')
-out.hermetic.cacheUnderTmp = cache.startsWith(tmpdir())
+// 隔离断言按「路径关系」判，不按字符串前缀（0124 单）：Windows 下 TEMP 可能是正斜杠
+//   （TEMP=D:/x），而 mkdtemp/join 产出反斜杠，cache.startsWith(tmpdir()) 会误判 false。
+//   这里只问「cache 是否落在本次 mkdtemp 树内」，与 TEMP 的写法、盘符、中文/空格路径无关。
+const relToTemp = relative(temp, cache)
+out.hermetic.cacheRelToTemp = relToTemp
+out.hermetic.cacheUnderTmp = relToTemp !== '' && !relToTemp.startsWith('..') && !isAbsolute(relToTemp)
 
 // 看守 preload：B 站四域名 → mock；127.0.0.1 → 原样；其它外部 → 记日志 + 抛错。
 // 用数组 join 而非模板字符串，避免外层把 guard 内的 ${} 当插值。
@@ -109,7 +115,7 @@ try {
       { encoding: 'utf8', timeout: 60000 })
     if (g.status !== 0) throw new Error('造夹具 jpg 失败：' + String(g.stderr || '').slice(-200))
   }
-  const dir = framesDir(cache, framesDirName(MOCK_BV, 1, '5s'))
+  const dir = join(cache, MOCK_BV, 'frames', 'p1', '5s')
   mkdirSync(dir, { recursive: true })
   const files = []
   for (let i = 1; i <= 9; i++) {

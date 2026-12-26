@@ -32,8 +32,10 @@ export const GLOBAL_ALLOW = Object.freeze([
   'Array',   // isArray：fmtSkippedNote / rowBusy / anyDownloading / lockNote / readDownloadResp
   'Boolean', // .filter(Boolean)：readDownloadResp
   'Date',    // new Date(t)：fmtTime
+  'Map',     // new Map：scopeSelection 的 token→bytes 计划表
   'Math',    // Math.round：tuneDefaultLabel
   'Number',  // Number.isFinite / Number.isNaN：fmtTime / lastRunDetail / tuneDefaultLabel
+  'Set',     // new Set：genExtrasInSelection / scopeSelection / 勾选去重
   'String',  // String(...)：fmtDelMsg / fmtSkippedNote / fmtTime
 ])
 const ALLOW = new Set(GLOBAL_ALLOW)

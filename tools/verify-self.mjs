@@ -199,7 +199,10 @@ check('C271【主判据】--only 只跑匹配判据、未跑提示必在、默�
   //    PASS 行数」不再成立（分母被折叠了），改成「汇总 === 逐条 PASS + 计数行里的 N」。
   //    守的仍是同一件事：汇总行不许撒谎。牙没松 —— 计数行写错数照样红。
   if (!CHILD) {
-    const full = runVerify([])
+    // 2026-12-11：主闸改成裸命令不跑判据（exit 2 打印用法），全量必须显式 --full。
+    //   这条判据守的「全量路径」原样保留，只是参数从「空数组」换成「--full」——
+    //   空数组现在不派生任何判据，拿它当全量证据会绿得毫无意义。
+    const full = runVerify(['--full'])
     const o = full.stdout || ''
     const childFail = (o.match(/^FAIL  .*$/m) || [''])[0]
     must(full.status === 0,
@@ -248,9 +251,10 @@ check('C272【主判据】默认全量 stdout ≤ 2 KB（硬数 2048），PASS �
   must(rendered.lines.some((l) => l === '[271 条 PASS 未列明细，加 --verbose 看]'),
     'C272：折叠计数行缺失或数字不对')
 
-  // ② 真跑：默认路径的 stdout 才是「全绿时」那句话指的 stdout。
+  // ② 真跑：全量路径的 stdout 才是「全绿时」那句话指的 stdout。
+  //    2026-12-11：主闸裸命令改成不跑判据后，这里必须显式 --full，否则拿到的是用法提示。
   if (!PROBE_CHILD) {
-    const r = runVerify([])
+    const r = runVerify(['--full'])
     const out = r.stdout || ''
     const bytes = Buffer.byteLength(out, 'utf8')
     must(r.status === 0, `C272：默认路径真跑 rc=${r.status}`)
@@ -278,8 +282,10 @@ check('C274【主判据】--verbose 逐条全明细，与默认路径只差 PASS
     .replace(/^\d+ 通过 \/ \d+ 失败 \/ \d+ 跳过$/, '<SUMMARY>')
     .trimEnd())
   if (PROBE_CHILD) { lightSkip('C274'); return }
-  const lean = runVerify([])
-  const full = runVerify(['--verbose'])
+  // 2026-12-11：两条路径都要显式带 --full。主闸裸命令与「只带 --verbose」现在都 exit 2
+  //   打印用法，拿它们当全量证据会拿到用法文本，断言变成在验用法格式。
+  const lean = runVerify(['--full'])
+  const full = runVerify(['--full', '--verbose'])
   must(lean.status === 0 && full.status === 0, 'C274：双路径真跑有非 0 退出')
   const a = lean.stdout || '', b = full.stdout || ''
   // ① 全明细形态：每条 PASS 独立一行，行数 === 汇总通过数；不许有折叠行。
@@ -342,9 +348,10 @@ check('C277【主判据】不加 --fast 时仍是全量：默认路径无分档�
   must(fastNoticeLine(3, 4, true) === '[--fast] 本次跳过 3 条含子进程判据，其余 4 条已跑',
     'C277：active 提示行形态不对')
   if (PROBE_CHILD) { lightSkip('C277'); return }
-  // ② 真跑双路径：默认无分档提示，且汇总通过数 === --verbose 逐条 PASS 行数（一条没跳）。
-  const lean = runVerify([])
-  const full = runVerify(['--verbose'])
+  // ② 真跑双路径：全量（不带 --fast）无分档提示，且汇总通过数 === --verbose 逐条 PASS 行数（一条没跳）。
+  //    2026-12-11：两条都要显式 --full，裸命令与「只带 --verbose」现在都 exit 2。
+  const lean = runVerify(['--full'])
+  const full = runVerify(['--full', '--verbose'])
   must(lean.status === 0 && full.status === 0,
     `C277：双路径真跑有非 0 退出（lean=${lean.status}, full=${full.status}）`)
   const a = lean.stdout || '', b = full.stdout || ''
@@ -384,12 +391,13 @@ check('C284【主判据】--only C124b 能选中、C124 前缀不退化、W-07 �
   return `C124b ${nb[1]} 条 / C124 ${na[1]} 条（≥）/ W-07 1 条`
 })
 
-check('C286【主判据】--only 提示行分母与默认全量汇总行合计同源', () => {
+check('C286【主判据】--only 提示行分母与全量汇总行合计同源', () => {
   if (PROBE_CHILD) { lightSkip('C286'); return }
-  const lean = runVerify([])
-  must(lean.status === 0, `C286：默认路径真跑 rc=${lean.status}`)
+  // 2026-12-11：全量必须显式 --full，裸命令现在 exit 2 打印用法、没有汇总行。
+  const lean = runVerify(['--full'])
+  must(lean.status === 0, `C286：全量真跑 rc=${lean.status}`)
   const m = /(\d+) 通过 \/ (\d+) 失败 \/ (\d+) 跳过/.exec(lean.stdout || '')
-  must(m, 'C286：默认路径没有汇总行')
+  must(m, 'C286：全量路径没有汇总行')
   const sum = Number(m[1]) + Number(m[2]) + Number(m[3])
   const none = runVerify(['--only', 'C999999'])
   must(none.status === 1, 'C286：不存在的编号没 exit 1')
@@ -446,12 +454,13 @@ check('C295【主判据】元判据解析子进程输出时 SKIP/PASS/FAIL 三�
   must(pPass + pSkip + pFail === 3,
     `C295 方向二：逐行三向 PASS/FAIL/SKIP ${pPass}/${pFail}/${pSkip} 合计 ≠ 3（不守恒）`)
 
-  // 方向一（只在父进程做）：runVerify([]) 是元判据的取证子进程，一律带 PROBE_CHILD=1。
+  // 方向一（只在父进程做）：runVerify(['--full']) 是元判据的取证子进程，一律带 PROBE_CHILD=1。
   //   在取证子进程里再调它会自举递归 —— 这不是「把 SKIP 排除在证据外」，是取证链的层次。
+  //   2026-12-11：全量取证必须显式 --full，裸命令现在 exit 2、rc 不为 0。
   if (PROBE_CHILD || process.env.BW_VERIFY_C271_CHILD === '1') {
     return '方向二 3 条全真跑且三向守恒；方向一在父进程取证（本进程是取证子进程，跳过防自举）'
   }
-  const probe = runVerify([])
+  const probe = runVerify(['--full'])
   const o = `${probe.stdout || ''}${probe.stderr || ''}`
   must(probe.status === 0, `C295 方向一 rc=${probe.status}：${o.slice(-300)}`)
   const m = /(\d+) 通过 \/ (\d+) 失败 \/ (\d+) 跳过/.exec(o)

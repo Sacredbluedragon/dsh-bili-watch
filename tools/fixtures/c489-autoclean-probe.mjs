@@ -12,6 +12,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '../..')
@@ -28,8 +29,9 @@ function mkRoot(tag) {
   const root = mkdtempSync(join(tmpdir(), 'bw-c489-' + tag + '-'))
   const home = join(root, 'home'); mkdirSync(home, { recursive: true })
   const deps = join(root, 'deps'); mkdirSync(deps, { recursive: true })
-  const cache = join(root, 'cache'); mkdirSync(cache, { recursive: true })
-  writeFileSync(join(cache, '.bili-watch-root'), '')
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  const cache = join(root, SPECIAL_ROOT_NAME); mkdirSync(cache, { recursive: true })
+  writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   const bv = join(cache, 'BV1aaaaaaaaa'); mkdirSync(bv, { recursive: true })
   writeFileSync(join(bv, 'meta.json'), JSON.stringify({ files: ['BV1aaaaaaaaa-01.jpg'], at: Date.now() }))
   const jpg = join(bv, 'BV1aaaaaaaaa-01.jpg')

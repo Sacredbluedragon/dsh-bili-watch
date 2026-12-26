@@ -1,6 +1,7 @@
 // C437 取证夹具：真编译产品 lookup+splitNextStep+trimForModel，桩 runLook 回放真跑 fixture。
 // 判据 spawnSync 本脚本取 JSON 后下断言；形状全部由产品函数体产出，夹具不拼 parts。
 import { readFileSync } from 'node:fs'
+import { SLASH_COMMAND_NAMES } from '../../lib/host-commands.mjs'
 const ROOT = new URL('../../', import.meta.url)
 const src = readFileSync(new URL('index.js', ROOT), 'utf8')
 const keys = readFileSync(new URL('lib/keys.mjs', ROOT), 'utf8')
@@ -24,11 +25,11 @@ const prelude = fnBody(keys, 'cutCp')
 const runLook = async () => ({ code: 1, err, out, ms: 1 })
 const body = prelude + '\n' + ['splitNextStep','lookup','trimForModel'].map((n) => fnBody(src, n)).join('\n') +
   '\nreturn { splitNextStep, lookup, trimForModel }'
-const { lookup, trimForModel } = new Function('runLook','COMMANDS','writeLastRun','extractWrittenPath',
-  'suggestFlag','NEXT_STEP_PREFIX','toolTextCap','toolTextHead','videoDir','join','writeFileSync','TOOL_FILE_SEQ','readTuning', body)(
-  runLook, ['text','frames','ocr','local','clean','login','hot','search','comments'], () => {}, () => null,
+const { lookup, trimForModel } = new Function('runLook','SLASH_COMMAND_NAMES','writeLastRun','extractWrittenPath',
+  'suggestFlag','NEXT_STEP_PREFIX','toolTextCap','toolTextHead','videoDir','join','writeFileSync','TOOL_FILE_SEQ','readTuning','sanitizeWhy', body)(
+  runLook, SLASH_COMMAND_NAMES, () => {}, () => null,
   (x) => String(x), NEXT_STEP_PREFIX, () => 2000, () => 800, () => '/tmp/c437-probe',
-  (a, b) => a + '/' + b, () => {}, 0, () => ({ toolTextCap: 2000, toolHead: 800 })
+  (a, b) => a + '/' + b, () => {}, 0, () => ({ toolTextCap: 2000, toolHead: 800 }), (x) => String(x)
 )
 const r = await lookup({ command: 'text', bv: 'BV17x411c7mD', positionals: [], extra: ['--p','1','--fast'] })
 const combined = String(r && r.text || '')

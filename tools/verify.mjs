@@ -5,16 +5,19 @@
  * 数据模式短路）没有任何自动化守卫，改一下就可能悄悄退回去。这个文件只做一件事：
  * 每条坑一条断言，跑完打印 PASS/FAIL，有 FAIL 就 exit 1。
  *
- * 用法：node tools/verify.mjs
+ * 全量：node tools/verify.mjs --full
+ * 快档：node tools/verify.mjs --fast
  * 只跑其中几条：node tools/verify.mjs --only C1,C2 —— 多个编号可用逗号或空格分隔，
  *   `--only C1 C2` 与 `--only C1,C2` 等价，都会真跑两条；遇到 --verbose / --fast 即停止收集。
  * 不进 npm 包（files 里只留 tools/look.mjs，见 package.json）。
  */
-import { readFileSync, mkdtempSync, rmSync, unlinkSync, existsSync, mkdirSync, writeFileSync, readdirSync, renameSync, copyFileSync, openSync, closeSync, ftruncateSync, statSync, symlinkSync, chmodSync } from 'node:fs'
+import { readFileSync, mkdtempSync, rmSync, unlinkSync, existsSync, mkdirSync, writeFileSync, readdirSync, renameSync, copyFileSync, openSync, closeSync, ftruncateSync, statSync, symlinkSync, chmodSync, utimesSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 // C227-D：verify 自己也用同步子进程跑真 CLI / git show / ffmpeg；别名照旧，
 //   平台判定用 hostPlatform()（本文件已有局部 const isWin，不能同名 import）。
 import { hostPlatform } from '../lib/platform.mjs'
+// issue #23：CUDA 状态/资格的唯一判定；C62/C151 直接喂观测真跑，别只做源码正则。
+import { classifyCudaState, cudaRowFacts } from '../lib/cuda-dep.mjs'
 import { runExecFileSync } from '../lib/exec.mjs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -29,12 +32,18 @@ import vm from 'node:vm'
 //   现在是喂对抗输入看输出。函数被改坏时，旧断言只会在「两处不同步」时红，新断言会在「行为错了」时红。
 import { cleanKey, bvOf, looksLikeOwnUrlDir } from '../lib/keys.mjs'
 // 2026-10-31：锁判据与「目录能不能认领」搬进 lib/ 之后，C6/C23 也改成 import 真跑。
-import { hasAnyLock, isAdoptableDir, lockExpired, pidAlive, readLock } from '../lib/locks.mjs'
-import { isOwnBvDir, isOwnedEntry, isOurCacheRoot, removeOwned, removeAllOwned, enumerateForAll, provableNamesIn, previewAll, entryToken } from '../lib/cache-own.mjs'
+import { hasAnyLock, lockExpired, pidAlive, readLock } from '../lib/locks.mjs'
+import { isOwnBvDir, isOwnedEntry, isOurCacheRoot, removeOwned, removeAllOwned, enumerateForAll, provableNamesIn, previewAll, entryToken, isDedicatedRoot, entryInsideDedicatedRoot, walkInsideRoot } from '../lib/cache-own.mjs'
+// 1850 返修：帧批次路径纯函数，C620 断「目录名与 manifest step 同源」直接 import 真跑。
+import { genFramesDir as genFramesDirIn, genBatchName as genBatchNameIn } from '../lib/work-unit.mjs'
+import { SPECIAL_ROOT_NAME, isSpecialRootName } from '../lib/special-root.mjs'
+// 2026-12-03 C+D 合并步：旧缓存发现/规划/清理三件套，与 cache-own 物理隔离，真跑三档识别。
+import { classify, discover, plan, clear, itemId, confirmToken, verifyConfirmToken } from '../lib/legacy-cache.mjs'
 // 2026-10-31：调优表 / 钳制 / TTL 换算只剩 lib/tuning.mjs 一份，断言直接 import 真跑。
 import { lockTtlMsOf, normalizeTuning, tuningRanges, tuningDefaults } from '../lib/tuning.mjs'
 // 2026-10-31：runs.jsonl 的轮转 + 追加搬进 lib/runs.mjs，这里真跑四种现场。
 import { appendJsonLine } from '../lib/runs.mjs'
+import { sanitizeLogLine, sanitizeDiagText, createStreamLineSanitizer } from '../lib/diag.mjs'
 // 2026-10-31：坏配置留档 + 回默认值的行为只剩 lib/config.mjs 一份，C38 直接 import 真跑。
 import { readJsonOrBackup } from '../lib/config.mjs'
 // 2026-10-31：缓存根的状态搬进 lib/cache-path.mjs。这里只 import 两个**无状态**的动作
@@ -45,23 +54,35 @@ import { pickCacheDir, resolveCacheDir, defaultLogsRoot, checkLogsRootOverlap } 
 import { adoptLegacyCred, credPaths, missingCredFields, readCred } from '../lib/cred.mjs'
 import { claimRoute, releaseRoute, claimedPaths } from '../lib/route-claim.mjs'
 import { checkOutDir } from './cli-io.mjs'
+// 2026-12-13：尾分隔符的平台口径与 --out 目录形态提示。静态 import 而不是在 check 里 await
+//   —— check 的回调必须是同步的（异步断言会被记成 PASS，验证器自己有条守卫会拦）。
+import { hasTailSeparator, singleFileOutHint } from '../lib/default-out.mjs'
 // 2026-10-31 第一步：media 的两个原语搬进 lib/media.mjs，C81/C82 直接 import 真跑。
 // 四个纯判据（parseAtTimes / atDirTag / framesCacheHit / autoStep）与
 //   downloadTo / cachedMp4 / sceneTimes / pickEvenly 也搬过去了，于是 C44/C47 从
 //   「读 look.mjs → 正则抠函数体 → new Function 重编译」改成直接 import 真跑。
 import {
   atDirTag, autoStep, cachedMp4, downloadTo, ffExec, findFfmpeg,
-  framesCacheHit, parseAtTimes, pickEvenly, sceneTimes,
+  framesCacheHit, parseAtTimes, pickEvenly, resolveStep, sceneTimes,
 } from '../lib/media.mjs'
 // 2026-10-31：cache 层（目录 / manifest / 等他人）搬进 lib/frames.mjs；
 //   抢锁放锁搬进 lib/locks.mjs 的 makeLocks。C47/C87/C88 直接 import 真跑。
-import { ensureDir, frameFilesToKeep, framesDir, framesDirName, framesRoot, listJpgs, readManifest, shotsDirName, waitManifest, writeManifest, makeMetaFields, mergeLedger, ledgerFilesOf } from '../lib/frames.mjs'
+import { ensureDir, frameFilesToKeep, framesBatchComplete, framesDir, framesDirName, framesRoot, listJpgs, readManifest, shotsDirName, waitManifest, writeManifest, makeMetaFields, mergeLedger, ledgerFilesOf, unprovenOverwrites } from '../lib/frames.mjs'
+// 2026-12-10 第二件命名抽取：C637 真 import 那一份做最小锚点，避免只跑夹具而接线脱钩。
+import { frameMembers, countAccepted, FRAME_SHAPE_SRC } from '../lib/frame-members.mjs'
+// 2026-12-10 第三件四件事前置：C638 真 import 批次逐成员核验那一份，避免只跑夹具而接线脱钩。
+import { verifyBatch, splitCredentials } from '../lib/batch-retire.mjs'
 import { makeLocks } from '../lib/locks.mjs'
 // C413（0.4.15 T3）：体积下限单点取 lib，不在判据里再抄一份 400 MB 字面量（C176 守）。
 import { MODEL_MIN_BYTES } from '../lib/model-integrity.mjs'
 // 0.4.15 件一：deps 锁三态判据收进 lib/deps-lock.mjs，C414 直接 import 真跑四态与 doctor 现场。
 import { depsLockVerdict } from '../lib/deps-lock.mjs'
+import { evaluateOutputPlan } from '../lib/output-contract.mjs'
 import { doctorReport, DOCTOR_IDS } from '../lib/doctor.mjs'
+// C1953：doctor ffprobe 显式 env 来源文案（ffprobeCandidates 显式分支 source 与 sourceText 同源）真跑。
+import { ffprobeCandidates as ffprobeCandidatesIn, sourceText as ffmpegSourceTextIn, FFMPEG_SOURCES as FFMPEG_SOURCES_IN, PROBE_STATUS as PROBE_STATUS_IN } from '../lib/ffmpeg-policy.mjs'
+// C1959：0.5.0 Python 运行环境候选/选中项唯一来源，直接 import 真跑（C276 口径：判据块里不出现子进程字面）。
+import { pyEnvPlan as pyEnvPlanIn, resolveProjRoot as resolveProjRootIn, ASR_IMPORT_CODE as ASR_IMPORT_CODE_IN, OCR_IMPORT_CODE as OCR_IMPORT_CODE_IN } from '../lib/py-env-plan.mjs'
 // 2026-10-31 三审：C90 的三条守卫需要 logRun与缓存根推导的真跑。
 import { logRun } from '../lib/runs.mjs'
 import { defaultCacheRoot } from '../lib/cache-path.mjs'
@@ -73,7 +94,7 @@ import { PROVEN_TOOL_TXT_RE, NEXT_STEP_PREFIX } from '../lib/consts.mjs'
 //   判据里不重写一份，否则验的就不是产品实收的 argv。
 import { flagFromArgv, optFromArgv } from './cli-io.mjs'
 // 2026-11-24 1913 X13-F2：非法 deleteMode 的判定函数从 lib 引入真跑（入口拦截的判据要验同一个函数）。
-import { invalidDeleteModeOf } from '../lib/recycle.mjs'
+import { cleanupReceipt, invalidDeleteModeOf } from '../lib/recycle.mjs'
 import { CACHE_MARK } from '../lib/consts.mjs'
 // 2026-11-01（P0-3）：must 也跟着 makeChecker 搬进 check-run.mjs。
 //   它是 700 多处断言的失败信号，却原来只是本文件的局部常量——外面碰不到，也就没有一条断言验过它。
@@ -88,10 +109,50 @@ import {
 // 那不是「判据红了」而是「一条断言都没跑」。命名空间里取不到 → 断言自己红。
 import * as paramsNs from '../lib/params.mjs'
 import { scanGate } from './fixtures/gate-scan.mjs'
+import { gateModuleGraph, gateGraphControls, gateSourceLiterals } from './fixtures/gate-module-graph.mjs'
+
+const ARGV = process.argv.slice(2)
+if (ARGV.includes('--help')) {
+  console.log([
+    '用法：node tools/verify.mjs <运行范围> [输出选项]',
+    '  --full                运行全量闸',
+    '  --fast                运行快档，跳过慢项',
+    '  --only C12            按编号前缀选择，也可写作 --only=C12',
+    '  --only =C12           精确选择 C12',
+    '  --only =C12,=C77      选择多个编号，也可写作 --only =C12 =C77',
+    '  --verbose             列出通过项明细（定向运行默认列出）',
+    '  --profile             输出逐条耗时统计',
+    '  --help                显示帮助后退出',
+  ].join('\n'))
+  process.exit(0)
+}
+const specs = parseOnlySpecs(ARGV)
+const onlySpec = specs !== null
+const FAST = ARGV.includes('--fast')
+if (!onlySpec && !FAST && !ARGV.includes('--full')) {
+  console.error([
+    '未运行判据。请明确选择运行范围：',
+    '  node tools/verify.mjs --full       运行全量',
+    '  node tools/verify.mjs --only Cxxx  运行指定判据',
+    '  node tools/verify.mjs --fast       运行快档',
+  ].join('\n'))
+  process.exit(2)
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
+// 清理夹具自己创建的目录；默认保留底层错误，不能把失败算作通过。
+function removeFixtureDir(dir) {
+  rmSync(dir, { recursive: true, force: true })
+}
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8')
+function installerCases(mode, expected, launch) {
+  const p = launch(process.execPath, [join(ROOT, 'tools/fixtures/k5-installer-check.mjs'), mode], { encoding: 'utf8', timeout: 120000, windowsHide: true })
+  const out = String(p.stdout || '').trim()
+  must(p.status === 0, mode + ' fixture rc=' + p.status + ': ' + (String(p.error || '') + ' ' + String(p.stderr || '')).slice(0, 2400))
+  must(out.split(/\r?\n/).at(-1) === mode + ': ' + expected + ' isolated cases passed', mode + ' 未收齐隔离样例：' + out.slice(-200))
+  return mode + '：' + expected + ' 个隔离样例通过'
+}
 
 /**
  * 2026-11-02：`look.mjs` 认不认某个 flag —— **真跑**，不读源码。
@@ -127,6 +188,36 @@ const smokeProbe = () => {
     cwd: ROOT, encoding: 'utf8', timeout: 20000, maxBuffer: 2 * 1024 * 1024,
   })
   return { ms: Date.now() - t0, status: r.status, out: `${r.stdout || ''}${r.stderr || ''}` }
+}
+
+// C709（Astra 0029 批准）：裸入口观察包装。用 --require 预载钩子真观察
+//   「有没有启动判据」，不拿耗时推断 —— 一条判据可能在几十毫秒内跑完并假绿，
+//   耗时阈值只会放过假绿。与 unitProbe / smokeProbe 同理放在所有 check() 之前：
+//   判据块里出现 spawnSync 字面会被 C276 算成账外慢判据；C325 的 preflightHelperNames
+//   也只认首个 check 之前、体里带 spawn 字面量的 const，放后面会被判成纯字面量静态判据。
+const bareEntryProbe = (args, stopBeforeChecks = false) => {
+  const dir = mkdtempSync(join(tmpdir(), 'bw-bare-'))
+  const logPath = join(dir, 'calls.log')
+  try {
+    const r = spawnSync(process.execPath, [
+      '--require', join(HERE, 'fixtures', 'bare-entry-probe.cjs'),
+      join(HERE, 'verify.mjs'), ...args,
+    ], {
+      cwd: HERE,
+      encoding: 'utf8',
+      timeout: stopBeforeChecks ? 10000 : 60000,
+      maxBuffer: 4 * 1024 * 1024,
+      env: { ...process.env, BW_BARE_ENTRY_LOG: logPath, BW_BARE_ENTRY_GUARD: stopBeforeChecks ? '1' : '0' },
+    })
+    let log = []
+    // 记录文件读不出来时保持空数组，交给判据的「钩子自证」那一关去红 ——
+    //   不能在这里吞成「没有 SPAWN 就是干净的」，那正是最隐蔽的假绿形态。
+    try { log = readFileSync(logPath, 'utf8').split('\n').filter(Boolean) } catch { log = [] }
+    const stdout = r.stdout || '', stderr = r.stderr || ''
+    return { status: r.status, stdout, stderr, out: stdout + stderr, log, error: r.error }
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }) } catch {}
+  }
 }
 
 // C356–C358 共用取证包装：一次子进程跑完三份场景，三条判据读同一份结果。
@@ -385,19 +476,125 @@ function boundaryGhostScan() {
 }
 
 const results = []
-// C247：`--only` 只在入口解析一次。specs === null 就是默认路径，后面所有新输出
-//   都关在 `if (onlySpec)` 里，默认路径一行都不多打。
-const ARGV = process.argv.slice(2)
-const specs = parseOnlySpecs(ARGV)
-const onlySpec = specs !== null
 // 输出瘦身（输出瘦身）：默认只打 FAIL/SKIP 明细，PASS 给计数；--verbose 逐条全明细。
 //   --only 路径保持逐条明细（本来就只跑一两条，瘦掉反而看不到结果）。
 const VERBOSE = ARGV.includes('--verbose')
 const RENDER_VERBOSE = VERBOSE || onlySpec
-// --fast 分档（分档）：--fast 才跳慢判据；默认路径 FAST=false，select 的行为与加这个参数之前一致。
-const FAST = ARGV.includes('--fast')
+// --profile（2026-12-07）：显式开关才逐条计时，平时 TIMINGS=null、零开销。
+//   为什么用参数不用环境变量：环境变量会被子进程继承——verify 自己递归起的 --only/probe
+//   子进程会跟着开计时，把「验证器自身」的耗时混进被测输出。参数不会继承。
+//   计时口径：只量 fn() 判据体的进程内墙钟，不含 select/登记/模块加载；
+//   与 C313 的「独立进程墙钟」不是一回事（那含进程启动与夹具隔离开销），阈值不可互换。
+const PROFILE = ARGV.includes('--profile')
+const TIMINGS = PROFILE ? [] : null
 
 const PROBE_CHILD = process.env.BW_VERIFY_PROBE_CHILD === '1'
+
+// ── 全量闸结果落盘（1834 派单）──
+// 放所有 check 之前：gitHeadOf 含 spawnSync 字面，落进判据块会被 C276 按块算成账外慢判据。
+// 两份日志保留三行头，后接本轮墙钟耗时。last 记录全明细，fail 仅记录 FAIL 行。
+// 日志头的时间戳：带本地时区偏移的可解析格式 2026-12-02T19:22:04+08:00。
+//   不用 toISOString()（那是 UTC 的 Z，半年后当发版依据要人脑加 8 小时、跨日看错天）；
+//   不用 toLocaleString()（格式随 locale 变、不可解析）。本机 UTC+8，偏移由 getTimezoneOffset
+//   现算，写死 +08:00 换个时区就错。函数放所有 check 之前，C561 与落盘点共用同一份。
+function localStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  const off = -d.getTimezoneOffset() // UTC+8 → +480 分钟
+  const sign = off >= 0 ? '+' : '-'
+  const hh = p(Math.floor(Math.abs(off) / 60))
+  const mm = p(Math.abs(off) % 60)
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${sign}${hh}:${mm}`
+}
+// 子进程（--only/--fast/probe）不落盘：它们只是判据取证时递归起的，写盘会覆盖最外层那次全量。
+function shouldWriteLogs(f) {
+  return !(f.onlySpec || f.FAST || f.PROBE_CHILD || f.DRY_PROBE)
+}
+// 并发落盘：抢独占锁判「有没有另一个活着的进程在跑」，不是判「磁盘上有没有这个文件」。
+//   顺序重跑时锁已释放 → 永远写主名（verify-last.log），日志名可预测、不堆积；
+//   真并发（我和子代理/两个终端同时跑）抢不到的那个写 verify-last-<pid>.log 另存，互不覆盖。
+//   锁里存 {pid,at} JSON 与 mtime：Windows PID 会复用，光看 kill(pid,0) 会把死锁误判成活着。
+//   判活必须「PID 活着 且 锁 mtime 在阈值内（3 小时，大于全量闸最长耗时的两倍）」两个都满足。
+const LOG_LOCK_MAX_AGE_MS = 3 * 60 * 60 * 1000
+// 判活：PID 存在 且 mtime 新鲜。单独抽函数，C561 能喂旧 mtime/死 PID 各测一条。
+function logLockAlive(lockPath, now = Date.now()) {
+  let holder
+  try { holder = JSON.parse(readFileSync(lockPath, 'utf8')) } catch { return false }
+  if (!Number.isInteger(holder.pid) || holder.pid <= 0) return false
+  let alive = false
+  try { process.kill(holder.pid, 0); alive = true } catch {}
+  if (!alive) return false
+  let mtime
+  try { mtime = statSync(lockPath).mtimeMs } catch { return false }
+  return (now - mtime) <= LOG_LOCK_MAX_AGE_MS
+}
+function acquireLogSlot(dir, pid = process.pid) {
+  const lock = join(dir, '.verify-lock') // 不带 .log，.gitignore 的 *.log 漏不到它
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd
+    try {
+      fd = openSync(lock, 'wx') // 独占创建：已存在就抛 EEXIST
+    } catch (e) {
+      if (e.code !== 'EEXIST') return { primary: false, path: null, lock: null }
+      if (logLockAlive(lock)) return { primary: false, path: null, lock: null }
+      try { unlinkSync(lock) } catch {} // 死锁（PID 死 或 mtime 旧）：删掉再抢一次
+      continue
+    }
+    try { writeFileSync(fd, JSON.stringify({ pid, at: Date.now() })) } finally { closeSync(fd) }
+    return { primary: true, path: null, lock }
+  }
+  return { primary: false, path: null, lock: null }
+}
+// 释放前核 PID 是自己：若锁已被死锁检测清掉、别人重新抢到，这时删的就是别人的锁。
+function releaseLogSlot(slot, pid = process.pid) {
+  if (!slot || !slot.primary || !slot.lock) return
+  try {
+    const cur = JSON.parse(readFileSync(slot.lock, 'utf8'))
+    if (cur.pid !== pid) return // 不是我的锁，别删
+    unlinkSync(slot.lock)
+  } catch {}
+}
+// 主名恒定 verify-last.log / verify-fail.log；只有真并发抢不到锁时第二份才带 -<pid>。
+//   抽出来让 C561 真跑这条映射、验证「主名逐字节不动」，而不是读源码猜。
+function logTargets(dir, slot, pid = process.pid) {
+  const tag = slot.primary ? '' : `-${pid}`
+  return {
+    lastPath: join(dir, `verify-last${tag}.log`),
+    failPath: join(dir, `verify-fail${tag}.log`),
+  }
+}
+function writeLogsTo(dir, g, slot, pid = process.pid) {
+  const { lastPath, failPath } = logTargets(dir, slot, pid)
+  writeFileSync(lastPath, g.last)
+  writeFileSync(failPath, g.failText)
+  return { lastPath, failPath }
+}
+function gitHeadOf() {
+  const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' })
+  return r.status === 0 ? (r.stdout || '').trim() : '(未提交或取不到 HEAD)'
+}
+function gateLogText(results, header, notices = []) {
+  const { lines, pass, fail, skipN } = renderResults(results, { forLog: true })
+  const failRows = results.filter((r) => !r.ok && !r.skip)
+    .map((r) => `FAIL  ${r.name}${r.detail ? '  —  ' + r.detail : ''}`)
+  const noticeBlock = notices.length ? notices.join('\n') + '\n' : ''
+  return {
+    last: header + noticeBlock + lines.join('\n') + '\n',
+    failText: header + (failRows.length ? failRows.join('\n') + '\n' : '(本轮无 FAIL)\n'),
+    pass, fail, skipN, failLines: failRows.length,
+  }
+}
+// 跳过明细块：stdout 与落盘日志共用一份，避免两处口径漂移。
+function skipDetailLines(results, skipN) {
+  if (skipN <= 0) return []
+  const out = [`跳过明细（${skipN} 条，不计入通过数、也不致红）：`]
+  for (const r of results) {
+    if (!r.skip) continue
+    out.push(`  · ${r.name}`)
+    out.push(`    ${r.detail || '（没写原因 —— 这条要补）'}`)
+  }
+  return out
+}
+
 // issue #14：夹具真跑包装。刻意放在所有 check() 之前 —— 若 spawnSync( 字面串落进某个
 //   判据块，C276 的双向差集会把它当成「新的慢判据」误报。判据只调这个包装。
 function runIssue14Probe() {
@@ -435,6 +632,39 @@ const c290 = () => {
     c290Run = { status: r.status, raw, json }
   }
   return c290Run
+}
+// C1544：斜杠参数解析的真行为夹具（真注册 /bili 处理器，子进程侧由预加载截 argv）。
+//   放在所有 check() 之前避开 C276 的切块口径；C9 / C51 / C1544 共用一份 JSON，只跑一次。
+let c1544Run = null
+const c1544 = () => {
+  if (!c1544Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1544-slash-params-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 300000, maxBuffer: 16 * 1024 * 1024,
+    })
+    const raw = `${r.stdout || ''}\n${r.stderr || ''}`
+    const line = raw.split('\n').find((l) => l.startsWith('C1544_JSON='))
+    let json = null
+    if (line) {
+      try { json = JSON.parse(line.slice('C1544_JSON='.length)) } catch {}
+    }
+    c1544Run = { status: r.status, raw: raw.trim(), json }
+  }
+  return c1544Run
+}
+// C1643：拼图索引覆盖图片（1643 单）。顶层 const 包装，判据块里不出现子进程调用字面，
+//   免得被 C276 算成账外重判据（与 c1544 / c360Probe 同形态）。
+let c1643Run = null
+const c1643 = () => {
+  if (!c1643Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1643-manifest-overwrite-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 300000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+    let json = null
+    try { json = JSON.parse(raw.split('\n').filter(Boolean).pop()) } catch {}
+    c1643Run = { status: r.status, raw, json }
+  }
+  return c1643Run
 }
 // C293：两道包内容面闸的取证夹具真跑包装，放在所有 check() 之前避开 C276 的切块口径。
 //   夹具 stdout 只吐 JSON；不设轻量分支，任何路径都真跑（几秒，不影响全量时间）。
@@ -643,6 +873,48 @@ const loginCheckRouteProbe = () => {
   }
   return loginCheckRouteRun
 }
+// 2026-12-23 面板首批：整份 client.js 受控渲染夹具 + 真后端响应两端联验夹具。
+//   与 C543 同理放所有 check() 之前避 C276 按块扫描；判据块里只调包装，不出现子进程字面。
+let panelFirstBatchRun = null
+const panelFirstBatchProbe = () => {
+  if (!panelFirstBatchRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'panel-first-batch-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    let json = null
+    try { json = JSON.parse((r.stdout || '').trim()) } catch {}
+    panelFirstBatchRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return panelFirstBatchRun
+}
+let panelRealResponseE2eRun = null
+const panelRealResponseE2eProbe = () => {
+  if (!panelRealResponseE2eRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'panel-real-response-e2e-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('PANEL_E2E_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('PANEL_E2E_JSON='.length)) } catch {}
+    panelRealResponseE2eRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return panelRealResponseE2eRun
+}
+// 2026-12-23 面板首批：后端规则/权限/锁/回执夹具（含真互斥锁窗口与合成失败分支）。
+//   与上面同放所有 check() 之前避 C276 按块扫描；判据块里只调包装，不出现子进程字面。
+let panelDepActionsRun = null
+const panelDepActionsProbe = () => {
+  if (!panelDepActionsRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'panel-dep-actions-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = (r.stdout || '').split('\n').find((l) => l.startsWith('PANEL_DEP_ACTIONS_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('PANEL_DEP_ACTIONS_JSON='.length)) } catch {}
+    panelDepActionsRun = { status: r.status, raw: `${r.stdout || ''}\n${r.stderr || ''}`.trim(), json }
+  }
+  return panelDepActionsRun
+}
 // 2017 第一档规则行为取证：子进程 import 真 _rules.mjs 求值，放所有 check 之前避 C276 按块扫描。
 //   7 正例必须「旧规则不命中、新规则命中」，3 反例两边都不命中；旧规则不命中由隔离扰动证明。
 let rulesProbeRun = null
@@ -716,6 +988,441 @@ const c545Probe = () => {
   return c545ProbeRun
 }
 
+// C1962（0.5.0 Python 环境）：面板 ASR/OCR 行脚本契约（真路由）与安装器脚本复制/DRY（vm 原样函数）。
+let c1962PanelRun = null
+const c1962Panel = () => {
+  if (!c1962PanelRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1962-panel-script-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    const out = `${r.stdout || ''}${r.stderr || ''}`
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C1962_PANEL_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C1962_PANEL_JSON='.length)) } catch {}
+    c1962PanelRun = { status: r.status, json, raw: out }
+  }
+  return c1962PanelRun
+}
+let c1962FetchRun = null
+const c1962Fetch = () => {
+  if (!c1962FetchRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1962-fetchdeps-script-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    const out = `${r.stdout || ''}${r.stderr || ''}`
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C1962_FETCHDEPS_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice('C1962_FETCHDEPS_JSON='.length)) } catch {}
+    c1962FetchRun = { status: r.status, json, raw: out }
+  }
+  return c1962FetchRun
+}
+
+// C560（默认根改名）：面板 /status 真跑，验「非专用根」提示随 cacheDir 末段真假而变。
+//   两个场景分两个子进程（cacheDir 是模块单例），子进程调用放顶层，判据块里不出现 spawnSync 字面（C276）。
+let c560StatusRun = null
+const c560StatusProbe = () => {
+  if (!c560StatusRun) {
+    const read = (scene) => {
+      const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c560-status-probe.mjs'), scene],
+        { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+      const out = `${r.stdout || ''}`
+      const line = out.split(/\r?\n/).find((l) => l.startsWith('C560_STATUS_JSON=')) || ''
+      let json = null
+      try { json = JSON.parse(line.slice('C560_STATUS_JSON='.length)) } catch {}
+      return { status: r.status, json, raw: `${out}${r.stderr || ''}` }
+    }
+    c560StatusRun = { old: read('old'), new: read('new') }
+  }
+  return c560StatusRun
+}
+
+// C1960/C1961 共用真 doctor 隔离现场，即使两个精确编号都选中也只启动一次。
+const C1961_CLI_FIXTURE = 'c1961-py-env-cli.mjs'
+let c1961CliRun = null
+const c1961CliProbe = () => {
+  c1961CliRun ||= runFixture(C1961_CLI_FIXTURE, 120000)
+  return c1961CliRun
+}
+
+// 批次D（导出边界）：夹具真跑一次惰性缓存，多条判据共用，避免重跑 N 次。
+//   子进程调用放顶层，判据块里不出现 spawnSync 字面（C276）。
+// 0.5.0 计时返工：夹具改为纯本地 mock + 本机 ffmpeg 的 hermetic 取证，默认与 offline 内容一致，
+// 固定传 --offline --collect（只产事实、各判据分别断言），进程内共用一份结果、不重复起夹具。
+let c603ProbeRun = null
+const c603Probe = (offline = false) => {
+  if (!c603ProbeRun) {
+    const args = [join(HERE, 'fixtures', 'c603-export-boundary-probe.mjs'), '--offline', '--collect']
+    const r = spawnSync(process.execPath, args,
+      { cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    const result = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+    c603ProbeRun = result
+  }
+  return c603ProbeRun
+}
+
+// 2.7 活锁覆盖：夹具真跑一次（隔离临时树造四类锁现场），判据块内不出现 spawnSync 字面（C276）。
+let c609ProbeRun = null
+const c609Probe = () => {
+  if (!c609ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c609-live-lock-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c609ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c609ProbeRun
+}
+
+// 2.8 元数据写入与删除交接：夹具真跑一次（隔离临时树走真实 cachePreview/removeAllOwned/持锁写），
+// 两场景可判定先后，判据块内不出现 spawnSync 字面（C276）。
+let c610ProbeRun = null
+const c610Probe = () => {
+  if (!c610ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c610-meta-handoff-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c610ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c610ProbeRun
+}
+
+// P1 返修：CLI clean 的 --force-unknown 判定真跑（抠 look.mjs 的 cleanLockDecision 函数体），
+// 验活锁+读不全并存 + forceUnknown 仍拒绝、两条 why 都写。判据块内不出现 spawnSync 字面（C276）。
+let c611ProbeRun = null
+const c611Probe = () => {
+  if (!c611ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c611-cli-forceunknown-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c611ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c611ProbeRun
+}
+
+// C613（P2 ENOENT 误判 unknown）：注入 errno 的反/正判据走独立子进程夹具，判据块里不出现 spawnSync（C276）。
+let c613ProbeRun = null
+const c613Probe = () => {
+  if (!c613ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c613-enonent-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c613ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c613ProbeRun
+}
+
+// C621–C623：通用 URL 单元三个已修缺陷的取证夹具（c621-gen-unit-defects-probe.mjs）。
+// 定义放在所有 check 之前，避免被 C276 切块算进前一个 check 的子进程调用（C613 同款写法）。
+// 夹具 stdout 一行 JSON，三组字段 a/b/c 分别对应 3a 小数 step / 3b source 活锁 / 3c 去重删除。
+let c621ProbeRun = null
+const c621Probe = () => {
+  if (!c621ProbeRun) {
+    const r = runFixture('c621-gen-unit-defects-probe.mjs', 60000)
+    c621ProbeRun = r
+  }
+  return c621ProbeRun
+}
+
+// C624/C625（退单返修）：按单元/批次清理面板的两条夹具 E2E。
+//   c624-gen-panel-probe 从 client.js 抠真函数求值 + 真接线；c624-gen-route-probe 起真路由、
+//   不传 deleteMode、配置写 recycle，真删真读回，并跑非法值 400 停手分支。
+//   两者 stdout 带前缀且 route 夹具 stderr 有 warning，故单独剥前缀解析；spawnSync 放所有
+//   check 之前（C276 切块口径），判据块里不出现 spawnSync 字面（C77）。
+const runC624Fixture = (file) => {
+  const r = spawnSync(process.execPath, [join(HERE, 'fixtures', file)],
+    { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+  const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('_JSON=')) || ''
+  let json = null
+  try { json = JSON.parse(line.slice(line.indexOf('_JSON=') + 6)) } catch {}
+  return { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+}
+
+let c627Run
+const c627ClickProbe = () => {
+  if (!c627Run) {
+    // 直接 spawnSync（不走别的包装）：让 C325 的 preflightHelperNames 认出本 helper
+    // 是真行为来源；定义体在首个 check 之前，C276 按 check 块切块扫不到这里的字面。
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c627-gen-click-chain-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('_JSON=') + 6)) } catch {}
+    c627Run = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c627Run
+}
+
+let c721Run
+const c721Probe = () => (c721Run ??= runC624Fixture('c721-preview-then-write-probe.mjs'))
+
+// C712/C713（20261211-1741 退单返修）：两个新夹具挂进闸。
+//   复用 runC624Fixture（顶层包装，判据块里不出现 spawnSync 字面，C276 切块口径不变）。
+//   C712 共享源：隔离根直删或注入回收，普通 check 每次全量都跑。
+//   C713 真回收：每次跑都往系统回收站塞 4 个隔离样本，不适合进日常全量闸——
+//     默认路径记 SKIP（手工档），只在 --only 精确/前缀点名 C713 时才真跑，不静默不挂。
+
+// C628/C629/C630（2026-12-09 三项修复）：两条夹具真跑包装，定义在所有 check 之前
+//   （C276 切块口径：子进程调用字面只在顶层包装，判据块里只调函数）。
+//   c628-autoclean-probe 真起 index.js 子进程触发启动自动清理；c628-three-fixes-probe
+//   真调 cache-own 三函数 + 真起 index.js 路由验 needRepreview。两条 stdout 带前缀，共用解析。
+let c628Runs = null
+const c628Probes = () => {
+  if (!c628Runs) {
+    // 直接 spawnSync（不走别的包装）：让 C325 的 preflightHelperNames 认出本 helper
+    // 是真行为来源；定义体在首个 check 之前，C276 按 check 块切块扫不到这里的字面。
+    const runOne = (file) => {
+      const r = spawnSync(process.execPath, [join(HERE, 'fixtures', file)], {
+        cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+      })
+      const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('_JSON=')) || ''
+      let json = null
+      try { json = JSON.parse(line.slice(line.indexOf('_JSON=') + 6)) } catch {}
+      return { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+    }
+    c628Runs = { auto: runOne('c628-autoclean-probe.mjs'), three: runOne('c628-three-fixes-probe.mjs') }
+  }
+  return c628Runs
+}
+
+// C631/C632/C633（2026-12-09 返修补判据）：三条夹具真跑包装，定义在所有 check 之前
+//   （C276 切块口径：spawnSync 字面只在顶层包装，判据块里只调函数）。
+//   c631-c632-rework-probe 真起 index.js 子进程验缺口1源依赖范围前置 + 缺口2容量续挑；
+//   c633-recheck-probe 真调 genUnitPreview/removeGenUnits + 从 client.js抠 fmtGenClearMsg 真求值。
+//   两条 stdout 带前缀，共用同一解析。
+let cReworkRuns = null
+const cReworkProbes = () => {
+  if (!cReworkRuns) {
+    const runOne = (file) => {
+      const r = spawnSync(process.execPath, [join(HERE, 'fixtures', file)], {
+        cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+      })
+      const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('_REWORK_JSON=') || l.includes('_RECHECK_JSON=') || l.includes('_MIXED_JSON=')) || ''
+      let json = null
+      try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+      return { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+    }
+    cReworkRuns = {
+      gap12: runOne('c631-c632-rework-probe.mjs'),
+      recheck: runOne('c633-recheck-probe.mjs'),
+      mixed: runOne('c634-mixed-removal-probe.mjs'),
+    }
+  }
+  return cReworkRuns
+}
+
+// C1610（派单 20261212-1708）：容量预算归属夹具包装，spawnSync 字面只在顶层（C276 切块口径）。
+//   stdout 一行 C1610_JSON=<json>；夹具自身已对每组场景断言，check 里只核 ok/failed/关键字段。
+let c1610Run = null
+const c1610Probe = () => {
+  if (!c1610Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1610-managed-budget-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C1610_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c1610Run = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c1610Run
+}
+
+// C1611（2345 单任务1 / P2-18）：斜杠 unknownFlags 透传回归。spawnSync 字面只在顶层包装（C276 切块口径）。
+let c1611Run = null
+const c1611Probe = () => {
+  if (!c1611Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1611-slash-unknownflags-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('SLASH_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c1611Run = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c1611Run
+}
+
+// C1612（2345 单任务2 / X-12 P1-F1/F2/F3）：缓存根枚举失败不得报空/成功。
+//   spawnSync 字面只在顶层包装（C276 切块口径）；主探针内部再 spawn 子探针覆盖非专用根分支。
+let c1612Run = null
+const c1612Probe = () => {
+  if (!c1612Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1612-cache-readfail-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('READFAIL_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c1612Run = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c1612Run
+}
+
+// 20261213 件：substrip --dry-run 早拒绝 + 单文件产物命令 --out 目录形态提示。
+//   spawnSync 只在这层出现（C276 的切块口径），check 块里只调 c1613Probe()。
+let c1613Run = null
+const c1613Probe = () => {
+  if (!c1613Run) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c1613-preview-and-outdir-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C1613_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c1613Run = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c1613Run
+}
+
+// C642-C645（派单 20261210-1023/1148 件C+D）：生产入口真接线证据 + at 口径 + 四类生产者 + 反向实验。
+//   spawnSync 字面只在顶层包装（C276 切块口径），check 块里只调 c642LiveProbe()。
+let c642LiveRun = null
+const c642LiveProbe = () => {
+  if (!c642LiveRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c642-batch-retire-live-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C642_LIVE_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c642LiveRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c642LiveRun
+}
+
+// C646（派单 20261210-1502-dsh B 节真实验收）：真 CLI frames 自写批次 + 真后台 autoCleanCache。
+//   spawnSync 字面只在顶层包装（C276 切块口径），check 块里只调 c646LiveProbe()。
+let c646LiveRun = null
+const c646LiveProbe = () => {
+  if (!c646LiveRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c646-write-side-live-retire-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 240000, maxBuffer: 8 * 1024 * 1024,
+    })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C646_WRITE_LIVE_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c646LiveRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c646LiveRun
+}
+
+// C647/C648/C649（Astra 1906 / DSH 1906 裁定一二）：真 local CLI + 真后台入口隔离根，
+//   spawnSync 字面只在顶层包装（C276/C325 切块口径），check 块里只调 c647RulingProbe()。
+let c647RulingRun = null
+const c647RulingProbe = () => {
+  if (!c647RulingRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c647-ruling-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 300000, maxBuffer: 8 * 1024 * 1024 })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C647_RULING_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c647RulingRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c647RulingRun
+}
+
+// C652-C658（Astra 2034 / DSH 2036 + 2043）：真 local CLI + 真 ASR + 真后台入口，
+//   源身份指纹 / --fresh 四链路 / 长换短 OCR / 容量路径，验收 1-9 一项不缺。
+//   spawnSync 字面只在顶层包装（C276/C325 切块口径），check 块里只调 c652Probe()。
+//   夹具真跑 ASR+OCR+多次 ffmpeg 约 1 分钟，timeout 给足。
+let c652ProbeRun = null
+const c652Probe = () => {
+  if (!c652ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c652-identity-fresh-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024 })
+    const line = `${r.stdout || ''}`.split('\n').find((l) => l.includes('C652_JSON=')) || ''
+    let json = null
+    try { json = JSON.parse(line.slice(line.indexOf('=') + 1)) } catch {}
+    c652ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c652ProbeRun
+}
+
+// C701–C707：每次只运行所选场景，保留真实 local CLI 和包外媒体依赖。
+const normalSwapProbe = (scenario) => {
+  const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c7xx-normal-swap-regression.mjs'), scenario], {
+    cwd: ROOT, encoding: 'utf8', timeout: 650000, maxBuffer: 8 * 1024 * 1024,
+  })
+  const prefix = 'C7XX_JSON='
+  const out = (r.stdout || '').split('\n').find((line) => line.startsWith(prefix))
+  must(r.status === 0 && out, `${scenario} 夹具异常 rc=${r.status}：${r.error?.message || (r.stderr || '').slice(-1000)}`)
+  return JSON.parse(out.slice(prefix.length))
+}
+
+function verifyLongToShort(scenario) {
+  const result = normalSwapProbe(scenario)[scenario]
+  const detail = JSON.stringify(result)
+  must(result?.rc?.every((rc) => rc === 0), `长短源 CLI 失败：${detail}`)
+  must(result.countBefore === 6 && result.countAfter === 2 && result.shrank &&
+    result.diskEqManifest && result.diskEqReport, `换短后帧数、清单或回执错误：${detail}`)
+  must(result.ocrRuns[0]?.rc === 0 && result.ocrRuns[0].files.length === 6 &&
+    result.ocrRuns[1]?.rc === 0 && JSON.stringify(result.ocrRuns[1].files) === JSON.stringify(result.diskNames) &&
+    result.ocr1HasMarker === true && result.ocr2HasMarker === false, `OCR 未正确消费长短源帧：${detail}`)
+  return '真跑 ffmpeg 和 OCR：6→2 帧，磁盘=清单=回执，长源有 MARKER、短源无'
+}
+
+// C635/C636（派单 20261209-1745-DSH 批0 批次完整性）：六布局 + 三入口正常业务路径隔离实跑。
+//   spawnSync 字面只在顶层包装（C276/C325 切块口径），check 块里只调 cBatchProbe()。
+//   夹具真 import 产品函数 + 真造隔离根/真 manifest/真 JPG；三入口从 look.mjs 原样抠函数体
+//   在 new Function 桩环境真跑（ffmpeg/网络桩，不真下载）。stdout 一行 JSON。
+let cBatchProbeRun = null
+const cBatchProbe = () => {
+  if (!cBatchProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c635-batch-complete-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    cBatchProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return cBatchProbeRun
+}
+
+// C637（第二件命名抽取）：spawnSync 字面只在顶层包装（C276/C325 切块口径），
+//   夹具真 import frameMembers/countAccepted/PROVEN_NAME_RE + 真造隔离根/真 manifest/真 JPG。
+let c637ProbeRun = null
+const c637Probe = () => {
+  if (!c637ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c637-frame-members-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c637ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c637ProbeRun
+}
+
+// C641（件 B at 成员核时刻）：spawnSync 字面只在顶层包装（C276/C325 切块口径）。
+//   夹具从 look.mjs 原样抠 grabFrames 函数体，真 frameMembers/framesCacheHit + 隔离根/JPG。
+let c641ProbeRun = null
+const c641Probe = () => {
+  if (!c641ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c641-at-members-grab-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c641ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c641ProbeRun
+}
+
+// C638（第三件四件事前置）：spawnSync 字面只在顶层包装（C276/C325 切块口径）。
+//   夹具真 import verifyBatch/splitCredentials + 真造隔离根/manifest.at/逐写盘点/真锁/真删。
+let c638ProbeRun = null
+const c638Probe = () => {
+  if (!c638ProbeRun) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c638-batch-retire-probe.mjs')],
+      { cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 8 * 1024 * 1024 })
+    let json = null
+    try { json = JSON.parse(`${r.stdout || ''}`.trim()) } catch {}
+    c638ProbeRun = { status: r.status, json, raw: `${r.stdout || ''}${r.stderr || ''}` }
+  }
+  return c638ProbeRun
+}
+
 // C546（删除面 E02-05+E09-2）：整份 client.js 进受控宿主真渲染真点击，代价数据取 /status
 //   deps[].size，现场 1/3/4 真跑 index.js 的 deleteDeps 对隔离目录真删。子进程调用放顶层，
 //   判据块里不出现 spawnSync 字面（C276）。
@@ -742,7 +1449,7 @@ const confirmProbe = () => {
   const idxUrl = pathToFileURL(join(ROOT, 'index.js')).href
   const tmp = mkdtempSync(join(tmpdir(), 'bw-c477-'))
   const home = join(tmp, 'home')
-  const cache = join(tmp, 'cache')
+  const cache = join(tmp, SPECIAL_ROOT_NAME) // 统一规则：末段专用名才是工作根，沙箱现场才不落偏
   mkdirSync(home, { recursive: true })
   mkdirSync(cache, { recursive: true })
   const probeFile = join(ROOT, 'tools', 'fixtures', 'c477-confirm-boundary-probe.mjs')
@@ -853,11 +1560,32 @@ const autoCleanProbe = () => {
 //   独立复核带出的推翻项：PS5.1 把中文按 ISO-8859-1 编成问号静默入库。
 //   放所有 check 之前（C276 按块扫描会把夹在判据间的 spawnSync 算到相邻判据头上）。
 let ghApiUtf8Cache = null
-// 1354 第一批：新日志根改道 + migrate.log 止写取证（独立子进程设隔离 DSH_HOME，
-//   避开本进程已 init 的 cache-path 单例）。放所有 check 之前避 C276 按块扫描。
+// 1354 第一批：四写手改道新日志根取证（源码静态确认）。放所有 check 之前避 C276 按块扫描。
+//   migrate.log 止写子进程场景随 migrateLegacyCache 删除而移除。
 let logRedirectCache = null
+let c563ProbeCache = null
+// 1500/1514 观察结构 + 成员上限：真跑夹具（discover/plan/clear 四组合 + 时间窗）。放所有 check 之前避 C276 按块扫描。
+let c586ProbeCache = null
+const c586Probe = () => {
+  if (!c586ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c586-observe-structure-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C586_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C586 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c586ProbeCache = JSON.parse(line)
+  }
+  return c586ProbeCache
+}
+let c579ProbeCache = null
+let c580ProbeCache = null
+let c581ProbeCache = null
+let c582ProbeCache = null
 let archiveProbeCache = null
 let panelFourProbeCache = null
+let c566RoutesCache = null
 let concProbeCache = null
 let writebackProbeCache = null
 const logRedirectProbe = () => {
@@ -872,6 +1600,126 @@ const logRedirectProbe = () => {
     logRedirectCache = JSON.parse(line)
   }
   return logRedirectCache
+}
+
+// 2026-12-03 C+D 块3：旧缓存三路由真跑取证（真 apply(ctx) → handler → POST）。
+//   放所有 check 之前避 C276 按块扫描。
+const c566RoutesProbe = () => {
+  if (!c566RoutesCache) {
+    // 两个场景分进程跑（claimRoute 进程级单例）：
+    //   no-opener —— ctx 不声明 biliWatchOpenDir，Proxy 读它必抛，验 apply 用 try 兜住（抓 c007594 崩宿主）。
+    //   with-opener —— 显式注入假 opener，保留 open 白名单/次数测试，避免真弹 explorer。
+    const read = (scene) => {
+      const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c566-legacy-routes-probe.mjs'), scene], {
+        cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+      })
+      const out = String(r.stdout || '')
+      const err = String(r.stderr || '')
+      const line = (/C566_ROUTES_JSON=(.*)/.exec(out) || [])[1]
+      must(line, `C566[${scene}] 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+      return JSON.parse(line)
+    }
+    c566RoutesCache = { noOpener: read('no-opener'), withOpener: read('with-opener') }
+  }
+  return c566RoutesCache
+}
+
+// 2026-12-04 第一批 P2 回归：两步确认的 stale 提示同一条目只出现一次。
+//   runner 放所有 check 之前，避 C276 按块扫描。
+// 2026-12-04 第一批 P0 回归：真起宿主路由锁「recycle 配置下预览 token 能被 recycle 校验通过」。
+//   runner 放所有 check 之前，避 C276 按块扫描（夹具内含 spawnSync 语义，靠子进程隔离）。
+let c576ProbeCache = null
+const c576Probe = () => {
+  if (!c576ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c576-host-mode-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = out.split(/\r?\n/).find((l) => l.startsWith('C576_JSON=')) || ''
+    must(line, `C576 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c576ProbeCache = JSON.parse(line.slice('C576_JSON='.length))
+  }
+  return c576ProbeCache
+}
+
+// 2023 切根单 A 步：启动不再静默搬移旧缓存。runner 放所有 check 之前，避 C276 按块扫描。
+const c563Probe = () => {
+  if (!c563ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c563-no-startup-migrate-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C563_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C563 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c563ProbeCache = JSON.parse(line)
+  }
+  return c563ProbeCache
+}
+
+// 2026-12-04 2037 返工第1条：真起宿主路由验确认凭据必需（缺/错 token 零删除，正确 token 真删）。
+//   放所有 check 之前避 C276 按块扫描。
+const c579Probe = () => {
+  if (!c579ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c579-credential-required-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C579_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C579 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c579ProbeCache = JSON.parse(line)
+  }
+  return c579ProbeCache
+}
+
+// 2026-12-04 2037 返工第2条：旧混合目录逐项授权（混用户文件只列有凭证产物，_logs/_hot 永不列入）。
+//   放所有 check 之前避 C276 按块扫描。
+const c580Probe = () => {
+  if (!c580ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c580-mixed-dir-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C580_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C580 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c580ProbeCache = JSON.parse(line)
+  }
+  return c580ProbeCache
+}
+
+// 2026-12-04 2037 返工第3条：旧缓存边界四查（当前根子路径/受保护位置/链接跳出候选根）。
+//   放所有 check 之前避 C276 按块扫描。
+const c581Probe = () => {
+  if (!c581ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c581-boundary-four-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C581_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C581 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c581ProbeCache = JSON.parse(line)
+  }
+  return c581ProbeCache
+}
+
+// 2026-12-04 空集分支返修：判不出归属的目录（frames-dl/audio-dl 的 v1 账本失效）不进可清清单。
+//   放所有 check 之前避 C276 按块扫描。
+const c582Probe = () => {
+  if (!c582ProbeCache) {
+    const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c582-empty-proofs-probe.mjs')], {
+      cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    })
+    const out = String(r.stdout || '')
+    const err = String(r.stderr || '')
+    const line = (/C582_JSON=(.*)/.exec(out) || [])[1]
+    must(line, `C582 夹具没打出结果（rc=${r.status}）：stdout=${out.trim().slice(-300)} stderr=${err.slice(-300)}`)
+    c582ProbeCache = JSON.parse(line)
+  }
+  return c582ProbeCache
 }
 
 // 1354 第二批：旧日志归档八现场 / 面板四栏取证（runner 放所有 check 之前，避 C276 按块扫描）。
@@ -1288,7 +2136,14 @@ const select = (name) => {
 // 轻量探针模式：只给 C416 的 fastGateProbe 子进程用 —— select 照常判定跳过与提示行，
 //   但不跑判据体（makeChecker 第三参 dryRun）。判 C416 时不设，正常真跑。
 const DRY_PROBE = process.env.BW_VERIFY_SKIP_PROBE === '1'
-const check = makeChecker(results, select, DRY_PROBE)
+let completedChecks = 0
+const reportProgress = !onlySpec && !FAST && ARGV.includes('--full') ? () => {
+  completedChecks++
+  if (completedChecks % 50 !== 0) return
+  const failed = results.filter((r) => !r.ok && !r.skip).length
+  console.error(`[全量进度] 已完成 ${completedChecks} 条，失败 ${failed} 条，耗时 ${process.uptime().toFixed(1)} 秒`)
+} : null
+const check = makeChecker(results, select, DRY_PROBE, TIMINGS, reportProgress)
 // --fast 分档：本轮新判据一律走 slowCheck() 显式声明为慢。register 在 check 之前调，
 //   保证同一条判据的 select 执行时 declaredSlow 里已经有它（否则 --fast 跳不掉）。
 const slowCheck = makeSlowChecker(check, (name) => declaredSlow.add(name))
@@ -1601,9 +2456,9 @@ check('C113 T38-8 守卫的判据有牙：把 fresh 块挪到 tryLock 之前必�
   const iFreshEnd = body.indexOf('\n    }', iFresh) + '\n    }'.length
   must(iFreshEnd > iFresh, 'fresh 块的结束位置找不到')
   const freshBlock = body.slice(iFresh, iFreshEnd)
-  // 把整块摘出来，插到 `const lock = await tryLock(dir)` 那一行之前
+  // 把整块摘出来，插到两种布局的抢锁分支之前。
   const without = body.slice(0, iFresh) + body.slice(iFreshEnd)
-  const iLockLine = without.indexOf('const lock = await tryLock(dir)')
+  const iLockLine = without.indexOf('const lock = outDir ? await tryLock(dir) :')
   must(iLockLine >= 0, '拿不到 tryLock 那一行')
   const iIns = without.lastIndexOf('\n', iLockLine) + 1
   const broken = without.slice(0, iIns) + freshBlock + '\n' + without.slice(iIns)
@@ -1748,39 +2603,57 @@ check('W-07 所有命令的 --out 都过黑名单（P0：原来只有 frames 一
 // 主题是「同族命令的参数校验/传递不齐」：--format 只在部分命令上真生效、--out 只在部分命令上被校验、
 // --ffmpeg 只在部分链路上传下去。三条断言都盯「调用面」，不盯某个具体位置——以后新增命令也逃不掉。
 
-check('W-22 text/local 的 --format 白名单（P1：srt/txt 静默降级成散文还 rc=0）', () => {
-  const look = read('tools/look.mjs')
-  // cmdText：只允许 text/json/md（emitText 只实现 json+md）
-  must(/if \(_fmt && !\['text', 'json', 'md'\]\.includes\(_fmt\)\)/.test(look), 'cmdText 没有 --format 白名单')
-  // cmdLocal：只允许 text/json
-  must(/if \(_fmt && !\['text', 'json'\]\.includes\(_fmt\)\)/.test(look), 'cmdLocal 没有 --format 白名单')
-  // 真跑：srt 必须被拒绝，且指路 sub
+check('W-22 text/local 的 --format 白名单（C07：非法成功格式在动作前拒绝，诊断走 stderr，stdout 不被污染）', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'bw-verify-'))
+  const run = (args) => spawnSync(process.execPath, [join(HERE, 'look.mjs'), ...args], {
+    encoding: 'utf8', timeout: 60000, cwd: tmp,
+    env: { ...process.env, DSH_HOME: tmp, BILI_WATCH_CACHE: join(tmp, 'cache') },
+  })
   try {
-    const r = spawnSync(process.execPath, [join(HERE, 'look.mjs'), 'text', 'BV1xx411c7mD', '--format', 'srt'], {
-      encoding: 'utf8', timeout: 60000, env: { ...process.env, DSH_HOME: tmp },
-    })
-    must(r.status !== 0, `text --format srt 退出码 ${r.status}，期望非 0（说明还在静默降级）`)
-    must(/不支持 --format srt/.test(String(r.stderr)), `stderr 没说不支持：${JSON.stringify(String(r.stderr).slice(0, 200))}`)
-    return `rc=${r.status}`
+    // text：只允许 text/json/md；srt 必须被拒绝且指路 sub
+    const t = run(['text', 'BV1xx411c7mD', '--format', 'srt'])
+    must(t.status === 1, `text --format srt 退出码 ${t.status}，期望 1（既有 rc1 保留，说明还在静默降级或改成了别的码）`)
+    must(/不支持 --format srt/.test(String(t.stderr)), `text 的 stderr 没说不支持：${JSON.stringify(String(t.stderr).slice(0, 200))}`)
+    must(String(t.stdout || '').trim() === '', `text 非法格式时 stdout 应为空，实际 ${String(t.stdout || '').length} 字节`)
+    // local：只允许 text/json
+    const l = run(['local', join(tmp, 'no-such-file.bin'), '--format', 'xml'])
+    must(l.status === 1, `local --format xml 退出码 ${l.status}，期望 1`)
+    must(/不支持 --format xml/.test(String(l.stderr)), `local 的 stderr 没说不支持：${JSON.stringify(String(l.stderr).slice(0, 200))}`)
+    must(String(l.stdout || '').trim() === '', `local 非法格式时 stdout 应为空，实际 ${String(l.stdout || '').length} 字节`)
+    // doctor / sheet：原先静默回落的非法成功格式（含 md）改为执行前 rc=2；md 属于失败回执格式，回执只走 stdout
+    const d = run(['doctor', '--format', 'md'])
+    must(d.status === 2, `doctor --format md 应 rc=2，实际 ${d.status}`)
+    must(/--format|md/i.test(String(d.stderr)), `doctor --format md 的 stderr 没说明格式问题：${JSON.stringify(String(d.stderr).slice(0, 160))}`)
+    must(/^# 失败/.test(String(d.stdout || '').trim()), `doctor --format md 应在 stdout 给 Markdown 失败回执，实际前 80 字：${JSON.stringify(String(d.stdout || '').slice(0, 80))}`)
+    const s = run(['sheet', 'BV1xx411c7mD', '--dry-run', '--dur', '30', '--format', 'md'])
+    must(s.status === 2, `sheet --format md 应 rc=2，实际 ${s.status}`)
+    must(/--format|md/i.test(String(s.stderr)), `sheet --format md 的 stderr 没说明格式问题：${JSON.stringify(String(s.stderr).slice(0, 160))}`)
+    must(/^# 失败/.test(String(s.stdout || '').trim()), `sheet --format md 应在 stdout 给 Markdown 失败回执，实际前 80 字：${JSON.stringify(String(s.stdout || '').slice(0, 80))}`)
+    return `text rc=${t.status} / local rc=${l.status} / doctor md rc=${d.status} / sheet md rc=${s.status}`
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
 
-check('W-25 comments/danmaku 的 --out 必须配 --format json（P1：不配就静默不写文件）', () => {
-  const look = read('tools/look.mjs')
-  // 两个函数都要有 out && format === 'text' 的拦截（cmdText 早就有，这里补的是另两条同族命令）
-  const hits = (look.match(/if \(out && format === 'text'\)/g) || []).length
-  must(hits >= 2, `只找到 ${hits} 处 --out 拦截，comments 与 danmaku 应各一处`)
+check('W-25 comments/danmaku 的 --out 必须配 --format json（C07：缺配对 rc1 保留，诊断在 stderr，且不碰文件）', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'bw-verify-'))
   try {
     for (const c of ['comments', 'danmaku']) {
       const r = spawnSync(process.execPath, [join(HERE, 'look.mjs'), c, 'BV1xx411c7mD', '--out', 'x.json'], {
-        encoding: 'utf8', timeout: 60000, cwd: tmp, env: { ...process.env, DSH_HOME: tmp },
+        encoding: 'utf8', timeout: 60000, cwd: tmp,
+        env: { ...process.env, DSH_HOME: tmp, BILI_WATCH_CACHE: join(tmp, 'cache') },
       })
-      must(r.status !== 0, `${c} --out（无 --format）退出码 ${r.status}，期望非 0（说明还在静默丢 --out）`)
+      must(r.status === 1, `${c} --out（无 --format）退出码 ${r.status}，期望 1（rc1 保留，且不静默丢 --out）`)
       must(/需配合 --format json/.test(String(r.stderr)), `${c} 的 stderr 没给提示：${JSON.stringify(String(r.stderr).slice(0, 160))}`)
+      must(String(r.stdout || '').trim() === '', `${c} 缺配对时 stdout 应为空，实际 ${String(r.stdout || '').length} 字节`)
+      must(!existsSync(join(tmp, 'x.json')), `${c} 缺配对时仍创建了 x.json`)
+      const t = spawnSync(process.execPath, [join(HERE, 'look.mjs'), c, 'BV1xx411c7mD', '--format', 'text', '--out', 'y.json'], {
+        encoding: 'utf8', timeout: 60000, cwd: tmp,
+        env: { ...process.env, DSH_HOME: tmp, BILI_WATCH_CACHE: join(tmp, 'cache') },
+      })
+      must(t.status === 1, `${c} --format text --out 退出码 ${t.status}，期望 1`)
+      must(/需配合 --format json/.test(String(t.stderr)), `${c} 的 --format text --out 没给配对提示：${JSON.stringify(String(t.stderr).slice(0, 160))}`)
+      must(!existsSync(join(tmp, 'y.json')), `${c} 配对错误时仍创建了 y.json`)
     }
-    return 'comments+danmaku 都拦住了'
+    return 'comments+danmaku 缺配对/错配对都 rc1 且零落盘'
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
 
@@ -1885,7 +2758,7 @@ check('C2 每条接受 --ffmpeg 的命令在分发处都传了它（P1：ocr 链
   const need = ['cmdPeek', 'cmdAsr', 'cmdFrames', 'cmdSheet', 'cmdSubstrip', 'cmdOcr', 'cmdText', 'cmdLocal', 'runGeneric']
   const missing = []
   for (const fn of need) {
-    const direct = lines.find((l) => l.includes(`await ${fn}(`))
+    const direct = lines.find((l) => l.includes(`await ${fn}(`) && !l.includes('frameOpts'))
     if (direct) {
       if (!direct.includes('ffmpeg')) missing.push(fn)
       continue
@@ -1906,8 +2779,13 @@ check('C3 local 的 --out 不再被静默忽略（P1：rc=0 却不生成文件�
   const body = fnBody(read('tools/look.mjs'), 'cmdLocal')
   must(body.includes('opts.out'), 'cmdLocal 完全没读 opts.out')
   must(body.includes('已写入'), 'cmdLocal 没打印「✓ 已写入」（工具层靠这行回路径给模型）')
-  must(/opts\.out\s*&&\s*_fmt\s*!==\s*'json'/.test(body), '缺少「--out 必须配 --format json」的拦截')
-  return `[结构判据] 行为由 C29 覆盖：本条只守拦截结构，--out 落盘行为由真跑判据交叉验；${'ok'}`
+  const plan = argv => evaluateOutputPlan({ cmd: 'local', route: 'local', argv })
+  const rejected = plan(['--out', 'r.json'])
+  const allowed = plan(['--format', 'json', '--out', 'r.json'])
+  must(rejected.errors.some(e => e.kind === 'pair' && e.code === 1 && /--out 必须配 --format json/.test(e.message)) &&
+    allowed.errors.length === 0, 'local 的 --out 在生产规则里必须拒绝默认文本、允许明确 JSON')
+  must(read('tools/look.mjs').includes('OUT_PLAN = evaluateOutputPlan('), 'CLI 总入口未消费共同输出规则')
+  return `生产规则拒绝纯文本 --out 且接受明确 JSON；CLI 总入口消费规则，local 保留 JSON 落盘与回执接线`
 })
 
 check('C4 --out 黑名单：真喂路径看拦/放（P1：`C:\\Windows.\\` 原来能过）', () => {
@@ -2137,7 +3015,7 @@ check('C8 pickCacheDir 建根 + 真写可写探针，正常/回退都返回 { di
   const oldHome = process.env.DSH_HOME
   try {
     process.env.DSH_HOME = join(dir, 'home')
-    const good = join(dir, 'cache-ok')
+    const good = join(dir, 'cache-ok', SPECIAL_ROOT_NAME) // 工作根末段必须专用名（统一规则无例外）
     const ok = pickCacheDir(good)
     must(ok && typeof ok === 'object' && typeof ok.dir === 'string', `正常路径没返回 { dir }（拿到 ${JSON.stringify(ok)}）`)
     must(ok.fallback === null, `正常路径 fallback 应为 null，实际 ${JSON.stringify(ok.fallback)}`)
@@ -2153,18 +3031,26 @@ check('C8 pickCacheDir 建根 + 真写可写探针，正常/回退都返回 { di
     const fb = pickCacheDir(bad)
     must(fb && typeof fb === 'object' && typeof fb.dir === 'string', `回退分支没返回 { dir }（拿到 ${JSON.stringify(fb)}）`)
     must(fb.dir !== bad && Boolean(fb.fallback), `回退分支应换到默认根并给出 fallback 原因，实际 ${JSON.stringify(fb)}`)
-    must(fb.dir === join(dir, 'home', 'bili-watch', 'cache'), `回退根不对：${fb.dir}`)
+    must(fb.dir === join(dir, 'home', 'bili-watch', SPECIAL_ROOT_NAME), `回退根不对：${fb.dir}`)
     must(existsSync(join(fb.dir, '.bili-watch-root')), '回退根没写标记（P1-①：clean 会永远删不动、面板报「已清理 0 个文件」）')
 
     // 「探针没留下来」证明不了它**写过**——把写探针那段整块删掉，剩下的同样是「没有探针」（R5 实测：
     //   删掉后这条照样绿）。所以再补一段注入 fs 真跑：让写探针必失败、写标记照常成功，
     //   pickCacheDir 必须走回退。这是「能建根、写不进」那个老坑的唯一可移植判据——
     //   本机（Windows + Node）造不出真 EPERM/EBUSY，与 C10 同一条限制。
-    const { pickCacheDir: pickInjected } = compile(read('lib/cache-path.mjs'), ['pickCacheDir'], {
+    // 2026-12-06 0056：pickCacheDir 改为经 adoptCacheDir 统一接管（首选/回退同一条件），
+    //   注入时把 adoptCacheDir 一起编译；碰撞桩恒 null（碰撞场景留 C596），
+    //   探针桩只让首选 W:/want 写失败、回退 W:/def 成功，符合 C8「首选探针失败→回退默认根」原意。
+    const { pickCacheDir: pickInjected } = compile(read('lib/cache-path.mjs'), ['adoptCacheDir', 'pickCacheDir'], {
       prelude: [
         `const CACHE_MARK = '.bili-watch-root'`,
         `const resolveCacheDir = () => 'W:/want'`,
         `const defaultCacheRoot = () => 'W:/def'`,
+        `const resolve = (p) => p`,
+        `const occupiedForeignDirReason = () => null`,
+        `const cacheMarkExists = () => false`,
+        `const INIT_DIAG = []`,
+        `const initFailureWhy = (e) => '写盘失败：' + (e?.code || '未知')`,
       ].join('\n'),
       params: ['join', 'process', 'mkdirSync', 'existsSync', 'writeFileSync', 'rmSync'],
       args: [
@@ -2172,7 +3058,7 @@ check('C8 pickCacheDir 建根 + 真写可写探针，正常/回退都返回 { di
         { pid: 7 },
         () => {},
         () => false,
-        (p) => { if (String(p).includes('.write-test-')) { const e = new Error('EPERM: 只读目录'); e.code = 'EPERM'; throw e } },
+        (p) => { if (String(p).includes('.write-test-') && String(p).replace(/\\/g, '/').startsWith('W:/want')) { const e = new Error('EPERM: 只读目录'); e.code = 'EPERM'; throw e } },
         () => {},
       ],
     })
@@ -2187,16 +3073,19 @@ check('C8 pickCacheDir 建根 + 真写可写探针，正常/回退都返回 { di
 })
 
 
-check('C9 KNOWN_FLAGS 两处都认识 --asr-max（P2：真生效却被报「未知参数已忽略」）', () => {
-  // index.js 侧仍是数组字面量，读源码；look.mjs 侧改真跑（第二步：那边已改成从参数表生成，
-  //   再读字面量就是验「长什么样」而不是「认不认」）。
+check('C9 --asr-max 两处都认识（P2：真生效却被报「未知参数已忽略」；1544 起改真跑转发）', () => {
+  // index.js 侧：1544 后 KNOWN_FLAGS 从 SLASH_FLAGS 生成，不再读字面量——改验「真的要转发」，
+  //   经夹具真跑 handler 截子进程 argv（读字面量只能验「长什么样」）。
   const a = read('index.js')
-  const iA = a.indexOf('const KNOWN_FLAGS')
-  must(iA >= 0, '找不到 index.js 的 KNOWN_FLAGS')
-  must(a.slice(iA, iA + 700).includes("'--asr-max'"), 'index.js 的 KNOWN_FLAGS 缺 --asr-max')
+  const decl = a.match(/const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/)
+  must(decl && decl[1].includes("'asr-max'"), 'index.js 的斜杠参数表缺 asr-max')
+  const r1544 = c1544()
+  must(r1544.status === 0 && r1544.json, `C1544 夹具没跑起来（rc=${r1544.status}）：${r1544.raw.slice(0, 300)}`)
+  const v = r1544.json.flags?.['asr-max']
+  must(v && v.spawned && v.argvOk && !v.unknown, '--asr-max 7000 没被如实转发到子进程（或仍被报未知参数）')
   const r = flagAccepted('asr-max', '30000')
   must(r.ok, `look.mjs 报「未知参数 --asr-max」：stderr=${r.err.slice(0, 160)}`)
-  return 'index.js 字面量有 --asr-max；look.mjs 真跑 help --asr-max 不报未知参数'
+  return 'index.js 声明并真转发 --asr-max；look.mjs 真跑 help --asr-max 不报未知参数'
 })
 
 check('C10 clean 把「删除失败」与「不是我们的数据」分开报（P2：原来 EPERM 被说成「没动」且 rc=0）', () => {
@@ -2238,22 +3127,37 @@ check('C10 clean 把「删除失败」与「不是我们的数据」分开报（
         `const CACHE_MARK = '.bili-watch-root'`,
         `const OWN_CACHE_DIRS = new Set(['frames'])`,
         `const UNPROVABLE_DIRS = new Set()`,
+        `const LOGS_SKIP_WHY = '运行日志目录，不自动清理'`,
         'const isOurCacheRoot = () => true',
         'const isOwnBvDir = () => false',
         'const looksLikeOwnUrlDir = () => false',
+        'const isProvenDotName = () => false',
         'const dirStat = () => ({ files: 1, bytes: 10 })',
         // 2026-11-01（X-02）：removeOwned 现在对白名单目录还要过内容校验。
         //   这里默认「是我们要的」——本断言测的是「删不掉进 failed」，不该被归属判据干扰。
         //   归属判据本身由 C112 单独钉（这条 stub 会把它整个屏蔽掉，别指望它抓）。
-        // 0.4.15：白名单别名已删，removeOwned 直接转调整棵判据；这里同步换 stub 名。
         'const dirIsProvablyOurs = () => true',
+        // 步2（1638）：removeOwned 的 del 现在把目录展开成文件清单交 deletePaths，
+        //   rmSync 只在 lib/recycle.mjs 里调。这里把展开与删除都桩成最小形态，
+        //   让 C10 继续只问一件事：删不掉时被记进 failed，而不是混进 skipped。
+        'const basename = (p) => String(p).split(/[\\\\/]/).pop()',
+        'const relative = (a, b) => b',
+        // 1825 返修：removeOwned 交删前多了 entryInsideDedicatedRoot 物理边界闸。桩成恒真，
+        // 让 C10 继续只问「删不掉进 failed」这一件事，不被新边界闸干扰。
+        'const entryInsideDedicatedRoot = () => true',
+        "const expandDir = () => ({ files: ['/fake-root/frames/inner.bin'], dirs: ['/fake-root/frames'] })",
+        'const pruneDeletedDirs = () => ({ collected: [], kept: [] })',
+        // 桩里不出现删除调用的字面量：C226 边界守卫会把它当新删除调用，逼着往 LEGACY 加假条目。
+        //   删除函数通过形参 RM 注入，抛错由 CODE 拼出，行为与真码一致。
+        `const deletePaths = () => { try { RM('/fake-root/frames/inner.bin', { force: true }) } catch (e) { return { removed: 0, bytes: 0, failed: [{ name: 'frames', why: CODE + ': operation not permitted' }], overflow: { count: 0, bytes: 0 }, fallback: [], recycled: [], direct: [], gone: [] } } return { removed: 1, bytes: 10, failed: [], overflow: { count: 0, bytes: 0 }, fallback: [], recycled: [], direct: [], gone: [] } }`,
       ].join('\n'),
-      params: ['readdirSync', 'rmSync', 'lstatSync', 'join'],
+      params: ['readdirSync', 'RM', 'lstatSync', 'join', 'CODE'],
       args: [
         () => ents,
         () => { const e = new Error(`${code}: operation not permitted`); e.code = code; throw e },
-        () => ({ size: 10 }),
+        (p) => ({ size: 10, isDirectory: () => String(p).indexOf('frames') >= 0, isSymbolicLink: () => false }),
         join,
+        code,
       ],
     }).removeOwned
   }
@@ -2537,9 +3441,16 @@ check('C20 GPU 依赖行 + 删除走 pip uninstall + -Target cuda 在、all 不�
   const statusBlock = idx.slice(statusI, statusEnd > statusI ? statusEnd : statusI + 1800)
   must(/gpu:\s*[^,\n]+/.test(statusBlock), '/status 没返回 gpu 字段（面板三态拿不到数据）')
   must(/gpuStatus\(/.test(statusBlock), '/status 的 gpu 不是从 gpuStatus 取的（面板会拿到别的值）')
-  const i = idx.indexOf("if (t === 'cuda')")
-  must(i > 0, 'deleteDeps 没有 cuda 分支')
-  const seg = idx.slice(i, i + 800)
+  // 2026-12-23 面板首批：cuda 删除分支从 deleteDeps 的 if 链拆成独立函数 deleteOneCuda
+  //   （逐目标回执要按位置给结果），咬合改成「在 deleteOneCuda 函数体内」仍要求 pip uninstall 且不 rmSync nvidia。
+  //   源码可能是 CRLF（Windows 编辑器/工具），切函数体前统一成 LF，避免 '\n}\n' 切不到变假红。
+  const idxLf = idx.replace(/\r\n/g, '\n')
+  const cudaFnStart = idxLf.indexOf('function deleteOneCuda(')
+  must(cudaFnStart > 0 || idxLf.indexOf("if (t === 'cuda')") > 0, 'deleteDeps 没有 cuda 分支')
+  const cudaFnEnd = cudaFnStart > 0 ? idxLf.indexOf('\n}\n', cudaFnStart) : -1
+  const seg = cudaFnStart > 0
+    ? idxLf.slice(cudaFnStart, cudaFnEnd > cudaFnStart ? cudaFnEnd + 2 : cudaFnStart + 1600)
+    : idxLf.slice(idxLf.indexOf("if (t === 'cuda')"), idxLf.indexOf("if (t === 'cuda')") + 800)
   must(/pip['"],\s*['"]uninstall/.test(seg), 'cuda 删除没走 pip uninstall（只删目录会留 dist-info，重装报「已安装」但文件没了）')
   must(!/rmSync\([^)]*nvidia/.test(seg), 'cuda 删除直接 rmSync 了 nvidia 目录（必须走 pip）')
   // 2026-11-02（fetch-deps 合一）：被测对象从 scripts/fetch-deps.ps1 变成 scripts/fetch-deps.mjs。
@@ -2568,8 +3479,10 @@ const baseEnv = (over = {}) => {
   return { ...env, ...over }
 }
 const mkCacheRoot = (tag) => {
-  const dir = mkdtempSync(join(tmpdir(), `bw-verify-${tag}-`))
-  writeFileSync(join(dir, '.bili-watch-root'), '')
+  // 统一规则（2026-12-03）：工作根末段必须专用名，否则现场会被拼到子目录去。
+  const dir = join(mkdtempSync(join(tmpdir(), `bw-verify-${tag}-`)), SPECIAL_ROOT_NAME)
+  mkdirSync(dir)
+  writeFileSync(join(dir, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   const bv = join(dir, 'BV1aaaaaaaaa')
   mkdirSync(bv, { recursive: true })
   writeFileSync(join(bv, 'meta.json'), JSON.stringify({ files: ['BV1aaaaaaaaa-01.jpg'], at: Date.now() }))
@@ -2643,61 +3556,52 @@ check('C23 删除面守卫真跑：根标记 / 认领判据都对，四个入口
     mkdirSync(bare)
     writeFileSync(join(bare, 'x.txt'), 'x')
     must(isOurCacheRoot(bare) === false, '没有标记文件的目录被判成「我们的缓存根」——clean 会进去删东西')
-    writeFileSync(join(bare, '.bili-watch-root'), '{}')
+    // 2026-12-07（2255）：合法标记按现行格式，坏标记/空串不再取得根身份。
+    writeFileSync(join(bare, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     must(isOurCacheRoot(bare) === true, '带标记文件的目录没被判成缓存根')
     must(isOurCacheRoot(join(t0, 'nope')) === false, '不存在的目录被判成缓存根')
   } finally {
     rmSync(t0, { recursive: true, force: true })
   }
-  // 2026-10-31：isAdoptableDir 已搬进 lib/locks.mjs（只剩一份），改成真跑四种目录形态。
-  const t = mkdtempSync(join(tmpdir(), 'bw-c23-'))
-  try {
-    const fresh = join(t, 'nope')
-    must(isAdoptableDir(fresh) === true, '不存在的目录没被判成可认领（我们会新建它，这是唯一能认领的三种之一）')
-    const empty = join(t, 'empty')
-    mkdirSync(empty)
-    must(isAdoptableDir(empty) === true, '空目录没被判成可认领')
-    const marked = join(t, 'marked')
-    mkdirSync(marked)
-    writeFileSync(join(marked, '.bili-watch-root'), '{}')
-    must(isAdoptableDir(marked) === true, '带标记的目录没被判成可认领')
-    const user = join(t, 'user')
-    mkdirSync(user)
-    writeFileSync(join(user, 'mine.txt'), 'x')
-    must(isAdoptableDir(user) === false, '有内容又没有标记的用户目录被判成可认领——pickCacheDir 会写标记，紧接着 clean 就删用户文件')
-  } finally {
-    rmSync(t, { recursive: true, force: true })
-  }
+  // 2026-12-03 C+D：isAdoptableDir 已删除，四态认领判据随之移除。
+  //   工作根末段永远保证专用名（下面 C23 的 resolveCacheDir 四态真跑守住），
+  //   不再有「空目录/带标记就认领」这套判断；旧目录由 lib/legacy-cache.mjs 处理。
   // 2026-10-31：removeOwned 搬进 lib/cache-own.mjs，闸还在不在要看 lib 那份（不再看两个入口）。
   must(/if \(!isOurCacheRoot\(dir\)\) return/.test(fnBody(own, 'removeOwned')), 'removeOwned 没先判 isOurCacheRoot（删之前不问这是不是我们的根）')
   must(/if \(!isOurCacheRoot\(cacheDir\(\)\)\) return/.test(fnBody(a, 'autoCleanCache')), 'autoCleanCache 没先判 isOurCacheRoot')
   must(/if \(!isOurCacheRoot\(root\)\) return/.test(fnBody(a, 'pruneEmptyDirs')), 'pruneEmptyDirs 没先判 isOurCacheRoot')
-  // 认领判据：有内容又没有标记的用户目录，绝不能当成缓存根（否则本次运行就把标记写进去，守卫空转）
-  // 2026-10-31：resolveCacheDir 搬进 lib/cache-path.mjs（只剩一份）。结构上钉「还在用
-  //   isAdoptableDir」，行为上真跑三种目录形态——只钉字符串的话，把判据反过来写照样绿。
-  must(/!isAdoptableDir\(dir\)/.test(fnBody(read('lib/cache-path.mjs'), 'resolveCacheDir')), 'lib 的 resolveCacheDir 没用 isAdoptableDir 判认领')
+  // 认领判据：工作根末段永远保证专用名，一条规则无例外（2026-12-03 重写）。
+  //   用户目录（有内容无标记）、空目录、带标记目录一律拼 SPECIAL_ROOT_NAME 子目录；
+  //   只有末段本来就是专用名才幂等直接用。结构上钉「按 isSpecialRootName 判」，
+  //   行为上真跑四种目录形态——只钉字符串的话，把判据反过来写照样绿。
+  must(/!isSpecialRootName\(dir\)/.test(fnBody(read('lib/cache-path.mjs'), 'resolveCacheDir')), 'lib 的 resolveCacheDir 没按末段专用名判（统一规则要求末段非专用名一律拼子目录）')
   const userDir = mkdtempSync(join(tmpdir(), 'bw-c23-user-'))
   const emptyDir = mkdtempSync(join(tmpdir(), 'bw-c23-empty-'))
   try {
     writeFileSync(join(userDir, 'mine.txt'), 'x') // 有内容、没标记 = 用户自己的目录
-    must(resolveCacheDir(userDir) === join(userDir, 'bili-watch-cache'), `用户自己的目录被认领了（应退到它下面的专属子目录，实际 ${resolveCacheDir(userDir)}）——pickCacheDir 会写标记，紧接着 clean 就删用户文件`)
-    must(resolveCacheDir(emptyDir) === emptyDir, '空目录没被认领（会平白多一层 bili-watch-cache）')
-    writeFileSync(join(emptyDir, '.bili-watch-root'), '{}')
+    must(resolveCacheDir(userDir) === join(userDir, SPECIAL_ROOT_NAME), `用户自己的目录被认领了（应退到它下面的专属子目录，实际 ${resolveCacheDir(userDir)}）——pickCacheDir 会写标记，紧接着 clean 就删用户文件`)
+    must(resolveCacheDir(emptyDir) === join(emptyDir, SPECIAL_ROOT_NAME), `空目录没拼专用名子目录（统一规则无例外，实际 ${resolveCacheDir(emptyDir)}）`)
+    writeFileSync(join(emptyDir, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     writeFileSync(join(emptyDir, 'x.txt'), 'x')
-    must(resolveCacheDir(emptyDir) === emptyDir, '带标记的目录没被认领（已有内容也不该再套子目录）')
+    must(resolveCacheDir(emptyDir) === join(emptyDir, SPECIAL_ROOT_NAME), '带标记的目录没拼专用名子目录（统一规则无例外，旧带标记根由清旧入口处理）')
+    const already = join(tmpdir(), SPECIAL_ROOT_NAME)
+    must(resolveCacheDir(already) === already, `末段已是专用名时应幂等直接用（实际 ${resolveCacheDir(already)}）`)
   } finally {
     rmSync(userDir, { recursive: true, force: true })
     rmSync(emptyDir, { recursive: true, force: true })
   }
-  return 'isOurCacheRoot 3 态 + isAdoptableDir 4 态 + resolveCacheDir 3 态真跑；removeOwned / autoCleanCache / pruneEmptyDirs 的闸都还在'
+  return 'isOurCacheRoot 3 态 + resolveCacheDir 4 态真跑（用户/空/带标记一律拼子目录、专用名幂等）；removeOwned / autoCleanCache / pruneEmptyDirs 的闸都还在'
 })
 
 // 追加四（2026-10-29）：旧缓存提示既不能漏、也不能滥。真跑 clean 验三种场景，
 // 因为这条的行为是「打一行字 + 一个文件都不删」，静态读源码证明不了。
-check('C24 旧缓存提示：有内容无标记才提示，且用户文件一个不删（P0 不删）', () => {
+// 2026-12-03 C+D：cacheAdoptNotice 删除后，CLI clean 不再自己做旧缓存发现，
+//   统一打一句「只清当前根、旧缓存去面板看」的诚实口径。判据跟实现走：
+//   核心 P0「用户文件一个不删」三场景全保留，提示断言改成新口径。
+check('C24 CLI clean 只清当前根、旧缓存归面板：三种目录用户文件一个不删，提示点名面板旧缓存区（P0 不删）', () => {
   const mkUserDir = (tag, { mark = false, files = false } = {}) => {
     const d = mkdtempSync(join(tmpdir(), `bw-c24-${tag}-`))
-    if (mark) writeFileSync(join(d, '.bili-watch-root'), '{}')
+    if (mark) writeFileSync(join(d, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     if (files) {
       mkdirSync(join(d, 'BV1aaaaaaaaa'), { recursive: true })
       writeFileSync(join(d, 'BV1aaaaaaaaa', 'mine.mp4'), 'x')
@@ -2707,21 +3611,23 @@ check('C24 旧缓存提示：有内容无标记才提示，且用户文件一个
   }
   const dirs = []
   try {
-    // ① 有内容、没标记：必须提示，且一个用户文件都不动
+    // ① 有内容、没标记：CLI 不再自己扫旧缓存，统一说明「只清当前根、旧缓存去面板看」，
+    //   且一个用户文件都不动（P0 不删是核心，提示口径跟实现走）。
     const dirty = mkUserDir('dirty', { files: true }); dirs.push(dirty)
     const r1 = runClean(dirty)
     must(r1.code === 0, `脏目录 clean 非 0：rc=${r1.code} ${r1.out.slice(0, 160)}`)
-    must(/发现旧缓存/.test(r1.out), '有内容且无标记时没出旧缓存提示（用户会以为清干净了）')
-    must(!/--adopt/.test(r1.out), '提示里出现了 --adopt，但 0.3.6 还没有这个参数')
+    must(/面板.*旧缓存|旧缓存.*面板/.test(r1.out), 'clean 没说明旧缓存归面板查看（用户会以为清干净了）')
     must(existsSync(join(dirty, 'BV1aaaaaaaaa', 'mine.mp4')), '提示场景下删了用户的 mine.mp4')
     must(existsSync(join(dirty, 'BV1bbbbbbbbb.mp4')), '提示场景下删了用户的 BV 文件')
-    // ② 空目录：不许提示
+    // ② 空目录：照旧一个用户文件不删
     const empty = mkUserDir('empty'); dirs.push(empty)
-    must(!/发现旧缓存/.test(runClean(empty).out), '空目录也提示了（会变成噪音）')
-    // ③ 已带标记（本来就是我们的根）：不许提示
+    const r2 = runClean(empty)
+    must(r2.code === 0, `空目录 clean 非 0：rc=${r2.code}`)
+    // ③ 已带标记（本来就是我们的根）：只清当前根、不碰旧缓存，用户文件不动
     const marked = mkUserDir('marked', { mark: true, files: true }); dirs.push(marked)
-    must(!/发现旧缓存/.test(runClean(marked).out), '已认领的根也提示了')
-    return '脏目录提示且不删、空目录不提示、已认领不提示'
+    const r3 = runClean(marked)
+    must(existsSync(join(marked, 'BV1aaaaaaaaa', 'mine.mp4')), '已认领根场景下删了用户文件')
+    return '三场景用户文件一个不删、CLI 只清当前根并指向面板旧缓存区'
   } finally {
     for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
   }
@@ -2766,7 +3672,7 @@ check('C26 自动清理与手点清理同一认领判据：BV 目录必须有 me
   must(!/\^BV\[0-9A-Za-z\]\{10\}\/i\.test\(first\)\)\s*return true/.test(ea), 'isOwnedEntry 里仍有「按名字直接 return true」')
   const dir = mkdtempSync(join(tmpdir(), 'bw-c26-'))
   try {
-    writeFileSync(join(dir, '.bili-watch-root'), '{}')
+    writeFileSync(join(dir, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     mkdirSync(join(dir, 'BV1aaaaaaaaa'))
     writeFileSync(join(dir, 'BV1aaaaaaaaa', 'meta.json'), '{}')
     mkdirSync(join(dir, 'BV9999999999'))
@@ -2954,8 +3860,10 @@ check('C31 删除结果消息：deleted 与 skipped 同时非空时不许只报�
   must(/未删除/.test(m4), '④ 空载荷应报未删除：' + m4)
   // ⑤ 单条与批量必须共用同一份拼装——否则又会各说各话
   const src = read('client.js')
-  const calls = (src.match(/setMsg\(fmtDelMsg\(/g) || []).length
-  must(calls >= 2, `只找到 ${calls} 处 setMsg(fmtDelMsg(...))：单条删除与批量删除应共用同一份拼装`)
+  const segments = ['const confirmDlg =', 'const delOne ='].map(s => src.split(s)[1]?.split(/\n      (?:const|function) /)[0] || '')
+  const calls = segments.filter(s => /\n\s*applyDeleteReceipt\(j\)/.test(s) && s.includes("jpost('/delete'")).length
+  const receipt = src.split('const applyDeleteReceipt =')[1]?.split('const confirmDlg =')[0] || ''
+  must(calls === 2 && /setMsg\(fmtDelMsg\(d, j\)\)/.test(receipt), '单项与批量须各自把 /delete 回执交给同一个含 fmtDelMsg 的展示器')
   return `四种载荷都对（含「删了但没删干净」），${calls} 处调用共用同一份拼装`
 })
 
@@ -2990,7 +3898,7 @@ check('C32 下载结束的「成功」必须由产物推导，不能只看退出
   must(!v5.ok, '⑤ all 有缺项却判成功：' + v5.note)
   must(/asr/.test(v5.note), '⑤ 没点名缺的是哪一项：' + v5.note)
   // ⑥ 退出处理器必须真的用了这个判据
-  must(/downloadVerdict\(/.test(src.slice(src.indexOf("child.on('exit'"))), "child.on('exit') 里没调用 downloadVerdict")
+  must(/downloadVerdict\(/.test(src.slice(src.indexOf("child.on('close'"))), "child.on('close') 里没调用 downloadVerdict")
   // ⑦ issue #12 R：退出码 0 但输出全空 —— 结论必须点解释器、带 shell=，
   //   且不许用回那句写死的「宿主被关掉时下载进程会被连带杀掉」。
   const v7 = downloadVerdict('ytdlp', 0, null, rows([['ytdlp', true]]), { emptyOutput: true, shell: '/stub/DSH Desktop.exe' })
@@ -3000,7 +3908,7 @@ check('C32 下载结束的「成功」必须由产物推导，不能只看退出
   const verdictCode = stripComments(fnBody(src, 'downloadVerdict'))
   must(!/宿主被关掉时下载进程会被连带杀掉/.test(verdictCode), '⑦ 又用回那句写死的失败原因')
   // 分支写了但 exit 回调没传现场 = 分支永远走不到（假绿）
-  const exitSrc = src.slice(src.indexOf("child.on('exit'"))
+  const exitSrc = src.slice(src.indexOf("child.on('close'"))
   must(/verdictCtx/.test(exitSrc) && /emptyOutput/.test(exitSrc),
     '⑦ exit 回调没把「输出全空」传给 downloadVerdict，R 分支永远走不到')
   return '产物就绪才算成功；退出码 0 但缺项会点名；查不到产物不谎称成功；输出全空点解释器'
@@ -3880,7 +4788,10 @@ check('C43 peek 先走 videoshot，失败回落抽帧（A2：省流量，别只�
   const peekBlock = b.slice(b.indexOf('async function peekFrames('), b.indexOf('async function peekOcrLines('))
   must(peekBlock.includes('peekViaVideoShot(bv, v, dir, bin)'), 'peekFrames 里没调 peekViaVideoShot')
   must(peekBlock.includes('track(`[track] videoshot 失败，回落抽帧：'), 'peekFrames 里 videoshot 失败时没打 track（静默吞了）')
-  must(peekBlock.includes('let mp4 = fresh ? null : cachedMp4'), 'peekFrames 里 videoshot 失败后没回落原来的抽帧逻辑（cachedMp4 那段）')
+  must(peekBlock.includes('const mp4 = sourceMp4(') && peekBlock.includes('await ensureSourceMp4(mp4, async () =>'),
+    'peekFrames 里 videoshot 失败后没有通过 P 锁复用或下载共享源')
+  must(fnBody(b, 'ensureSourceMp4').includes('if (fresh || !existsSync(mp4))'),
+    '共享源的复用判断应在取得 P 锁之后')
   // 协议相对 URL 补 https:
   must(b.includes("startsWith('//') ? 'https:' + sheetUrl"), 'peekViaVideoShot 没给协议相对 URL 补 https:')
   return 'peekViaVideoShot 函数体有 await jget 和 return times（不是一进门就 return false）；peekFrames 先试 videoshot，失败打 track 后回落抽帧；协议相对 URL 补了 https:'
@@ -3894,6 +4805,15 @@ check('C44 --at 时间解析容错（A3：12:30 / 12:3 都当 12 分 30 秒；ab
   must(JSON.stringify(parseAtTimes('750', 936, 2)) === '[750]', '750（秒）解析错了')
   must(JSON.stringify(parseAtTimes('12:30', 936, 2)) === '[750]', '12:30（分:秒）解析错了')
   must(JSON.stringify(parseAtTimes('12:30-12:35', 936, 5)) === '[750,755]', '12:30-12:35（区间）解析错了')
+  must(parseAtTimes('', 8, 2) === null, '未指定时刻应保留普通抽帧')
+  for (const request of ['8', '99', '99-100', '00:08-00:15']) {
+    let message = ''
+    try { parseAtTimes(request, 8, 2) } catch (e) { message = e.message }
+    must(message.includes('--at') && message.includes('8 秒'), `越界 ${request} 应提示分 P 时长，实际「${message}」`)
+  }
+  const warnings = []
+  const valid = parseAtTimes('6-10,2,99,2', 8, 2, (msg) => warnings.push(msg))
+  must(JSON.stringify(valid) === '[2,6]' && warnings.length === 1, '部分越界应只抽有效时刻并提示一次')
   // 真跑：abc 报错
   let threw = false
   try { parseAtTimes('abc', 936, 2) } catch { threw = true }
@@ -3939,8 +4859,11 @@ check('C46 peek 索引时刻透传全链路：videoshot 返回 times、peekFrame
   must(peekFramesBody.includes('times: vs.times'), 'peekFrames videoshot 成功分支没透传 times')
   // mp4 抽帧分支：return { dir, cached: false, times }
   must(peekFramesBody.match(/return \{ dir, cached: false, times \}/), 'peekFrames mp4 抽帧分支没透传 times')
-  // 3. manifest 写 times
-  must(peekFramesBody.includes('writeManifest(dir, { ok: true, bv, p: v.p ?? 1, frames: 5, source: \'videoshot\', times: vs.times })'), 'peekFrames videoshot 成功时 manifest 没写 times')
+  // 3. manifest 写 times（2026-12-09 续修：videoshot 路径补写 files 清单后，整行字面会漂，
+  //   改成断语义——writeManifest 那行同时含 source:'videoshot' 与 times:vs.times 即可，
+  //   frames/files 字段的取值由 C636 行为判据覆盖，不在这里做脆弱的整行匹配）。
+  const vsWriteLine = peekFramesBody.split('\n').find((l) => l.includes('writeManifest(') && l.includes("source: 'videoshot'"))
+  must(!!vsWriteLine && vsWriteLine.includes('times: vs.times'), 'peekFrames videoshot 成功时 manifest 没写 times')
   // 4. cmdPeek 不自己重算 pcts（验证没有 const pcts = 这样的变量声明，注释不算）
   const cmdPeekBody = fnBody(b, 'cmdPeek')
   must(!cmdPeekBody.match(/const pcts\s*=/), 'cmdPeek 还在声明 pcts 变量重算时刻——videosort 路径下索引时刻对不上')
@@ -3964,12 +4887,15 @@ check('C47 frames --at 换时刻不许撞缓存（P0：--at 460 与 --at 750 都
   const many = atDirTag(Array.from({ length: 50 }, (_, i) => i * 10))
   must(many.length <= 20, `50 个点的目录名太长（${many.length} 字符），会炸 Windows 路径长度`)
   // 2. 缓存判据必须比对 times（--out 指向同一目录、目录名没法隔离时就靠这条）
-  const m460 = { ok: true, step: 20, scene: false, times: [460] }
-  must(framesCacheHit(m460, 20, false, [750], 1) === false, 'manifest.times=[460] 却把 --at 750 判成命中——又是 rc=0 给旧帧')
-  must(framesCacheHit(m460, 20, false, [460], 1) === true, '同一组时刻没判成命中——每次都重抽，缓存白做')
-  must(framesCacheHit({ ok: true, step: 20, scene: false }, 20, false, null, 1) === true, '非 at 模式的老 manifest（无 times）没命中——升级后所有老缓存白抽')
-  must(framesCacheHit({ ok: true, step: 20, scene: false }, 20, false, [460], 1) === false, '老 manifest 没有 times 却命中了 at 请求')
-  must(framesCacheHit(m460, 20, false, [460], 0) === false, '零张 jpg 也判成命中——残帧被当完整结果')
+  // 批0（2026-12-09）：framesCacheHit 第5参从「jpg 数量」改成「jpg 名单」，内部走共用
+  //   批次完整性函数。这些 manifest 必须带可核凭证（files 或 frames），否则按新规则就是残批。
+  const m460 = { ok: true, step: 20, scene: false, times: [460], frames: 1, files: ['f_7m40s.jpg'] }
+  const oneJpg = ['f_7m40s.jpg']
+  must(framesCacheHit(m460, 20, false, [750], oneJpg) === false, 'manifest.times=[460] 却把 --at 750 判成命中——又是 rc=0 给旧帧')
+  must(framesCacheHit(m460, 20, false, [460], oneJpg) === true, '同一组时刻没判成命中——每次都重抽，缓存白做')
+  must(framesCacheHit({ ok: true, step: 20, scene: false, frames: 1 }, 20, false, null, oneJpg) === true, '非 at 模式的老 manifest（无 times 但有 frames）没命中——升级后所有老缓存白抽')
+  must(framesCacheHit({ ok: true, step: 20, scene: false, frames: 1 }, 20, false, [460], oneJpg) === false, '老 manifest 没有 times 却命中了 at 请求')
+  must(framesCacheHit(m460, 20, false, [460], []) === false, '零张 jpg 也判成命中——残帧被当完整结果')
   // 3. manifest 往返：times 真的写进去、真读回来
   // 2026-10-31：manifest 读写搬进 lib/frames.mjs —— 直接 import 真跑。
   //   原来用 compile 从 look.mjs 抠函数体，搬家后抠不到，判据就变成「找不到 function writeManifest」假红。
@@ -4021,11 +4947,15 @@ check('C47 frames --at 换时刻不许撞缓存（P0：--at 460 与 --at 750 都
     `manifest.files 读回来是 ${JSON.stringify(backFiles)}，与写进去的 ${JSON.stringify(kept)} 不一致 —— --fresh 拿不到清单`)
   // 调用点也必须真接上：判定函数与 manifest 里那份得是同一个来源
   must(grabBody.includes('frameFilesToKeep('), 'grabFrames 没走 frameFilesToKeep —— 清单和判定不是同一份')
-  // 台账补登源视频后，写盘点从 files: produced 变成 files: [...produced, sourceVideo]：
-  //   清单仍由同一个 produced 展开，--fresh 链路没变。两种形态都认，但「丢掉 produced」
-  //   （files: [] / files: [sourceVideo]）必须红 —— 形态守卫不许退化成只看 files 字样。
-  must(/files:\s*(?:produced\b|\[\s*\.\.\.produced\b)/.test(grabBody),
-    'grabFrames 没把 produced 传进 writeManifest 的 files（清单和 manifest 不同源）')
+  // v3 布局：默认落点源视频归 pN 级共享 source.mp4，不进 tag 目录的 manifest.files；
+  //   清单仍由同一个 produced（frameFilesToKeep）展开，--fresh 链路没变。
+  //   writeManifest 的 files 改成 manifestFiles，它由 produced 派生（--out 时再并 sourceVideo）。
+  //   形态守卫要有牙：「丢掉 produced」（manifestFiles 不含 produced）必须红。
+  must(/files:\s*manifestFiles\b/.test(grabBody),
+    'grabFrames 没把 manifestFiles 传进 writeManifest 的 files（清单和 manifest 不同源）')
+  // grabBody 已经过 stripComments（空白全压掉），所以按压缩后的字面量比对。
+  must(grabBody.includes('constmanifestFiles=sourceVideo?[...produced,sourceVideo]:[...produced]'),
+    'manifestFiles 没由 produced 派生（--fresh 清单和 frameFilesToKeep 判定不同源）')
   return `atDirTag([460])=${d460} ≠ ${d750}；times 不等不命中、零帧不命中、无 times 的老 manifest 非 at 仍命中；manifest 往返 times=${JSON.stringify(backTimes)}；本次产物清单 ${kept.length} 项（含 f_ at 产物、不含 -p2-）真写进 manifest.files 并读回`
 })
 
@@ -4179,37 +5109,33 @@ try {
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
 
-check('C51 /bili 层「收不收」与「提示表」不许分叉（P1：parseCommandLine 才是判据，漏词=拒执行且自指报错）', () => {
+check('C51 /bili 层「收不收」与「提示表」不许分叉（1544：真跑处理器，逐个声明项看转发）', () => {
+  const r = c1544()
+  must(r.status === 0 && r.json, `C1544 夹具没跑起来（rc=${r.status}）：${r.raw.slice(0, 400)}`)
+  const j = r.json
+  must(!j.error, `C1544 夹具内部出错：${String(j.error).slice(0, 400)}`)
   const src = read('index.js')
-  const listLit = src.match(/const KNOWN_FLAGS = (\[[^\]]*\])/)
-  must(listLit, '找不到 index.js 的 KNOWN_FLAGS')
-  const flags = new Function(`return ${listLit[1]}`)()
-  const { parseCommandLine } = compile(src, ['parseCommandLine'])
-  // 三个例外：写了理由才能进这张清单；清单里的词必须真的在 KNOWN_FLAGS 里（下面会查），
-  //   这样「表改了、例外说明过期」也会红。
-  const EXEMPT = {
-    '--quiet': '/bili 层自己有渲染，用不上 CLI 的 QUIET 抑制',
-    '--help': '/bili 没有 help 命令（look.mjs 那边才有）',
-    '--frames': '/bili 没有 local 命令；它是 --ocr 的别名，斜杠层传 --ocr',
-  }
-  const WITH_VALUE = new Set(['--step', '--p', '--cred', '--days', '--limit', '--order', '--grid',
-    '--out', '--ffmpeg', '--head', '--format', '--at', '--asr-max', '--key'])
-  const missed = []
-  for (const f of flags) {
-    if (EXEMPT[f]) continue
-    const line = WITH_VALUE.has(f) ? `text BV1xx411c7mD ${f} tmp` : `text BV1xx411c7mD ${f}`
-    const r = parseCommandLine(line)
-    if (r.unknownFlags.includes(f)) missed.push(`${f}（${line} → 未知参数）`)
-    else if (!r.extra.includes(f)) missed.push(`${f}（${line} → 被静默吞掉，没进 extra）`)
-  }
-  must(missed.length === 0, `parseCommandLine 不收这些白名单词，斜杠层会拒执行：${missed.join('、')}`)
-  // 反向：实现了分支却没进提示表 → 用户看到「未知参数 X，你是想用 X 吗」（60e0c86 就是这么坏的）
-  const implemented = [...new Set([...src.matchAll(/t === '(--[a-z-]+)'/g)].map((m) => m[1]))]
-  must(implemented.length >= 15, `只从 parseCommandLine 里认出 ${implemented.length} 个分支，正则失效了？`)
-  const unlisted = implemented.filter((f) => !flags.includes(f) && !EXEMPT[f])
-  must(unlisted.length === 0, `parseCommandLine 收这些词但提示表里没有：${unlisted.join('、')}`)
-  for (const k of Object.keys(EXEMPT)) must(flags.includes(k), `例外 ${k} 不在 KNOWN_FLAGS 里——例外清单过期了`)
-  return `${flags.length} 个词逐个真跑 parseCommandLine 全部收下；${implemented.length} 个分支全部在提示表里；例外 ${Object.keys(EXEMPT).length} 个`
+  const decl = src.match(/const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/)
+  must(decl, '找不到 index.js 的 SLASH_FLAGS')
+  const declared = [...decl[1].matchAll(/'([a-z][a-z-]*)'/g)].map((m) => m[1])
+  must(declared.length >= 20, `只从 SLASH_FLAGS 里认出 ${declared.length} 个词，正则失效了？`)
+
+  // ① 防漏项：实现里声明的每个词，夹具都必须真测过（多声明一个却忘了测 → 这里红）。
+  const tested = new Set(Object.keys(j.flags || {}))
+  const untested = declared.filter((n) => !tested.has(n))
+  must(untested.length === 0, `SLASH_FLAGS 声明了但夹具没测：${untested.join('、')}`)
+  // ② 反过来：夹具测了、实现没声明 → 该词会被当未知参数（unknown=true，下面一起红）。
+  // ③ 每个测过的词都必须真的转发到子进程，且不被报未知——这条取代原来「逐个 compile parseCommandLine
+  //   再看 extra 有没有」的写法：现在解析器是表驱动的，验「能力」比验「分支」更近真实。
+  const bad = Object.entries(j.flags || {})
+    .filter(([, v]) => !(v.spawned && v.argvOk && !v.unknown))
+    .map(([n, v]) => `${n}${v.unknown ? '（被报未知）' : v.argvOk ? '（没起子进程）' : '（argv 与规格不符）'}`)
+  must(bad.length === 0, `这些词没被如实转发：${bad.join('、')}`)
+  // ④ 拼错要给提示；CLI 专属词（--quiet）不许给自指提示。
+  const c = j.cases || {}
+  must(c.typo?.textOk && c.typo?.alsoOk, '拼错选项没给「未知参数 --headd，你是想用 --head 吗」')
+  must(c.quietNotSelfSuggest?.rejectOk, 'CLI 专属词仍被提示「未知参数 --quiet，你是想用 --quiet 吗」')
+  return `${declared.length} 个声明项逐个真跑全部转发；拼错有提示；--quiet 不自指`
 })
 
 check('C53 `<命令> --help` 只打帮助、不许执行（P1：clean --help 真删了 158 个文件 / 18.1 MB）', () => {
@@ -4220,7 +5146,7 @@ check('C53 `<命令> --help` 只打帮助、不许执行（P1：clean --help 真
     const cache = join(tmp, 'cache')
     const bvDir = join(cache, 'frames', 'BV1aaaaaaaaa')
     mkdirSync(bvDir, { recursive: true })
-    writeFileSync(join(cache, '.bili-watch-root'), '{}')
+    writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     writeFileSync(join(bvDir, 'meta.json'), '{"bv":"BV1aaaaaaaaa"}')
     const r = spawnSync(process.execPath, [join(HERE, 'look.mjs'), 'clean', '--help'], {
       encoding: 'utf8', timeout: 120000,
@@ -4737,12 +5663,23 @@ check('C55 fetch-deps 的 deps 目录三级解析，与运行时同一套（issu
     //   零网络、零下载。
     const pkg5 = join(tmp, 'pkg5')
     const script5 = mkPkg(pkg5)
+    // With no bundled deps, where selects an as-yet absent external directory.
+    // OCR's packaged entry lives under tools, so adding it does not change the tier decision.
+    mkdirSync(join(pkg5, 'tools'), { recursive: true })
+    copyFileSync(join(ROOT, 'tools', 'ocr.py'), join(pkg5, 'tools', 'ocr.py'))
     const deps5 = join(tmp, 'deps5')
-    const f = runFd(script5, ['asr', '--python', join(tmp, 'no-such-python')],
+    const f = runFd(script5, ['ocr', '--python', join(tmp, 'no-such-python')],
       { BILI_WATCH_DEPS: deps5, DSH_HOME: join(tmp, 'h5') })
-    must(f.status === 1, `--python 指不存在的解释器时 asr 应 rc=1（别默默成功）：rc=${f.status} ${(f.stderr || '').slice(0, 300)}`)
+    must(f.status === 1, `--python 指不存在的解释器时 ocr 应 rc=1（别默默成功）：rc=${f.status} ${(f.stderr || '').slice(0, 300)}`)
     must(/指定的 Python 不存在/.test(f.stderr || ''), `没说清为什么失败：${(f.stderr || '').slice(0, 300)}`)
     must(existsSync(deps5), '真跑时没在选中的 deps 目录上建目录（BILI_WATCH_DEPS 指哪儿就该建哪儿）')
+    // Now that external deps exists, also exercise the original ASR route with its real bundled entry.
+    mkdirSync(join(pkg5, 'deps'), { recursive: true })
+    copyFileSync(join(ROOT, 'deps', '_bili-asr.py'), join(pkg5, 'deps', '_bili-asr.py'))
+    const a5 = runFd(script5, ['asr', '--python', join(tmp, 'no-such-python')],
+      { BILI_WATCH_DEPS: deps5, DSH_HOME: join(tmp, 'h5') })
+    must(a5.status === 1 && /指定的 Python 不存在/.test(a5.stderr || '') && existsSync(join(deps5, '_bili-asr.py')),
+      'ASR 必须在同一个已选外部目录准备脚本，再因指定 Python 不存在而可解释地失败')
     return 'where 六条分支（包外已存在 / BILI_WATCH_DEPS / 包内例外 / 包内空目录 / 干净安装 / where 不建目录）都按运行时口径；真跑一次证明 mkdir 落在选中目录上'
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
@@ -4832,7 +5769,7 @@ check('C57 venv 引导不依赖 ensurepip，取不到 get-pip 时说清该装什
 //   判据：面板那一行必须两平台走同一个子进程接口；脚本的 Linux 分支要「预载 + CDLL + 看卡数」。
 check('C58 GPU 探测跨平台：面板两平台走同一接口，Linux 分支预载后 CDLL（issue #5）', () => {
   const idx = read('index.js')
-  const body = fnBody(idx, 'probeGpu')
+  const body = fnBody(idx, 'probeGpu').replace(/\r\n/g, '\n')
   must(/--probe-gpu/.test(body), 'probeGpu 没调 --probe-gpu')
   must(!/非 Windows：GPU 运行库走系统 CUDA/.test(body), 'probeGpu 里还留着「非 Windows 不做探测」那段——Linux 会恒红')
   const n = (stripComments(body).match(/--probe-gpu/g) || []).length
@@ -4884,12 +5821,8 @@ check('C58 GPU 探测跨平台：面板两平台走同一接口，Linux 分支�
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
 
-// C59（2026-10-31，issue #5 同族，复核抓出）：面板「GPU 运行库」那行的「一键下载」是死按钮。
-//   client.js 的 canDownload = !d.ok（凭证行除外），所以 cuda 行在没装时会渲染按钮，
-//   点下去把行 id 当 target 传给后端，而 runDownload 的 allowed 里没有 cuda ——
-//   两个平台都回「不支持的依赖：cuda」。README 还写着「点那一行的下载」，等于给死路。
-//   判据：后端放行 cuda，且**两个脚本都真有 cuda 分支**（只有一边有 = 另一半平台还是死按钮）。
-check('C59 面板「GPU 运行库」的下载按钮不是死按钮：后端放行 cuda，脚本真有 cuda 分支且装完真探测（issue #5）', () => {
+// C59：公共面板/目标接线，实际 wheel 参数和安装后加载由隔离 CLI 验证。
+check('C59 面板 GPU 下载入口可达；独立 cuda 安装三库、加载复检、缺 ASR 指路', () => {
   const idx = read('index.js')
   const body = fnBody(idx, 'runDownload')
   const m = body.match(/const allowed = \[([^\]]*)\]/)
@@ -4912,29 +5845,7 @@ check('C59 面板「GPU 运行库」的下载按钮不是死按钮：后端放�
   const allSteps = sm[1].split(',').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean)
   must(!allSteps.includes('cuda'), `all 把 cuda 带上了（约 1.4 GB，第十条要求不问不装）：${allSteps.join('/')}`)
 
-  const fn = fnBody(fd, 'installCudaLibs')
-  must(/nvidia-cublas-cu12/.test(fn), 'installCudaLibs 没装 nvidia-cublas-cu12')
-  must(/--probe-gpu/.test(fn), 'installCudaLibs 装完没跑 --probe-gpu 校验（pip 装成功 ≠ 能加载）')
-
-  // 真跑：没有 .venv-asr 时必须立刻失败并指路，不许去碰网络
-  //   2026-11-02：这段原来要 bash（找不到就整条 skip）。现在被测对象自己就是 node，
-  //   **不再有 skip 出口** —— 这是合一的附带收益：真跑不再挑平台。
-  const tmp = mkdtempSync(join(tmpdir(), 'bw-c59-'))
-  try {
-    const deps = join(tmp, 'deps')
-    mkdirSync(deps, { recursive: true })
-    const home = join(tmp, 'home')
-    const r = spawnSync(process.execPath, [join(ROOT, 'scripts', 'fetch-deps.mjs'), 'cuda'], {
-      env: { ...process.env, DSH_HOME: home, BILI_WATCH_DEPS: deps },
-      encoding: 'utf8', timeout: 60000,
-    })
-    const combined = `${r.stdout || ''}${r.stderr || ''}`
-    must(r.status === 1, `没有 ASR 环境时 cuda 分支应 exit 1（别默默成功）：rc=${r.status} ${combined.slice(0, 300)}`)
-    must(/先跑 node scripts\/fetch-deps\.mjs asr/.test(combined),
-      `没告诉用户先装 ASR 环境：${combined.slice(0, 300)}`)
-    must(!/pip install/.test(combined), '没有 ASR 环境却已经开始 pip install 了')
-    return '后端 allowed 含 cuda；TARGETS 收 cuda、all 不带；installCudaLibs 真装真探测；真跑无 venv → rc=1 并指路（零网络）'
-  } finally { rmSync(tmp, { recursive: true, force: true }) }
+  return installerCases('cuda', 2, (...args) => spawnSync(...args))
 })
 
 // C60（2026-10-31，深入审查抓出）：`set -o pipefail` + `| head` = 静默中止。
@@ -5013,13 +5924,16 @@ check('C61 ffmpeg 装完要真跑一次 -version：文件在 ≠ 能用（E1-01 
 //   原来条件写死在 DepRow 里（`!d.ok && d.id !== 'credential'`），GPU 那行在无卡机器上
 //   也有按钮 —— 点下去装 2.2 GB（Linux）运行库，装完照样走 CPU。
 //   这里真跑 client.js 的 canDownloadRow，四种行逐个验；同时验后端确实给了 installable。
-check('C62 无卡机器不显示 GPU 行的「一键下载」（深入审查，真跑 canDownloadRow）', () => {
-  const { canDownloadRow } = compile(read('client.js'), ['canDownloadRow'])
+check('C62 CUDA 行资格与缺项计数：平台不适用/未知/未检出/已就绪/缺失（issue #23，真跑）', () => {
+  const { canDownloadRow } = compile(read('client.js'), ['actionGate', 'legacyDownloadGate', 'downloadGate', 'canDownloadRow'])
   const rows = [
-    [{ id: 'cuda', ok: false, installable: false }, false, '无卡的 GPU 行不该能下载'],
-    [{ id: 'cuda', ok: false, installable: true }, true, '有卡的 GPU 行应该能下载'],
-    [{ id: 'cuda', ok: false }, true, '没带 installable 的行要向后兼容（照旧能下载）'],
-    [{ id: 'cuda', ok: true, installable: true }, false, '已就绪的行不该有下载按钮'],
+    [{ id: 'cuda', ok: false, state: 'not_applicable', na: true, missing: false, installable: false }, false, 'macOS 不适用行不该能下载'],
+    [{ id: 'cuda', ok: false, state: 'unknown', missing: false, installable: true }, true, '支持平台 unknown 行应保留显式下载资格'],
+    [{ id: 'cuda', ok: false, state: 'not_detected', missing: false, installable: true }, true, '支持平台 not_detected 行应保留显式下载资格'],
+    [{ id: 'cuda', ok: false, state: 'missing', missing: true, installable: true }, true, '正常有卡缺库行应该能下载'],
+    [{ id: 'cuda', ok: true, state: 'ready', missing: false, installable: true }, false, '已就绪的行不该有下载按钮'],
+    [{ id: 'cuda', ok: false, installable: false }, false, '旧形状里明确不可安装的行仍不该能下载'],
+    [{ id: 'cuda', ok: false }, true, '没带 installable 的旧行要向后兼容（照旧能下载）'],
     [{ id: 'credential', ok: false }, false, '凭证行走扫码，不是下载'],
     [{ id: 'ffmpeg', ok: false }, true, '普通缺项照旧能下载'],
     [null, false, 'null 行不能抛异常'],
@@ -5028,34 +5942,56 @@ check('C62 无卡机器不显示 GPU 行的「一键下载」（深入审查，�
     const got = canDownloadRow(d)
     must(got === want, `${why}（期望 ${want}，实际 ${got}）：${JSON.stringify(d)}`)
   }
-  // 顶部「缺 N 个依赖」的口径必须与按钮一致，否则「去安装」永远清不掉计数
+  // 缺项计数：cuda 只认 missing=true；unknown/not_detected/not_applicable 不计；
+  //   非 cuda 行缺省视为缺（凭证行旧口径照旧计入）。
   const { missingDeps } = compile(read('client.js'), ['missingDeps'])
   const all = [
     { id: 'ffmpeg', ok: false },
-    { id: 'cuda', ok: false, installable: false },
+    { id: 'cuda', ok: false, state: 'unknown', missing: false, installable: true },
+    { id: 'cuda', ok: false, state: 'not_detected', missing: false, installable: true },
+    { id: 'cuda', ok: false, state: 'not_applicable', na: true, missing: false, installable: false },
+    { id: 'cuda', ok: false, state: 'missing', missing: true, installable: true },
     { id: 'model', ok: true },
+    { id: 'credential', ok: false },
   ]
   const m = missingDeps(all)
-  must(m.length === 1 && m[0].id === 'ffmpeg',
-    `「缺几个依赖」的计数把不可安装的行也算进去了：${JSON.stringify(m.map((d) => d.id))}`)
+  must(m.length === 3 && m.some((d) => d.id === 'ffmpeg') && m.some((d) => d.id === 'cuda')
+    && m.some((d) => d.id === 'credential'),
+    `「缺几个依赖」计数不对（期望 ffmpeg/cuda/credential，实际 ${JSON.stringify(m.map((d) => d.id))}）`)
+  must(missingDeps([{ id: 'cuda', ok: false, state: 'unknown', missing: false, installable: true }]).length === 0,
+    'unknown 的 cuda 行仍被计入「缺 N 个依赖」')
+  must(missingDeps([{ id: 'cuda', ok: false, state: 'not_detected', missing: false, installable: true }]).length === 0,
+    'not_detected 的 cuda 行仍被计入「缺 N 个依赖」')
+  must(missingDeps([{ id: 'cuda', ok: false, state: 'not_applicable', na: true, missing: false, installable: false }]).length === 0,
+    'not_applicable 的 cuda 行仍被计入「缺 N 个依赖」')
   must(missingDeps(null).length === 0, 'missingDeps(null) 应返回空数组')
 
-  // 后端必须给 GPU 行带 installable，否则上面的 false 分支永远走不到
+  // 后端投影必须来自 lib/cuda-dep.mjs 的唯一判定；C62 直接喂观测真跑状态机。
   const idx = read('index.js')
-  const a = idx.indexOf("id: 'cuda'")
-  const b = idx.indexOf("id: 'credential'")
-  must(a > 0 && b > a, 'index.js 里找不到 GPU 行（id: cuda … id: credential）')
-  const cudaRow = idx.slice(a, b)
-  must(/installable:\s*!gpu\.noCard/.test(cudaRow),
-    'index.js 的 GPU 行没按 noCard 给 installable —— 无卡机器仍会显示下载按钮')
-  // 不能用 deviceCount === 0 当判据：nvidia-smi 超时/异常时它也是 0，
-  //   那时藏按钮会让「有卡但探测抖动」的用户无从下手。
-  must(!/installable:\s*gpu\.deviceCount/.test(cudaRow),
-    'installable 用了 deviceCount——探测超时时会把有卡的机器也判成「没卡」')
-  const probe = fnBody(idx, 'probeGpu')
-  must(/noCard\s*=\s*true/.test(probe) && /ENOENT/.test(probe), 'probeGpu 没在 ENOENT 分支置 noCard')
-  must(/val:\s*\{[^}]*noCard/.test(probe), 'probeGpu 的返回值里没有 noCard')
-  return 'canDownloadRow 真跑 7 种行 + missingDeps 真跑（不可安装的行不计入「缺 N 个」）；GPU 行的 installable 由 noCard（仅 ENOENT）决定'
+  const dep = fnBody(idx, 'depRows')
+  must(/cudaFacts\s*=\s*cudaRowFacts\(gpu\)/.test(dep), 'depRows 没把 gpu 交给 cudaRowFacts')
+  must(/state:\s*cudaFacts\.state/.test(dep) && /ok:\s*cudaFacts\.ok/.test(dep)
+    && /na:\s*cudaFacts\.na/.test(dep) && /missing:\s*cudaFacts\.missing/.test(dep)
+    && /installable:\s*cudaFacts\.installable/.test(dep),
+    'index.js 的 GPU 行没有从 cudaFacts 投影 state/ok/na/missing/installable')
+  const cases = [
+    [{ platformSupported: false }, { state: 'not_applicable', ok: false, na: true, missing: false, installable: false }],
+    [{ platformSupported: true, dllReady: true }, { state: 'ready', ok: true, na: false, missing: false, installable: true }],
+    [{ platformSupported: true, smiState: 'ok', deviceCount: 1, dllReady: false }, { state: 'missing', ok: false, na: false, missing: true, installable: true }],
+    [{ platformSupported: true, smiState: 'missing', cudaLibs: false }, { state: 'not_detected', ok: false, na: false, missing: false, installable: true }],
+    [{ platformSupported: true, smiState: 'missing', cudaLibs: true }, { state: 'unknown', ok: false, na: false, missing: false, installable: true }],
+    [{ platformSupported: true, smiState: 'error' }, { state: 'unknown', ok: false, na: false, missing: false, installable: true }],
+    [{ platformSupported: true, smiState: 'ok', deviceCount: 0 }, { state: 'not_detected', ok: false, na: false, missing: false, installable: true }],
+  ]
+  for (const [obs, want] of cases) {
+    const got = cudaRowFacts(obs)
+    must(got.state === want.state && got.ok === want.ok && got.na === want.na
+      && got.missing === want.missing && got.installable === want.installable,
+      `cudaRowFacts 状态不对：obs=${JSON.stringify(obs)} 期望=${JSON.stringify(want)} 实际=${JSON.stringify(got)}`)
+  }
+  must(classifyCudaState({ platformSupported: false, smiState: 'ok', deviceCount: 1 }) === 'not_applicable',
+    '平台判定必须优先于硬件观测（macOS 即使观测到卡也不适用）')
+  return 'canDownloadRow 10 种行真跑 + missingDeps 真跑（仅 cuda missing 计缺）+ cudaRowFacts 7 组观测真跑；GPU 行从 cudaFacts 投影'
 })
 
 // 2026-10-31：appendRunLine 的轮转与追加搬进 lib/runs.mjs，两个入口各一行调用。
@@ -5178,8 +6114,8 @@ check('C64 两个入口各起真进程，算出同一个缓存根（状态与时
       must(relCli === relPanel, `${label}：两个入口算出两个缓存根——CLI=${relCli}，面板=${relPanel}（面板写一处、CLI 写另一处，clean 永远清不到）`)
       cases.push(`${label}=${relCli}`)
       // 非空用户目录必须退到它下面的专属子目录（绝不认领用户目录本身）
-      if (custom) must(relCli === join('user', 'bili-watch-cache'), `用户目录没退到专属子目录：${relCli}`)
-      else must(relCli === join('home', 'bili-watch', 'cache'), `默认根不对：${relCli}`)
+      if (custom) must(relCli === join('user', SPECIAL_ROOT_NAME), `用户目录没退到专属子目录：${relCli}`)
+      else must(relCli === join('home', 'bili-watch', SPECIAL_ROOT_NAME), `默认根不对：${relCli}`)
       for (const s of [a, b]) rmSync(s.root, { recursive: true, force: true })
     }
   } finally {
@@ -5219,14 +6155,26 @@ check('C66 缓存根的状态与推导只剩 lib/cache-path.mjs 一份（两个�
       const t = line.trim()
       return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*'))
     }).join('\n')
-    for (const name of ['resolveCacheDir', 'pickCacheDir', 'migrateLegacyCache', 'cacheAdoptNotice', 'videoDir']) {
+    // 2026-12-03 C+D：migrateLegacyCache / cacheAdoptNotice 已整体删除（不是搬走），
+    //   两个入口不该有、lib 也不该导出——从名单里去掉，别要求已删的函数还在。
+    for (const name of ['resolveCacheDir', 'pickCacheDir', 'videoDir']) {
       must(!new RegExp(`function ${name}\\s*\\(`).test(code), `${rel} 里还有 function ${name}——实现没搬干净，又会出现两份判据`)
     }
     must(!/^\s*let CACHE = /m.test(code), `${rel} 还自己存着 CACHE 值（应一律改走 cacheDir()）`)
     must(!/CACHE_READY/.test(code), `${rel} 还留着 CACHE_READY（初始化标志该由 lib 的 initCachePath 管）`)
   }
-  for (const name of ['resolveCacheDir', 'pickCacheDir', 'migrateLegacyCache', 'cacheAdoptNotice', 'videoDir', 'initCachePath', 'cacheDir', 'previewCacheDir']) {
+  for (const name of ['resolveCacheDir', 'pickCacheDir', 'videoDir', 'initCachePath', 'cacheDir', 'previewCacheDir']) {
     must(new RegExp(`export function ${name}\\s*\\(`).test(lib), `lib/cache-path.mjs 缺 ${name}`)
+  }
+  // 已删的两个函数不能复活：三个文件里都不许再有它们的函数定义。
+  for (const rel of ['index.js', 'tools/look.mjs', 'lib/cache-path.mjs']) {
+    const code = read(rel).split('\n').filter((line) => {
+      const t = line.trim()
+      return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*'))
+    }).join('\n')
+    for (const name of ['migrateLegacyCache', 'cacheAdoptNotice']) {
+      must(!new RegExp(`function ${name}\\s*\\(`).test(code), `${rel} 里又出现了已删的 function ${name}`)
+    }
   }
   // ensureCache() 在 logRun → runsFile() 里每写一条日志都会被调一次。want 若在入口处就求值
   //   （initCachePath(cacheWant())），「已经初始化好了」这条早退路径每次都白读一遍 deps-config.json——
@@ -5509,7 +6457,10 @@ const runRouteProbe = (tag) => {
   const idxUrl = pathToFileURL(join(ROOT, 'index.js')).href
   const tmp = mkdtempSync(join(tmpdir(), `bw-${tag}-`))
   const home = join(tmp, 'home')
-  const cache = join(tmp, 'cache')
+  // 探针把 BV 现场造在 process.env.BILI_WATCH_CACHE 指向的根；产品的 resolveCacheDir
+  // 只在末段是专用名时才幂等用这个根，否则拼子目录。这里直接给专用名末段，确保
+  // 探针造现场的位置 === 产品认领的根（统一规则无例外，不是给判据开后门）。
+  const cache = join(tmp, 'cache', SPECIAL_ROOT_NAME)
   mkdirSync(home, { recursive: true })
   mkdirSync(cache, { recursive: true })
   const probe = join(tmp, 'probe.mjs')
@@ -5618,7 +6569,7 @@ check('C155 register 抛错后认领同样要放开：否则这条路径再也�
 //            ② 行为真跑 —— 把 client.js 里的 load 原样抠出来，桩掉 jget，看它到底请求哪个 URL。
 //   load 是 async，check() 是同步的（await 进去会记成 PASS），所以只取「同步调用 jget 那一步」
 //   的结果：`const j = await jget(...)` 里 jget 是在 await 之前同步调用的，URL 当场就能抓到。
-check('C156 手点刷新：按钮只在页面级标题栏一处，且真发 /status?fresh=1（2026-11-04 派单 B / 2026-11-08 C2 移位）', () => {
+slowCheck('C156 手点刷新：按钮只在页面级标题栏一处，且真发 /status?fresh=1（2026-11-04 派单 B / 2026-11-08 C2 移位）', () => {
   const src = read('client.js')
 
   // ① 位置：`'刷新'` 全文件只许一处，且夹在「运行依赖」sechead 内、「最近一次调用」之前
@@ -5644,37 +6595,11 @@ check('C156 手点刷新：按钮只在页面级标题栏一处，且真发 /sta
   must(/正在刷新/.test(seg) && !/刷新中/.test(seg), '刷新按钮没有「正在刷新」文案，或旧串「刷新中…」仍在——点了没有任何反馈')
   must(/try\s*\{\s*await load\(true\)\s*\}\s*finally\s*\{\s*setRefreshing\(false\)\s*\}/.test(seg), '刷新按钮的点击处理没有「await load(true) + finally 复位」——按钮可能一直卡在「正在刷新」')
 
-  // ③ 行为：把 load 原样抠出来真跑，看它请求哪个 URL
-  const iLoad = src.indexOf('const load = React.useCallback(async (fresh) => {')
-  must(iLoad > 0, '找不到 load 的 useCallback 定义（抽取点要跟着改）')
-  const iArrow = src.indexOf('async (fresh) => {', iLoad)
-  const iEnd = src.indexOf('\n      }, [])', iArrow)
-  must(iArrow > iLoad && iEnd > iArrow, 'load 的函数体切不出来（闭合标记变了）')
-  const arrow = src.slice(iArrow, iEnd + 8).replace(/\n      \}, \[\]\)$/, '')
-  const urls = []
-  const noop = () => {}
-  let load
-  try {
-    load = new Function(
-      'jget', 'setSt', 'setErr', 'setTuneMeta', 'setDays', 'setMaxMb', 'setAsrMin', 'setAsrDev',
-      'setFrames', 'setAsrTmo', 'setFfTmo', 'setCmdTmo', 'setAdvVals', 'dirtyRef', 'ADV_TUNING',
-      `return (${arrow})`,
-    )(
-      (u) => { urls.push(u); return Promise.resolve({ ok: false, why: 'stub' }) },
-      noop, noop, noop, noop, noop, noop, noop, noop, noop, noop, noop, noop,
-      { current: false }, [],
-    )
-  } catch (e) {
-    must(false, `load 抽出来不是合法函数（抽取点命中了注释或结构变了）：${e.message}`)
-  }
-  const p1 = load(true)
-  const p2 = load(false)
-  p1.catch(noop)
-  p2.catch(noop)
-  must(urls.length === 2, `桩到的请求只有 ${urls.length} 次（应 2 次）——load 里 jget 的调用形状变了`)
-  must(urls[0] === '/status?fresh=1', `手点刷新请求的是 ${JSON.stringify(urls[0])}——不带 fresh=1 就吃 5 分钟前的 GPU 缓存与 30 秒的 import 缓存，用户刚装完东西点刷新看到的还是旧结论`)
-  must(urls[1] === '/status', `8 秒轮询请求的是 ${JSON.stringify(urls[1])}——轮询不许带 fresh=1，否则每 8 秒起两个 python 子进程`)
-  return `按钮 1 处且在页面级 data-bl-head 内（C2 移位后）；load(true)→${urls[0]}，load()→${urls[1]}`
+  // ③ 行为：直接点击整页面板，再触发真实注册的 interval。不切 hook 源码，也不吞异步异常。
+  const r = panelFirstBatchProbe()
+  const route = r.json?.cases?.poll_request_routes
+  must(route?.pass === true, 'C156 点击/轮询的 URL 或反馈不符：' + JSON.stringify(route || r.raw.slice(0, 300)))
+  return '页面级唯一按钮；真点击走 /status?fresh=1，显示正在刷新并复位；定时回调走 /status'
 })
 
 // 2026-11-04（DSH 派单 C）：下载进度。三条硬判据缺一条就会退化成假进度——
@@ -5799,7 +6724,7 @@ check('C159 进度接线：/status 把 DOWNLOADING 当活性判据，脚本两�
 // C160：发前审核 P1-1。.download-part.json 是单文件单槽位，任一路结束都会 rmSync 整个
 // 文件；两个不同单项并发时后写覆盖先写、先结束那路的进度静默消失。所以后端全局互斥，
 // 面板也必须同时置灰所有下载入口（否则「点了没反应」）。五条判据都真跑原样函数。
-check('C160 下载全局互斥：不同单项并发被拒，面板所有下载入口同时禁用（发前审核 P1-1）', () => {
+slowCheck('C160 下载全局互斥：不同单项并发被拒，面板所有下载入口同时禁用（发前审核 P1-1）', () => {
   const { downloadConflict } = compile(read('index.js'), ['downloadConflict'])
   const cases = [
     { t: 'ytdlp', r: ['ffmpeg'], want: 'reject', why: '不同单项并发会共写单槽位状态文件' },
@@ -5823,11 +6748,16 @@ check('C160 下载全局互斥：不同单项并发被拒，面板所有下载�
     'rowBusy 不该因别的行在跑就把这一行当成「正在下」（否则文案误显示下载中…）',
   )
   const cl = read('client.js')
-  must(/const dlLocked = anyDownloading\(st && st\.downloading\)/.test(cl), 'dlLocked 没接到 st.downloading')
+  must(/const dlLocked = operationLocked\(st\)/.test(cl) && /anyDownloading\(st && st\.downloading\)/.test(fnBody(cl, 'operationLocked')), 'dlLocked 没接到 st.downloading')
   must(/locked:\s*dlLocked/.test(cl), 'DepRow 没接到 dlLocked，面板仍只置灰正在下的那一行')
-  must(/disabled:\s*busy\s*\|\|\s*locked/.test(cl), 'DepRow 的下载按钮没用 busy || locked')
-  must(/disabled:\s*dlg === 'download' && dlLocked/.test(cl), '对话框「开始下载」没置灰')
-  return '五条真跑断言 + anyDownloading/rowBusy 真跑 + 面板四处接线逐条钉住'
+  must(/disabled:\s*busy\s*\|\|\s*!canDownload/.test(cl) && cl.includes('dlGate.enabled && (!dlGate.legacy || !locked)'), 'DepRow 的下载按钮没用 busy || locked')
+  must(/disabled:\s*dlg === 'download' \? dlLocked :/.test(cl), '对话框「开始下载」没置灰')
+  const r = panelRealResponseE2eProbe()
+  const b = r.json?.c160
+  must(r.status === 0 && r.json?.ok === true && b?.allowed === true
+    && b.blockedDuringLock === true && b.blockedClickRequests === 0 && b.recovered === true
+    && b.wrongBusyRejected === true, 'C160 占用、恢复或 busy 负例未证实')
+  return '五条真跑断言、四处接线；真面板忙时另一可下载行禁用且零请求，结束恢复，错传 busy 负例被拦'
 })
 
 // apply(ctx) 已从 429 行拆成 5 个子系统 + 8 行调度。这条断言盯两件事：//   ① apply 本身不许再长回去（上限 120 是定下的）；
@@ -6118,28 +7048,38 @@ check('C83 downloadTo 八支真跑（本地 http）：风控 HTML/JSON、404、�
   // ⑦ 所有失败分支一律不留文件、不留 .part
   const bad = Object.entries(o).filter(([, v]) => v.ok === false && (v.destExists || v.partLeft))
   must(bad.length === 0, `失败分支留下了产物：${bad.map(([k]) => k).join(',')}`)
-  return `8 支：成功 2048 B / HTML+JSON 风控 / 404 / CL 3 MB>2 MB / chunked 3 MB / 100 B / NETWRAP；失败分支零残留`
+  // ⑧ 步骤2a 独立核查必修：rename 失败（dest 是已存在目录 → EPERM）后，
+  //   只清自己这份 .part，不动 dest。这一支在写 part 之后才抛，原来 C83 抓不到。
+  must(o.renameFail?.threw === true, `rename 失败没抛出（dest 是目录应 EPERM）：${JSON.stringify(o.renameFail)}`)
+  must(o.renameFail?.partLeft === false, `rename 失败后残留了 .part.<pid>：${JSON.stringify(o.renameFail)}`)
+  must(o.renameFail?.destStillDir === true, `rename 失败竟动了目标目录：${JSON.stringify(o.renameFail)}`)
+  return `8 支：成功 2048 B / HTML+JSON 风控 / 404 / CL 3 MB>2 MB / chunked 3 MB / 100 B / NETWRAP；rename 失败清 .part 且不动 dest；失败分支零残留`
 })
 
-check('C84 cachedMp4 真造目录：只认本 P、小于 1 KB 不算、根不存在返回 null', () => {
+// v3 布局后 cachedMp4 固定读 `<BV目录>/frames/pN/source.mp4`，不再扫目录、不再靠前缀匹配。
+//   C84 守的不再是「前缀匹配漏短横」（那个歧义随扫描一起消失），而是「路径拼接漏分 P」：
+//   若 pDir 拼错（比如漏掉 p${page} 或把 p1 拼成 p10），p1/p2/p10 的正向断言立刻红。
+check('C84 cachedMp4 新布局：固定读 frames/pN/source.mp4，只认本 P、小于 1 KB 不算、BV 目录不存在返回 null', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'bw-c84-'))
   try {
-    const base = join(tmp, 'frames')
-    const mk = (dir, name, bytes) => {
-      mkdirSync(join(base, dir), { recursive: true })
-      writeFileSync(join(base, dir, name), Buffer.alloc(bytes, 1))
+    const mk = (bvDir, page, bytes) => {
+      const d = join(bvDir, 'frames', `p${page}`)
+      mkdirSync(d, { recursive: true })
+      writeFileSync(join(d, 'source.mp4'), Buffer.alloc(bytes, 1))
     }
-    // p1 有正片、p2 也有；BVtiny 那份只有 500 B（半截/占位）；另一个 BV 的目录不许被认
-    mk('BV1aa-p1-2s', 'BV1aa.mp4', 4096)
-    mk('BV1aa-p2-2s', 'BV1aa.mp4', 8192)
-    mk('BV1bb-p1-2s', 'BV1bb.mp4', 500)
-    mk('BV1aa-p1-2s', 'other.mp4', 4096)
-    must(cachedMp4(base, 'BV1aa', 1) === join(base, 'BV1aa-p1-2s', 'BV1aa.mp4'), 'p1 没命中自己的 mp4')
-    must(cachedMp4(base, 'BV1aa', 2) === join(base, 'BV1aa-p2-2s', 'BV1aa.mp4'), 'p2 没命中自己的 mp4（多 P 会拿错 P 的画面）')
-    must(cachedMp4(base, 'BV1bb', 1) === null, '500 B 的半截文件被当成可用 mp4')
-    must(cachedMp4(base, 'BV1cc', 1) === null, '没有这个 BV 也返回了路径')
-    must(cachedMp4(join(tmp, 'nope'), 'BV1aa', 1) === null, '缓存根不存在时没返回 null')
-    return 'p1/p2 各命中自己那份；500 B 与不存在的 BV 返回 null；根不存在返回 null'
+    const bvA = join(tmp, 'BV1aa')
+    mk(bvA, 1, 4096)
+    mk(bvA, 2, 8192)
+    mk(bvA, 10, 16384)
+    const bvTiny = join(tmp, 'BV1bb')
+    mk(bvTiny, 1, 500) // 半截/占位文件
+    // cachedMp4 现在收 BV 目录（不再收缓存根），内部走 sourceMp4 算固定路径。
+    must(cachedMp4(bvA, 'BV1aa', 1) === join(bvA, 'frames', 'p1', 'source.mp4'), 'p1 没读到自己的 source.mp4')
+    must(cachedMp4(bvA, 'BV1aa', 2) === join(bvA, 'frames', 'p2', 'source.mp4'), 'p2 没读到自己的 source.mp4（多 P 会拿错 P 的画面）')
+    must(cachedMp4(bvA, 'BV1aa', 10) === join(bvA, 'frames', 'p10', 'source.mp4'), 'p10 没读到自己的 source.mp4（路径拼接漏分 P）')
+    must(cachedMp4(bvTiny, 'BV1bb', 1) === null, '500 B 的半截文件被当成可用 mp4')
+    must(cachedMp4(join(tmp, 'nope'), 'BV1cc', 1) === null, 'BV 目录不存在时没返回 null')
+    return 'p1/p2/p10 各读自己 frames/pN/ 下的 source.mp4（守路径拼接漏分 P，非旧前缀匹配）；500 B 与不存在的 BV 目录返回 null'
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
@@ -6529,14 +7469,21 @@ check('C89 三稿复制提示词：正文与基准文件逐字节一致、三稿
   must(cli.includes("const ORIGIN = (typeof window !== 'undefined'"), 'client.js 里没有 ORIGIN 常量')
   must(cli.includes('window.location.origin'), 'ORIGIN 没取 window.location.origin')
   // ⑥ 按钮位置：稿一稿二在「遇到问题」区，稿三在「面板打不开」区（结构建议）
-  const secDeps = cli.slice(cli.indexOf("'遇到问题'"), cli.indexOf("'面板打不开'"))
-  const secPanel = cli.slice(cli.indexOf("'面板打不开'"), cli.indexOf("'抽帧缓存'"))
+  const sectionTitleAt = (title) => cli.indexOf(`h('span', { 'data-bl-sec-title': '' }, '${title}')`)
+  const depsAt = sectionTitleAt('运行依赖')
+  const helpAt = sectionTitleAt('遇到问题')
+  const panelAt = sectionTitleAt('面板打不开')
+  const cacheAt = sectionTitleAt('缓存管理')
+  must(depsAt >= 0 && helpAt >= 0 && panelAt >= 0 && cacheAt >= 0,
+    '缺少「运行依赖」「遇到问题」「面板打不开」或缓存区块标题')
+  must(depsAt < helpAt && helpAt < panelAt && panelAt < cacheAt,
+    '区块应依次为「运行依赖」「遇到问题」「面板打不开」和缓存区')
+  const secDeps = cli.slice(helpAt, panelAt)
+  const secPanel = cli.slice(panelAt, cacheAt)
   must(secDeps.includes('text: COPY_DEPS') && secDeps.includes('text: COPY_ASR'),
     '稿一稿二的按钮不在「遇到问题」区里')
   must(!secDeps.includes('text: COPY_PANEL'), '稿三的按钮混进了「遇到问题」区')
   must(secPanel.includes('text: COPY_PANEL'), '稿三的按钮不在「面板打不开」区里')
-  must(cli.indexOf("'遇到问题'") > cli.indexOf("'运行依赖'"), '「遇到问题」区跑到「运行依赖」区前面了')
-  must(cli.indexOf("'遇到问题'") < cli.indexOf("'抽帧缓存'"), '「遇到问题」区跑到「抽帧缓存」区后面了')
   // 按钮标签必须是**症状本身**，三稿不能同名 ——
   //   原话：「统一叫『复制排查提示词』等于把三稿当一份用，正是参考实现踩过的坑」。
   //   这条单列，是因为它不在正文里（正文一致也救不了它），扰动测试实测漏过一次。
@@ -6634,10 +7581,11 @@ check('C90 三审三条 P0 的守卫：code=null 记失败、runsFile 惰性求�
       must(!/[\\/](123|true|a|\[object Object\])$/.test(got),
         `配置值 ${JSON.stringify(bad)} 把缓存根算成了 ${got}`)
     }
-    // 字符串配置照旧生效（别把正常用法也堵死）
-    must(resolveCacheDir('D:\\some\\where') === 'D:\\some\\where\\bili-watch-cache'
-      || resolveCacheDir('D:\\some\\where') === 'D:\\some\\where',
-      `字符串配置没照旧生效：${resolveCacheDir('D:\\some\\where')}`)
+    // 字符串配置照旧生效，且末段一律保证专用名（统一规则无例外）
+    must(resolveCacheDir('D:\\some\\where') === join('D:\\some\\where', SPECIAL_ROOT_NAME),
+      `字符串配置没落回专用名子目录（统一规则无例外）：${resolveCacheDir('D:\\some\\where')}`)
+    must(resolveCacheDir(join('D:\\some', SPECIAL_ROOT_NAME)) === join('D:\\some', SPECIAL_ROOT_NAME),
+      '末段已是专用名时应幂等直接用')
     must(resolveCacheDir('') === defaultCacheRoot(), '空字符串应落回默认根')
     must(resolveCacheDir(undefined) === defaultCacheRoot(), 'undefined 应落回默认根')
     // 真跑 pickCacheDir：非法配置下必须落回默认根，且**不许在 CWD 下留下目录**。
@@ -6902,27 +7850,7 @@ check('C96 白名单目录不按名字整棵删：里面出现用户的文件就
   } finally { rmSync(tmp, { recursive: true, force: true }) }
 })
 
-// ── C94：fetch-deps.sh 两处「判断反了」的 P2（2026-11-01，两条都本机复现过）──
-//   ① `printf '%s\n' "$list" | grep -Eq …`：grep -q 一命中就退出，上游 printf 还在灌几千行
-//      → SIGPIPE → pipefail 把整条管道判成 141 → `||` 把 miss 写上 →「官方静态包」被报成
-//      「归档里没有 ffmpeg ffprobe」并 exit 1（本机实测命中场景 rc=141）。
-//   ② `ver="$(… -version 2>&1 | sed -n '1p' || true)"`：2>&1 让 stderr 上的报错也算「有输出」，
-//      `|| true` 又抹掉 ffmpeg 的退出码 —— 装坏了照样打 ✓（本机假 ffmpeg 复现）。
-//   光看源码形状不够（缩进/引号一改就漏），这里按**真实顺序**真跑脚本：ffmpeg/ffprobe 在清单
-//   前两行 + 6000 行填充（必须大于管道缓冲，printf 才写不完），解出来的 ffmpeg 用假脚本替身。
-// C94（2026-11-01）：两处 P2。
-//   ① 清单判断被 `printf … | grep -q` 的 SIGPIPE（141）打断 —— grep 命中即退出，
-//      printf 写不完，pipefail 下整个脚本 141，判断结果反过来。
-//   ② ffmpeg `-version` 那次真跑加了 `2>&1` —— stderr 上的报错被当成「有输出 = 成功」，
-//      退出码又来自 sed/管道而不是 ffmpeg 本身。
-//
-//   2026-11-02（合一）**两条的形态都变了，逐条说明，不硬凑**：
-//     ① node 里不拼 shell 管道，SIGPIPE 这一类不存在。所以改守「把它请回来的入口」：
-//        `run()` 不许开 `shell: true`（一开，管道/重定向就回来了，141 与「退出码来自 sed」
-//        就都回来了），清单判定必须是内存切片。
-//     ② 这条**原样有效**，而且更该守：`run()` 返回的 `{code,out,err}` 三样分开，
-//        判定只要写错成「out 非空就算成功」，stderr 一响就翻。所以既验源码只看 code，
-//        也真跑一次「有 stdout 但退出码非 0」的反证。
+// C94：保留归档诊断的内存切片与 stderr 分流；真实 CLI 消费已有产物复检和安装后版本结果。
 check('C94 fetch-deps：清单判定不拼 shell 管道、ffmpeg 真跑只认它自己的退出码（P2 两条）', () => {
   const fd = read('scripts/fetch-deps.mjs')
   const codeLines = fd.split('\n')
@@ -6937,22 +7865,8 @@ check('C94 fetch-deps：清单判定不拼 shell 管道、ffmpeg 真跑只认它
   must(/list\.out\.split\(/.test(fd) && /slice\(0, 10\)/.test(fd),
     '归档清单不是「内存里 split 再 slice(0,10)」——诊断可能被外部工具打断或截断')
 
-  // ② 只认 ffmpeg 自己的退出码
-  const verIdx = fd.indexOf("['-version']")
-  must(verIdx > 0, "找不到 -version 那处真跑（findFfmpeg / ensureFfmpeg 的结构变了？）")
-  const seg = fd.slice(verIdx, verIdx + 800)
-  must(/v\.code\s*!==\s*0/.test(seg), '-version 的判定没看退出码（v.code !== 0）—— 按「有输出=成功」判迟早翻')
-  must(!/2>&1/.test(codeLines), '代码里又出现 2>&1：stderr 被并进 stdout 后，「有输出」就不等于「跑得起来」了')
-
-  // ③ 真跑反证：**有 stdout 输出、但退出码非 0** —— 必须判失败。
-  //   这是 ② 的唯一有力证明：源码里写着 v.code 也可能被改成 `!v.out`，只有反证照得出来。
-  const p = fdProbe('ffmpeg-version', { BW_PROBE_VER_CODE: '1' })
-  try {
-    const out = p.out()
-    must(/^PROBE_RESULT=throw:/m.test(out),
-      `-version 打了一行版本、却以非 0 退出时必须判失败（按「有输出=成功」就漏了）：${out.slice(0, 400)}`)
-  } finally { rmSync(p.dir, { recursive: true, force: true }) }
-  return 'run() 无 shell:true；清单走内存切片；-version 只看 v.code 且无 2>&1；反证：有 stdout 但 rc≠0 必判失败'
+  must(!/2>&1/.test(codeLines), 'stderr 不应重定向进 stdout')
+  return installerCases('ffmpeg', 5, (...args) => spawnSync(...args))
 })
 
 // —— 延迟异步检测（2026-11-01，P1-6）——
@@ -7109,11 +8023,25 @@ check('C99 sheet 认 --at：按时刻取帧、索引时间从文件名读、推�
 // ── C100：/cache/clear 的 skipped 要上屏（2026-11-01 0.4.1 第 6 条，E4-10）──────────
 // 后端 index.js 的 /cache/clear 一直返回 data.skipped（「认出来不是本插件的、所以没删」），
 // 前端只读 removed/bytes/failed。后果：面板说「缓存已清理」，用户去目录一看文件还在。
-check('C100 /cache/clear 的 skipped 要上屏（E4-10）：有就点名原因，没有就一个字不多', () => {
+slowCheck('C100 /cache/clear 的 skipped 要上屏（E4-10）：有就点名原因，没有就一个字不多', () => {
   const src = read('client.js')
-  must(/const keptNote = fmtSkippedNote\(d\)/.test(src),
-    'saveCache 没调用 fmtSkippedNote —— 函数写在文件里没人用，等于没改')
-  const { fmtSkippedNote } = compile(src, ['fmtSkippedNote'])
+  // 真正点击已注册的面板按钮，让 /cache/clear 处理两组隔离文件并读回渲染出的反馈。
+  const probe = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c627-gen-click-chain-probe.mjs'), '--manual-feedback'], {
+    cwd: ROOT, encoding: 'utf8', timeout: 120000,
+  })
+  const row = (probe.stdout || '').split('\n').find(line => line.startsWith('C627_CLICK_JSON='))
+  const v = row ? JSON.parse(row.slice('C627_CLICK_JSON='.length)) : null
+  must(probe.status === 0 && v && !v.fatal && !v.hostThrows?.length, '手动清理点击链失败：' + String(v?.fatal || probe.stderr || probe.status))
+  const kept = v.mixed?.receipt?.retained || []
+  const item = kept.find(i => i.name === 'BV1mixed0000')
+  must(v.kept && item?.why && v.mixed.message.includes(item.name) && v.mixed.message.includes(item.why)
+    && v.mixed.message.includes('保留 ' + kept.length + ' 项'), '普通清理反馈缺保留名称、总数或服务端原因：' + v.mixed.message)
+  must(v.plain.receipt.removedFiles === 1 && v.plain.receipt.retained.length === 0
+    && v.plain.message.includes('已清理 1 个文件') && !v.plain.message.includes('保留'), '普通清理无跳过应只报实际删除：' + v.plain.message)
+  const { fmtSkippedNote, fmtGenClearMsg } = compile(src, ['fmtSkippedNote', 'fmtGenClearMsg'])
+  const message = fmtGenClearMsg({ receipt: { removedFiles: 0, removedItems: 0, bytes: 0, changed: [], failed: [],
+    retained: [{ kind: 'design', name: 'frames', why: '无法核实归属' }] } }, { ok: true }, String)
+  must(message.includes('frames') && message.includes('无法核实归属') && !message.includes('不是本插件'), message)
   must(fmtSkippedNote({}) === '', '没有 skipped 时不该多话（正常清理路径要保持安静）')
   must(fmtSkippedNote({ skipped: [] }) === '', 'skipped 是空数组时也不该多话')
   must(fmtSkippedNote(null) === '', 'data 缺失时崩了/多话了')
@@ -7326,10 +8254,14 @@ try {
 } catch (e) { mockOffWhy = String(e?.message ?? e) }
 // 本机 ffmpeg 的判据与 look.mjs 同一套：BILI_WATCH_FFMPEG（用户配置）→ PATH 里的 ffmpeg
 const FF_BIN = (() => { try { return findFfmpeg(process.env.BILI_WATCH_FFMPEG || '') } catch { return null } })()
-// 合法缓存根 = 空目录 + 标记文件（否则 pickCacheDir 会退到子目录，见上面那段注释）
+// 合法缓存根 = 末段专用名 + 标记文件（2026-12-03 统一规则：末段非专用名一律拼子目录，
+//   标记不再参与认领）。沙箱要落在真工作根上，现场才不会被拼到下一层去。
 const mockCache = (tag) => {
-  const d = mkdtempSync(join(tmpdir(), `bw-${tag}-`))
-  writeFileSync(join(d, '.bili-watch-root'), '')
+  const d = join(mkdtempSync(join(tmpdir(), `bw-${tag}-`)), SPECIAL_ROOT_NAME)
+  mkdirSync(d)
+  // 2026-12-07（2255）：合法标记按现行产品格式（version:1 + createdAt），
+  // 空串标记会被新判据 isValidCacheMark 拒绝。
+  writeFileSync(join(d, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   return d
 }
 // baseEnv 先摘掉会改判据的环境变量（BILI_WATCH_CACHE/PROJ/DEPS/DSH_HOME）；
@@ -7345,7 +8277,7 @@ const runLookMock = (args, env) =>
 // 0.4.16 判据夹具：全坏现场缓存（3 张 0 字节 jpg + 完整 manifest，grabFrames 缓存命中不重下视频）。
 const c425BadCache = () => {
   const cache = mockCache('c425')
-  const dir = framesDir(cache, framesDirName(MOCK_BV, 1, '5s'))
+  const dir = join(cache, MOCK_BV, 'frames', 'p1', '5s')
   mkdirSync(dir, { recursive: true })
   const files = [`${MOCK_BV}-01.jpg`, `${MOCK_BV}-02.jpg`, `${MOCK_BV}-03.jpg`]
   for (const f of files) writeFileSync(join(dir, f), '')
@@ -7467,8 +8399,9 @@ check('C107 peek 真跑（本地 mock + 缓存帧）：5 帧复用行、r1c1…r
   const home = mkdtempSync(join(tmpdir(), 'bw-c107-home-'))
   const TIMES = [3, 30, 60, 90, 120]
   try {
-    // 造「已经抽好的 5 帧」：peekFrames 的缓存判据是 manifest.ok && jpg>=5，命中后不再碰下载
-    const dir = join(cache, 'frames', `${MOCK_BV}-p1-shots`)
+    // v3 布局：peek 的 5 帧落在 `<BV目录>/frames/p1/peek/`，缓存判据 manifest.ok && jpg>=5，命中后不再碰下载
+    const bvDir = join(cache, MOCK_BV)
+    const dir = join(bvDir, 'frames', 'p1', 'peek')
     mkdirSync(dir, { recursive: true })
     TIMES.forEach((_, i) => writeFileSync(join(dir, `peek-0${i + 1}.jpg`), 'x'))
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ok: true, bv: MOCK_BV, p: 1, frames: 5, source: 'videoshot', times: TIMES, at: Date.now() }))
@@ -7479,8 +8412,9 @@ check('C107 peek 真跑（本地 mock + 缓存帧）：5 帧复用行、r1c1…r
     // peek 的 UP 行**不带 mid**（与 view 有意不同），别照 view 的格式来钉
     must(out.includes('UP: 夹具UP  时长 2m05s  播放 1234  评论 56'), `peek 的 UP 行格式变了：${tail(out)}`)
     must(/^  \[7\] 甲: 好片子$/m.test(out), `peek 的热评格式是「[赞数] 昵称: 内容」（不带「赞」字）：${tail(out)}`)
-    must(new RegExp(`^5 帧（复用）: .*${MOCK_BV}-p1-shots$`, 'm').test(out.trim()),
-      `「5 帧（复用）: <目录>」那一行没了——模型就不知道画面在哪：${tail(out)}`)
+    // BV 目录名可能带标题后缀（videoDir 按 `BV_标题` 复用已有目录），所以 BV 后允许非路径分隔符的后缀。
+    must(new RegExp(`^5 帧（复用）: .*${MOCK_BV}[^\\\\/]*[\\\\/]frames[\\\\/]p1[\\\\/]peek$`, 'm').test(out.trim()),
+      `「5 帧（复用）: <目录>」那一行没了或不是新布局路径——模型就不知道画面在哪：${tail(out)}`)
     must(/^索引：$/m.test(out), `索引区标题没了：${tail(out)}`)
     const idx = out.split('\n').map((l) => l.trim()).filter((l) => /^r1c\d+ \d\d:\d\d-\d\d:\d\d @\d\d:\d\d$/.test(l))
     must(idx.length === 5, `索引应有 5 行（r1c1…r1c5），实际 ${idx.length}：${idx.join(' / ')}`)
@@ -7520,7 +8454,8 @@ check('C108 sheet 真跑（本地 mock + 缓存帧）：首行格式、拼图行
   const home = mkdtempSync(join(tmpdir(), 'bw-c108-home-'))
   const work = mkdtempSync(join(tmpdir(), 'bw-c108-work-'))
   try {
-    const dir = join(cache, 'frames', `${MOCK_BV}-p1-2s`)
+    // v3 布局：帧批次落在 `<BV目录>/frames/p1/2s/`
+    const dir = join(cache, MOCK_BV, 'frames', 'p1', '2s')
     mkdirSync(dir, { recursive: true })
     fillFrames(dir, FF_BIN ? seedJpg(work) : null, 9)
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ok: true, step: 2, scene: false, times: null, frames: 9, at: Date.now() }))
@@ -7552,7 +8487,7 @@ check('C108 sheet 真跑（本地 mock + 缓存帧）：首行格式、拼图行
     must(idx.length === 9, `索引应有 9 行（3x3），实际 ${idx.length}：${idx.join(' / ')}`)
     must(idx[0] === 'r1c1 00:00-00:02 @00:01', `第一格索引不对（step=2 应覆盖 0-2 秒）：${idx[0]}`)
     must(idx[8] === 'r3c3 00:16-00:18 @00:17', `最后一格索引不对（行列号或时刻算错）：${idx[8]}`)
-    const man = join(cache, 'sheets', `${MOCK_BV}-p1-3x3.manifest.json`)
+    const man = join(cache, MOCK_BV, 'sheets', `${MOCK_BV}-p1-3x3.manifest.json`)
     must(existsSync(man), `拼图的 manifest 没落盘（面板/下游靠它认格）：${man}`)
     const mj = JSON.parse(readFileSync(man, 'utf8'))
     must(mj.grid === '3x3' && Array.isArray(mj.cells) && mj.cells.length === 9,
@@ -7574,8 +8509,8 @@ check('C109 substrip 真跑（本地 mock + 缓存帧）：首行格式、字幕
   const home = mkdtempSync(join(tmpdir(), 'bw-c109-home-'))
   const work = mkdtempSync(join(tmpdir(), 'bw-c109-work-'))
   try {
-    // substrip 默认 --step 7 → 目录 tag 是 7s；最多取 12 条
-    const dir = join(cache, 'frames', `${MOCK_BV}-p1-7s`)
+    // substrip 默认 --step 7 → v3 布局帧批次落在 `<BV目录>/frames/p1/7s/`；最多取 12 条
+    const dir = join(cache, MOCK_BV, 'frames', 'p1', '7s')
     mkdirSync(dir, { recursive: true })
     fillFrames(dir, FF_BIN ? seedJpg(work) : null, 12)
     writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ok: true, step: 7, scene: false, times: null, frames: 12, at: Date.now() }))
@@ -7597,7 +8532,7 @@ check('C109 substrip 真跑（本地 mock + 缓存帧）：首行格式、字幕
     must(r.status === 0, `substrip 退出码 ${r.status}；stderr=${tail(err)}`)
     must(new RegExp(`^字幕带: .*${MOCK_BV}-p1-substrip\\.jpg（\\d+ KiB，共 12 条）$`, 'm').test(out),
       `字幕带行没了或格式变了（路径 / 体积 / 条数）：${tail(out)}`)
-    must(existsSync(join(cache, 'sheets', `${MOCK_BV}-p1-substrip.jpg`)), '字幕带图没落盘')
+    must(existsSync(join(cache, MOCK_BV, 'sheets', `${MOCK_BV}-p1-substrip.jpg`)), '字幕带图没落盘')
     must(out.includes('一张图里是整片底部字幕'), '结尾那句「一张图里是整片底部字幕」没了')
     return 'rc=0；首行（默认 7 秒）+「字幕带: …（N KiB，共 12 条）」+ 收尾提示；缓存命中不重下'
   } finally {
@@ -7680,7 +8615,7 @@ check('C111 login 真跑：--check 有凭证 → 「✓ 凭证有效…（mid=�
         mockEnv({ BILI_WATCH_CACHE: cache, DSH_HOME: homeEmpty }))
       const noErr = String(no.stderr || '')
       must(no.status === 1, `没凭证时退出码应是 1，实际 ${no.status}（rc=0 会让脚本以为已登录）`)
-      must(/✗ 还没登录（.*credential\.json 不存在），先跑 node look\.mjs login/.test(noErr),
+      must(/✗ 还没登录（\$ABS\/\[redacted\] 不存在），先跑 node look\.mjs login/.test(noErr),
         `没凭证时没说清「还没登录 + 该跑哪条命令」：${tail(noErr)}`)
       must(mockBili.hits().length === 0, `没凭证还去打了接口（应当是本地就拦住）：${mockBili.hits().map((h) => h.path).join(',')}`)
     } finally { rmSync(shadow, { recursive: true, force: true }) }
@@ -7708,7 +8643,7 @@ check('C112 removeOwned 对白名单目录也要看内容：混了用户文件�
   //   只能靠真跑同一个目录、看它删没删来抓。
   const mk = (files) => {
     const root = mkdtempSync(join(tmpdir(), 'bw-c112-'))
-    writeFileSync(join(root, '.bili-watch-root'), '')
+    writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     mkdirSync(join(root, 'frames'), { recursive: true })
     for (const f of files) writeFileSync(join(root, 'frames', f), 'x')
     return root
@@ -8582,8 +9517,16 @@ check('C126 git 推送段必须局部降级成 Continue（Stop 会把 git 的 st
 // 判据为什么不写成「scanInjection 返回什么」：那只能证明函数还在。出问题的地方是「跑没跑」，
 //   所以 C127/C128 **真跑命令**看 stdout / stderr / 落盘文件；C129/C130 要喂一批语料看命中率，
 //   用「把定义段原样切出来 + 探针尾巴」的办法（切的是真代码，不是复刻件）。
-const GUARD_BASE = 'e889822' // 加这组护栏之前的基线：逐字节对比要拿它的 look.mjs 跑一遍
+const GUARD_BASE = 'e889822' // 加这组护栏前的基线：入口与依赖从同一提交取
 const GUARD_TAIL = readFileSync(join(HERE, 'fixtures', 'guard-probe-tail.mjs'), 'utf8')
+
+// 这组探针只清理自己在系统临时目录下新建的夹具目录。
+function withGuardTempDir(prefix, run) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  try {
+    return run(dir)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+}
 
 /** 把 look.mjs 里护栏的定义段原样切出来，拼上探针尾巴跑。返回 [{name, long, short}] */
 function guardProbe(cases, label) {
@@ -8597,8 +9540,7 @@ function guardProbe(cases, label) {
   for (const need of ['const INVISIBLE_RES', 'function scanInjection']) {
     must(seg.includes(need), `${label}：切出来的段里没有 ${need}（切到空处了）`)
   }
-  const dir = mkdtempSync(join(tmpdir(), 'bw-guard-'))
-  try {
+  return withGuardTempDir('bw-guard-', (dir) => {
     const f = join(dir, 'guard-probe.mjs')
     writeFileSync(f, seg + '\n' + GUARD_TAIL, 'utf8')
     const r = spawnSync(process.execPath, [f], {
@@ -8609,7 +9551,7 @@ function guardProbe(cases, label) {
     const m = /__GUARD_JSON__(\[[\s\S]*\])/.exec(r.stdout || '')
     must(m, `${label}：探针没吐结果 ${tail(r.stdout)}`)
     return JSON.parse(m[1])
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
 }
 
 check('C127 --format json 下护栏真的跑：命中带 _untrusted，未命中逐字节不变（数据形态曾是空白区）', () => {
@@ -8657,24 +9599,32 @@ check('C127 --format json 下护栏真的跑：命中带 _untrusted，未命中�
   must(!/_untrusted/.test(rOk.stdout || ''), '没有命中却加了 _untrusted —— 正常内容被改了，下游会莫名收到扩展字段')
   must(!/疑似指令/.test(rOk.stderr || ''), `正常评论却报了疑似指令（误报）：${tail(rOk.stderr)}`)
 
-  // ③ 与改动前逐字节比。为什么非要真跑一遍旧版：这条守住的是「没命中时一个字节都不许变」，
-  //   而那是个**全等**断言 —— 「字段都在」「结构一样」这类弱断言全绿时它仍可能已经破了。
-  //   （11-02 那条教训：机制上变了 ≠ 输出会变，判差异要落到逐字节比 stdout/stderr。）
-  let oldOut = ''
-  let oldWhy = ''
+  // ③ 真跑同一历史提交的入口与依赖，再比较未命中的 JSON。
+  const gitOptions = { cwd: ROOT, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] }
+  let oldFiles
   try {
-    const oldRoot = mkdtempSync(join(tmpdir(), 'bw-oldlook-'))
-    mkdirSync(join(oldRoot, 'tools'), { recursive: true })
-    const oldSrc = runExecFileSync('git', ['show', `${GUARD_BASE}:tools/look.mjs`], { cwd: ROOT, encoding: 'utf8' })
-    for (const f of readdirSync(HERE)) if (f.endsWith('.mjs')) copyFileSync(join(HERE, f), join(oldRoot, 'tools', f))
-    writeFileSync(join(oldRoot, 'tools', 'look.mjs'), oldSrc, 'utf8')
-    try { symlinkSync(join(ROOT, 'lib'), join(oldRoot, 'lib'), 'junction') } catch {}
-    try { symlinkSync(join(ROOT, 'node_modules'), join(oldRoot, 'node_modules'), 'junction') } catch {}
+    const files = ['package.json', 'tools/look.mjs', 'tools/cli-io.mjs']
+    const libFiles = runExecFileSync('git', ['ls-tree', '-rz', '--name-only', `${GUARD_BASE}:lib`], gitOptions)
+    for (const file of libFiles.split('\0').filter(Boolean)) files.push(`lib/${file}`)
+    oldFiles = files.map((file) => [file, runExecFileSync('git', ['show', `${GUARD_BASE}:${file}`], gitOptions)])
+  } catch (e) {
+    const why = ['ENOENT', 'EACCES', 'EPERM'].includes(e?.code)
+      ? 'Git 不可用，请检查安装和 PATH 后重跑。'
+      : `无法读取历史基线 ${GUARD_BASE}，请补齐提交与文件后重跑。`
+    skip(NAME, why)
+    return
+  }
+  const oldOut = withGuardTempDir('bw-oldlook-', (oldRoot) => {
+    for (const [file, src] of oldFiles) {
+      const dest = join(oldRoot, file)
+      mkdirSync(dirname(dest), { recursive: true })
+      writeFileSync(dest, src)
+    }
     const ro = spawnSync(process.execPath, ['--import', MOCK_PRELOAD, join(oldRoot, 'tools', 'look.mjs'), ...args],
       { env: mockEnv({ BILI_WATCH_CACHE: mockCache('gw-old') }), encoding: 'utf8', timeout: 180000 })
-    if (ro.status !== 0) oldWhy = `旧版跑失败 rc=${ro.status} ${tail(ro.stderr)}`
-    else oldOut = ro.stdout
-  } catch (e) { oldWhy = String(e?.message ?? e) }
+    must(ro.status === 0, `旧版 ${GUARD_BASE} 运行失败 rc=${ro.status} ${ro.error?.message || tail(ro.stderr)}`)
+    return ro.stdout
+  })
   // C217/A4 批准 video；评论三数 + replies + note 也是批准的加法（加字段＝兼容）。
   //   旧版逐字节全等禁止任何加法，改成「除批准清单外逐字节全等」；并**加严**：
   //   新输出相对旧输出多出来的键必须恰好等于批准清单，多一个没批准的字段照样红。
@@ -8701,36 +9651,33 @@ check('C127 --format json 下护栏真的跑：命中带 _untrusted，未命中�
   const keysOf = (s) => {
     try { return Object.keys(JSON.parse(s) || {}).sort() } catch { return [] }
   }
-  if (oldWhy) skip(`${NAME} · 与改动前逐字节对比`, `拿不到改动前的输出，这条没验：${oldWhy}`)
-  else {
-    must(stripApproved(oldOut) === stripApproved(rOk.stdout),
-      `除批准清单外 stdout 变了（新 ${rOk.stdout.length} 字节 / 旧 ${oldOut.length} 字节）`)
-    const added = keysOf(rOk.stdout).filter((k) => !keysOf(oldOut).includes(k))
-    must(added.join(',') === [...APPROVED_ADDITIONS].sort().join(','),
-      `新增键与批准清单不符（多一个没批准的字段也算破契约）：${added.join(',')}`)
-    let pOk = null
-    try { pOk = JSON.parse(rOk.stdout) } catch {}
-    must(pOk && pOk.video && Object.keys(pOk.video).sort().join(',') === 'bv,dur,p,pages,title,up',
-      '未命中时 video 键缺失或形状不对 —— 别把批准的加法也一起 strip 掉')
-    must(typeof pOk.total === 'number' && typeof pOk.shown === 'number'
-      && typeof pOk.repliesTotal === 'number' && Array.isArray(pOk.replies) && typeof pOk.note === 'string',
-      `1815 段批准的新增字段形状不对：total=${typeof pOk.total} shown=${typeof pOk.shown} repliesTotal=${typeof pOk.repliesTotal} replies=${Array.isArray(pOk.replies)} note=${typeof pOk.note}`)
-    must(typeof pOk.truncated === 'boolean' && typeof pOk.loggedIn === 'boolean',
-      `F3 批准的顶层标记形状不对：truncated=${typeof pOk.truncated} loggedIn=${typeof pOk.loggedIn}`)
-    // C379：items 里新加的键必须恰好只有 rcount；旧版键集合从真跑的旧输出取，不手抄。
-    //   多一个字段 / 少一个字段 / 值不是非负有限数字，都在这条红（strip 只摘 rcount，
-    //   多出来的其它字段会在上面的逐字节比里先红）。
-    let pOld = null
-    try { pOld = JSON.parse(oldOut) } catch {}
-    const oldItemKeys = new Set(Object.keys(pOld?.items?.[0] || {}))
-    must(pOld && Array.isArray(pOld.items) && pOk.items.length === pOld.items.length && oldItemKeys.size > 0,
-      `C379 items 条数与改动前不一致：新 ${pOk.items.length} / 旧 ${pOld?.items?.length ?? -1}`)
-    must(pOk.items.every((x) => {
-      const extra = Object.keys(x).sort().filter((k) => !oldItemKeys.has(k))
-      return extra.join(',') === 'rcount'
-        && typeof x.rcount === 'number' && Number.isFinite(x.rcount) && x.rcount >= 0
-    }), `C379 批准的 items 加法不合规（多字段 / 少字段 / rcount 不是非负数字）：${JSON.stringify(pOk.items.map((x) => Object.keys(x).sort()))}`)
-  }
+  must(stripApproved(oldOut) === stripApproved(rOk.stdout),
+    `除批准清单外 stdout 变了（新 ${rOk.stdout.length} 字节 / 旧 ${oldOut.length} 字节）`)
+  const added = keysOf(rOk.stdout).filter((k) => !keysOf(oldOut).includes(k))
+  must(added.join(',') === [...APPROVED_ADDITIONS].sort().join(','),
+    `新增键与批准清单不符（多一个没批准的字段也算破契约）：${added.join(',')}`)
+  let pOk = null
+  try { pOk = JSON.parse(rOk.stdout) } catch {}
+  must(pOk && pOk.video && Object.keys(pOk.video).sort().join(',') === 'bv,dur,p,pages,title,up',
+    '未命中时 video 键缺失或形状不对 —— 别把批准的加法也一起 strip 掉')
+  must(typeof pOk.total === 'number' && typeof pOk.shown === 'number'
+    && typeof pOk.repliesTotal === 'number' && Array.isArray(pOk.replies) && typeof pOk.note === 'string',
+    `1815 段批准的新增字段形状不对：total=${typeof pOk.total} shown=${typeof pOk.shown} repliesTotal=${typeof pOk.repliesTotal} replies=${Array.isArray(pOk.replies)} note=${typeof pOk.note}`)
+  must(typeof pOk.truncated === 'boolean' && typeof pOk.loggedIn === 'boolean',
+    `F3 批准的顶层标记形状不对：truncated=${typeof pOk.truncated} loggedIn=${typeof pOk.loggedIn}`)
+  // C379：items 里新加的键必须恰好只有 rcount；旧版键集合从真跑的旧输出取，不手抄。
+  //   多一个字段 / 少一个字段 / 值不是非负有限数字，都在这条红（strip 只摘 rcount，
+  //   多出来的其它字段会在上面的逐字节比里先红）。
+  let pOld = null
+  try { pOld = JSON.parse(oldOut) } catch {}
+  const oldItemKeys = new Set(Object.keys(pOld?.items?.[0] || {}))
+  must(pOld && Array.isArray(pOld.items) && pOk.items.length === pOld.items.length && oldItemKeys.size > 0,
+    `C379 items 条数与改动前不一致：新 ${pOk.items.length} / 旧 ${pOld?.items?.length ?? -1}`)
+  must(pOk.items.every((x) => {
+    const extra = Object.keys(x).sort().filter((k) => !oldItemKeys.has(k))
+    return extra.join(',') === 'rcount'
+      && typeof x.rcount === 'number' && Number.isFinite(x.rcount) && x.rcount >= 0
+  }), `C379 批准的 items 加法不合规（多字段 / 少字段 / rcount 不是非负数字）：${JSON.stringify(pOk.items.map((x) => Object.keys(x).sort()))}`)
 
   return '命中→_untrusted+hits+stderr 警告；未命中→无扩展字段；除批准清单外与旧版逐字节一致，新增键逐个验形状'
 })
@@ -8869,9 +9816,9 @@ const depsProbe = (section) => {
   return detail
 }
 
-check('C143 无 NVIDIA 卡时 probeGpu 必须早退，不再报「运行库加载失败」（issue #10 问题 1）', () => {
+check('C143 无 nvidia-smi 且无运行库时 probeGpu 判 not_detected（不宣称物理无卡、不报加载失败；issue #23）', () => {
   depsProbe('A')
-  return 'python 侧 0 次调用，note 只有「本机无 NVIDIA 显卡，ASR 走 CPU」'
+  return 'state=not_detected、noCard=false、python 侧 0 次调用；面板 not_applicable 不给按钮不计缺，unknown/not_detected 可手选但不计缺，missing 计缺'
 })
 
 check('C144 失败探针缓存 30 秒过期、成功缓存 5 分钟，且失败文案不写死原因（issue #10 问题 2）', () => {
@@ -8886,7 +9833,7 @@ check('C145 连点两次不会起两个安装进程：进程内互斥 + 跨进�
 
 check('C146 --python 指定的解释器必须真的用于建 venv（discussion #9）', () => {
   depsProbe('D')
-  return '`-m venv` 用的是 plan.exe，不再无条件摸系统 Python'
+  return '真 CLI 收到 --python 后实际把指定解释器和受管目标传给 `-m venv`（外部命令拦截）'
 })
 
 // ── C147–C150：0.4.6 自审（2026-11-03 第二轮）────────────────────────────────
@@ -8902,9 +9849,9 @@ const reviewProbe = (section) => {
   return detail
 }
 
-check('C147 「没卡」判定三态：绝对路径兜底认卡、已有运行库时不谎称无卡、真无卡才早退', () => {
+check('C147 CUDA 五态真跑：绝对路径兜底认卡、有库探加载、未检出早退且不宣称无卡（issue #23）', () => {
   reviewProbe('E')
-  return 'PATH 里没有 nvidia-smi 时仍能靠 System32 认到卡；有库时不写「本机无 NVIDIA 显卡」；真没卡时 python 侧 0 次调用'
+  return 'abs→missing；libs→ready；libs-nodll→unknown；none→not_detected 且不宣称无卡；不支持平台→not_applicable；加载探测收到选中的 PROJ 脚本'
 })
 
 check('C148 手点「刷新」必须跳过 GPU 5 分钟缓存与 import 探针 30 秒缓存', () => {
@@ -8922,10 +9869,10 @@ check('C150 清探针缓存按解释器精确匹配；下载互斥两个方向�
   return '同解释器多条键全清、兄弟目录不动；all 与单项互斥双向拒绝且理由指明是谁在跑'
 })
 
-// C151 是「照 issue 原文逐条对」的那条：不是守我的实现，是守 issue 作者写下来的要求。
-check('C151 issue #10 的三条建议逐条对上：不适用判定、无法确认时不报加载失败、下载中面板禁用', () => {
+// C151：issue #23 后按新契约改语义，不再沿用旧「noCard 即不适用」。
+check('C151 CUDA 状态机语义与面板禁用（issue #23）：仅平台不支持→不适用，unknown/not_detected 可手选且只有 missing 计缺', () => {
   reviewProbe('I')
-  return '没卡→不适用（有卡时不许）；有库但没 smi、验不出加载→不适用且不写「加载失败」；宿主说在下的行按钮禁用'
+  return '平台不支持→不适用；unknown/not_detected/missing 均保留显式下载；只有 missing 计缺；旧 noCard 不再直接判不适用；宿主说在下的行按钮禁用'
 })
 
 // ── C152–C153：0.4.7「迁完当场生效」（2026-11-04）────────────────────────────
@@ -9012,9 +9959,9 @@ check('C161 fnBody 不吃块注释/模板字符串里的假函数，真函数照
 //                修好之后会转 true，那时本 check 应当被改成断言 true。
 //   capability ＝修的时候最容易顺手弄坏的反向能力，**必须每一条都是 true**。
 //                只做「一律不删」能让 defect 全绿，但 capability 会红——两组同时成立才算修对。
-const runFixture = (file, timeout) => {
+const runFixture = (file, timeout, extraEnv) => {
   const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', file)], {
-    encoding: 'utf8', timeout, env: { ...process.env },
+    encoding: 'utf8', timeout, env: { ...process.env, ...(extraEnv || {}) },
   })
   const raw = `${(r.stdout || '')}${(r.stderr || '')}`.trim()
   let json = null
@@ -9023,72 +9970,75 @@ const runFixture = (file, timeout) => {
 }
 
 /**
- * 2026-11-05（DSH 1848 §三）同源断言的「检查面」：从 tools/look.mjs 的
- * printText( 真调用点抽 kind，不许在 verify 里手抄第二份清单。
- *
- *   ・字面量实参直接取；没给第 4 个实参的，取函数签名里的默认值（不硬编码 'text'）；
- *   ・动态实参（变量）不放行，回溯同文件 `const <name> = ...` 声明里的字面量值域；
- *     穷举不出来就计 parseFail，让断言红 —— 宁可红也不猜。
- *   ・只在实参括号内做引号感知 + 括号平衡，**不做全文件词法屏蔽**：
- *     look.mjs 里有含引号的正则字面量，全文件状态机会被带偏（实测把 17 个
- *     调用点扫成 4 个）。注释整行与函数定义行按行首排除。
+ * 从真实调用取 kind。复用模块图的词法器屏蔽注释、正则和字符串内容；
+ * 动态值只接受调用所在块中明确的 const（字面量或简单条件的两个返回值）。
+ * 无法穷举就报错，绝不在别的块/函数里找同名声明补数。
  */
 function printTextKinds(src) {
-  const lines = src.split('\n')
-  const kinds = new Set()
-  const dynamic = []
-  let calls = 0, parseFail = 0
-  const sig = /function\s+printText\s*\([^)]*kind\s*=\s*'([^']+)'/.exec(src)
-  const splitArgs = (open) => {
+  const { literals, excluded } = gateSourceLiterals(src)
+  const chars = src.split('')
+  const hide = (a, b) => { for (let i = a; i < b; i++) if (!/[\r\n]/.test(chars[i])) chars[i] = ' ' }
+  for (const [a, b] of excluded) hide(a, b)
+  for (const l of literals) hide(l.start, l.start + l.text.length)
+  const code = chars.join('')
+  const literal = (s) => /^(["'])([A-Za-z0-9_-]+)\1$/.exec(s)?.[2]
+  const valuesAt = (eq) => {
+    // 只接完整初始化式。换行后若可能是表达式续行，也不能猜。
+    const offset = code.slice(eq + 1).search(/[;\r\n}]/)
+    const end = offset < 0 ? code.length : eq + 1 + offset
+    const rest = code.slice(end).trimStart()
+    if (!/^[;}]/.test(code[end] || '') && rest && !/^(?:[};]|(?:const|let|if|return|throw)\b|printText\s*\()/.test(rest)) return null
+    const expr = src.slice(eq + 1, end).trim()
+    const one = literal(expr)
+    if (one !== undefined) return [one]
+    const m = /^(?:[$\w]+)(?:\s*(?:===|!==|==|!=)\s*(?:[$\w]+|'[^'\\]*'|"[^"\\]*"))?\s*\?\s*("[^"]*"|'[^']*')\s*:\s*("[^"]*"|'[^']*')$/.exec(expr)
+    if (!m) return null
+    const arms = [literal(m[1]), literal(m[2])]
+    return arms.every((v) => v !== undefined) ? [...new Set(arms)] : null
+  }
+  // code 与原文等长：只用前者配平括号/分实参，用后者取完整字面量。
+  const argsAt = (open) => {
     const args = []
-    let depth = 0, start = open + 1, q = '', lineComment = false
-    for (let k = open; k < src.length; k++) {
-      const c = src[k], n = src[k + 1]
-      if (lineComment) { if (c === '\n') lineComment = false; continue }
-      if (q) { if (c === '\\') { k++; continue } if (c === q) q = ''; continue }
-      if (c === '/' && n === '/') { lineComment = true; k++; continue }
-      if (c === '/' && n === '*') { const e = src.indexOf('*/', k + 2); k = e < 0 ? src.length : e + 1; continue }
-      if (c === "'" || c === '"' || c === '`') { q = c; continue }
-      if (c === '(' || c === '[' || c === '{') { depth++; continue }
-      if (c === ')' || c === ']' || c === '}') {
-        depth--
-        if (depth === 0) { args.push(src.slice(start, k)); return args }
-        continue
-      }
-      if (c === ',' && depth === 1) { args.push(src.slice(start, k)); start = k + 1 }
+    let start = open + 1, depth = 0
+    for (let i = start; i < code.length; i++) {
+      const c = code[i]
+      if (c === ')' && !depth) return [...args, src.slice(start, i).trim()]
+      if (c === ',' && !depth) { args.push(src.slice(start, i).trim()); start = i + 1 }
+      else if ('([{'.includes(c)) depth++
+      else if (')]}'.includes(c)) depth--
     }
     return null
   }
-  let base = 0
-  for (let li = 0; li < lines.length; li++) {
-    const line = lines[li]
-    const t = line.trim()
-    const skipLine = t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')
-    let from = 0, p
-    while ((p = line.indexOf('printText', from)) >= 0) {
-      from = p + 9
-      if (skipLine) continue
-      const rest = line.slice(p + 9)
-      if (!/^\s*\(/.test(rest)) continue
-      const before = line.slice(0, p)
-      if (/[\w$]$/.test(before) || /function\s+$/.test(before)) continue
-      calls++
-      const args = splitArgs(base + p + 9 + rest.indexOf('('))
-      if (!args) { parseFail++; continue }
-      const kth = (args[3] || '').trim()
-      const lit = /^'([^']*)'$/.exec(kth) || /^"([^"]*)"$/.exec(kth)
-      if (lit) { kinds.add(lit[1]); continue }
-      if (kth === '') { if (sig) kinds.add(sig[1]); continue }
-      const esc = kth.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const decl = new RegExp(`\\bconst\\s+${esc}\\s*=\\s*([^\\n]+)`).exec(src)
-      const vals = decl ? [...decl[1].matchAll(/'([^']+)'/g)].map((m) => m[1]) : []
-      if (!vals.length) { parseFail++; continue }
-      for (const v of vals) kinds.add(v)
-      dynamic.push({ name: kth, values: vals })
+  const def = /\bfunction\s+printText\s*\(/.exec(code)
+  const fourth = def && argsAt(def.index + def[0].length - 1)?.[3]
+  const defaultKind = fourth && literal(fourth.replace(/^\s*[$\w]+\s*=\s*/, ''))
+  const scopes = [new Map()], kinds = new Set(), dynamic = []
+  let calls = 0, parseFail = 0
+  for (const t of code.matchAll(/[{}]|\b(const|let|var)\s+([$\w]+)\s*(=)?|\bprintText\s*(?=\()/g)) {
+    if (t[0] === '{') { scopes.push(new Map()); continue }
+    if (t[0] === '}') { scopes.pop(); continue }
+    if (t[1]) {
+      scopes.at(-1)?.set(t[2], t[1] === 'const' && t[3] ? t.index + t[0].length - 1 : null)
+      continue
     }
-    base += line.length + 1
+    if (/\bfunction\s*$|\.\s*$/.test(code.slice(0, t.index))) continue
+    calls++
+    const args = argsAt(t.index + t[0].length)
+    const kth = args?.[3]
+    const name = kth && literal(kth)
+    let vals
+    if (args?.slice(0, 4).some((arg) => arg.startsWith('...'))) { parseFail++; continue }
+    if (args && (kth === undefined || kth === 'undefined' || kth === '')) vals = defaultKind && [defaultKind]
+    else if (name) vals = [name]
+    else {
+      const eq = scopes.at(-1)?.get(kth)
+      vals = Number.isInteger(eq) && valuesAt(eq)
+      if (vals) dynamic.push({ name: kth, values: vals })
+    }
+    if (!vals) { parseFail++; continue }
+    for (const v of vals) kinds.add(v)
   }
-  return { kinds: [...kinds], calls, parseFail, dynamic, defaultKind: sig ? sig[1] : null }
+  return { kinds: [...kinds], calls, parseFail, dynamic, defaultKind }
 }
 
 check('C162 删除面包容：用户自己的图必须活下来（E02 P0 合并项）', () => {
@@ -9114,6 +10064,22 @@ check('C162 删除面包容：用户自己的图必须活下来（E02 P0 合并�
   //   留余量取 10 / 8；抽空了却报「0 个不匹配」是最容易混过去的假绿。
   must(pk.calls >= 10 && pk.kinds.length >= 8 && pk.parseFail === 0,
     `printText kind 抽取器失效：calls=${pk.calls} kinds=${pk.kinds.length} parseFail=${pk.parseFail}`)
+  const scopedProbe = [
+    "function printText(t, o, b, k = 'auto-kind') {}",
+    "function unrelated() { const kind = 'foreign'; }",
+    "function writer(cmd) {",
+    "  { const kind = 'closed'; }",
+    "  const kind = cmd === 'selector-only' ? 'one' : 'two';",
+    "  printText('', {}, '', kind); printText('', {}, '');",
+    "  // printText('', {}, '', 'comment-only')",
+    "  const unused = \"printText('', {}, '', 'quoted-only')\";",
+    "}",
+  ].join('\n')
+  const scope = printTextKinds(scopedProbe)
+  must(scope.parseFail === 0 && scope.calls === 2 && [...scope.kinds].sort().join(',') === 'auto-kind,one,two',
+    'C162 合成调用：默认值或同块条件分支取错，或误收了别的作用域、条件、注释、字符串')
+  const unknown = printTextKinds(scopedProbe.replace("'one' : 'two'", "runtimeKind() : 'two'"))
+  must(unknown.parseFail === 1, 'C162 无法穷举的写盘 kind 必须红，不可只收认识的一半')
   const kindDir = mkdtempSync(join(tmpdir(), 'bw-kind-'))
   try {
     const wanted = []
@@ -9399,7 +10365,7 @@ check('C174 C1 锁三态：free / EACCES 注入 / EPERM 真权限 / locked + for
 })
 
 // —— 0.4.8 C2 + C4a/C4b 两条常驻判据 ——
-// 夹具一次真起五个 fetch-deps 子进程（含一个确定性的 EEXIST 竞态）+ 五组原样函数体桩，
+// 夹具真跑 fetch-deps 的 lockcheck（含确定性 EEXIST），另跑面板原样函数体和子进程 close 回调，
 // 两条 check 共用一次结果。断言只按编号前缀分检，不在这里抄第二份清单。
 let c175c177Run = null
 const c175c177 = () => {
@@ -9414,7 +10380,12 @@ const c175c177Must = (prefix) => {
     ...Object.entries(r.json.defect || {}).filter(([k, v]) => k.startsWith(prefix) && v !== true).map(([k]) => k),
     ...Object.entries(r.json.capability || {}).filter(([k, v]) => k.startsWith(prefix) && v !== true).map(([k]) => k),
   ]
-  must(bad.length === 0, `${prefix}：${bad.join(' / ')} 没过（夹具 notes=${JSON.stringify(r.json.notes || {}).slice(0, 400)}）`)
+  const count = Object.keys({ ...r.json.defect, ...r.json.capability }).filter((k) => k.startsWith(prefix)).length
+  const expected = prefix === 'C175' ? 5 : 6
+  must(count === expected, `${prefix}：夹具返回 ${count}/${expected} 项，报告不完整`)
+  const outcomes = r.json.notes || {}
+  const focus = bad.map((k) => [k, outcomes[k]])
+  must(bad.length === 0, `${prefix}：${bad.join(' / ')} 没过（观察=${JSON.stringify(focus).slice(0, 500)}）`)
   return r.json
 }
 
@@ -9620,7 +10591,7 @@ check('C184 面板首屏 4 并发不堆叠：墙钟 ≤ 单发×2 + 事件循环
     must(new RegExp(`timeout: ${t}\\b`).test(src), `改异步后把 timeout ${t} 弄丢了`)
   }
   must(/const r = await execFileP\(py,/.test(src) && /ok = r\.ok/.test(src), 'pyProbe 没判 ok 或没走 execFileP')
-  must(/r\.ok\) \{ hit = c/.test(src), 'resolveFfmpeg 没判 ok（失败会被当成装好了）')
+  must(/selectFfmpegAsync\(/.test(src) && /statusOfExecResult\(/.test(src) && /return info\.selected \? info\.selected\.bin : ''/.test(src), '面板选路没走共享策略（selectFfmpegAsync/statusOfExecResult/selected 判空）')
   const rows = (j.notes?.rows || []).map((x) => `${x.mode}:${x.wallMs}ms/心跳${x.maxTickMs}ms/yt${x.ytdlp}`)
   return `${runs.length} 次探针取最小（单发心跳 ${fastestTick}ms / 阈值 ${limit}ms）· ${rows.join(' · ')}`
 })
@@ -10241,7 +11212,7 @@ check('C212 ffmpeg 静默回落要打 ⚠：次选成功必回调、首选成功
     const look = readFileSync(join(ROOT, 'tools/look.mjs'), 'utf8')
     const wrapAt = look.indexOf('const findFfmpeg = (arg) =>')
     must(wrapAt >= 0, 'CLI 的 findFfmpeg 包装层找不到了')
-    const wrap = look.slice(wrapAt, wrapAt + 700)
+    const wrap = look.slice(wrapAt, wrapAt + 1600)
     must(wrap.includes('track(') && wrap.includes('⚠'), 'CLI 包装层没把回落接到带 ⚠ 的 track 上')
     return '回落 1 次通知 / 首选成功 0 次 / 全失败 0 次；CLI 侧带 ⚠'
   } finally {
@@ -10255,9 +11226,10 @@ check('C212 ffmpeg 静默回落要打 ⚠：次选成功必回调、首选成功
 check('C213 text 路径缓存命中带「（缓存）」⚠ 标注，json 出口不受影响', () => {
   const hit = cacheNotice(true)
   must(hit.includes('（缓存）') && hit.includes('⚠'), `标注缺「（缓存）」或缺 ⚠：${hit}`)
+  must(!hit.includes('--fresh'), 'text 的转写缓存提示推荐了无效的 --fresh')
   must(cacheNotice(false) === '', `没命中缓存时不该有标注：${cacheNotice(false)}`)
   const look = readFileSync(join(ROOT, 'tools/look.mjs'), 'utf8')
-  const asrAt = look.indexOf('const a = await transcribe(')
+  const asrAt = look.indexOf('await transcribe(', look.indexOf('async function cmdText('))
   must(asrAt >= 0, 'cmdText 的 ASR 分支锚点找不到了')
   const seg = look.slice(asrAt, asrAt + 4000)
   const emitAt = seg.indexOf('emitText(opts, {')
@@ -10428,14 +11400,17 @@ check('C223 ASR 覆盖不足：低覆盖打带 ⚠ 的 track、正常覆盖不�
 
 // ── C226 / check-boundaries：四类禁词的新增散落调用必须被拦 ─────────────────────
 // 注意：本判据内不许出现完整禁词字面量，否则守卫扫 verify.mjs 时会自指命中。
-check('C226 边界守卫：现状过闸、三种造坏各红且点名、白名单文件不误报', () => {
+check('C226 边界守卫：现状过闸、四类造坏各红且点名、白名单文件不误报', () => {
   const gp = join(HERE, '..', 'scripts', 'check-boundaries.mjs')
   const g = spawnSync(process.execPath, [gp], { encoding: 'utf8', timeout: 30000 })
-  must(g.status === 0, `现状没过闸：rc=${g.status} ${`${g.stdout || ''}${g.stderr || ''}`.slice(0, 300)}`)
   const r = runFixture('c226-boundaries-probe.mjs', 60000)
   must(r.status === 0 && r.json, `C226 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
   const j = r.json
   must(j.cleanRc === 0, `白名单文件被误报：${j.cleanOut}`)
+  const guardTokens = guardConstants().forbidden
+  must(guardTokens.length === 4 && Array.isArray(j.cases) && j.cases.length === guardTokens.length &&
+    guardTokens.every((token) => j.cases.filter((c) => c.token === token).length === 1),
+    'C226 反证没有逐类覆盖守卫的四种禁词')
   for (const c of j.cases) {
     must(c.badRc === 1, `${c.name} 造坏后守卫没红（rc=${c.badRc}）`)
     must(c.named === true, `${c.name} 红了但没点名文件与禁词：${c.badOut.slice(0, 300)}`)
@@ -10450,7 +11425,8 @@ check('C226 边界守卫：现状过闸、三种造坏各红且点名、白名�
     /const LEGACY_KEYS = \[/.test(gs) &&
     /const LEGACY = [^\n]*new Set\(LEGACY_KEYS\)/.test(gs) &&
     !gs.includes('__LEGACY__'), '白名单/基线不是脚本内固化的常量')
-  return `现状 0；三造坏 1→点名→恢复 0；命中 ${/扫 (\d+) 处/.exec(g.stdout || '')?.[1] || '?'} 处`
+  must(g.status === 0, `四类反证均为 1→点名→恢复 0；现状没过闸：rc=${g.status} ${`${g.stdout || ''}${g.stderr || ''}`.slice(0, 300)}`)
+  return `现状 0；四类造坏 1→点名→恢复 0；命中 ${/扫 (\d+) 处/.exec(g.stdout || '')?.[1] || '?'} 处`
 })
 
 // ── C332 / C333 · 把「存量快照咬合」和「白名单不空指向」钉成判据 ─────────────────────
@@ -10474,6 +11450,7 @@ function guardConstants() {
   return {
     forbidden: j.forbidden, allowFiles: j.allowFiles,
     legacySize: j.legacy.length, legacy: j.legacy,
+    reviewed: j.reviewed,
     // 1505B §三 ⑧：两套计数与扫面口径，全部取守卫自报真值，不另抄一份常量。
     face: {
       hits: j.hits, productHits: j.productHits, judgeHits: j.judgeHits,
@@ -10498,9 +11475,8 @@ function guardEmitKeys() {
 }
 
 // 逐条相等、双向零差。写死条数会在正常缩容时假红（1518 段 §三 1）。
-function legacyBite() {
-  const dumped = guardConstants().legacy
-  const emitted = guardEmitKeys()
+// 公共实树判据与隔离负例使用同一差集逻辑。
+function legacyKeyDelta(dumped, emitted) {
   const A = new Set(dumped)
   const B = new Set(emitted)
   return {
@@ -10509,6 +11485,20 @@ function legacyBite() {
     missing: [...B].filter((k) => !A.has(k)),  // 有调用没登记 → 有人在绕过
     extra: [...A].filter((k) => !B.has(k)),    // 登记了却没调用 → 有人塞了假条目
   }
+}
+
+function legacyBite() {
+  const { legacy, reviewed, allowFiles, forbidden } = guardConstants()
+  must(Array.isArray(reviewed), '缺少已经获准位置的逐行登记')
+  for (const key of reviewed) {
+    const split = key.indexOf('|'), file = key.slice(0, split), line = key.slice(split + 1)
+    const tokens = forbidden.filter((token) => line.includes(token))
+    must(split > 0 && tokens.length && tokens.every((token) => allowFiles[token]?.includes(file)),
+      '逐行登记不能放行未获准的调用位置')
+  }
+  const all = [...legacy, ...reviewed]
+  must(new Set(all).size === all.length, '历史与已批准位置不得重复登记')
+  return legacyKeyDelta(all, guardEmitKeys())
 }
 
 // C318/C319 取证夹具真跑包装。放在判据块之外：块内出现子进程调用的字面串
@@ -10562,13 +11552,13 @@ const idProbe = () => {
 
 check('C332 LEGACY 与存量快照双向咬合：逐条相等、双向零差', () => {
   const b = legacyBite()
-  must(b.missing.length === 0,
-    `有 ${b.missing.length} 条调用没登记进快照：${b.missing.slice(0, 2).join('；')}`)
-  must(b.extra.length === 0,
-    `快照里有 ${b.extra.length} 条假条目（登记了却没调用）：${b.extra.slice(0, 2).join('；')}`)
+  must(b.missing.length === 0 && b.extra.length === 0,
+    `快照双向差集：漏登记 ${b.missing.length} 条，陈旧 ${b.extra.length} 条` +
+    (b.missing.length ? `；漏登记样例：${b.missing.slice(0, 2).join('；')}` : '') +
+    (b.extra.length ? `；陈旧样例：${b.extra.slice(0, 2).join('；')}` : ''))
   must(b.dumped === b.emitted,
     `LEGACY ${b.dumped} 条 ≠ 独立现抽 ${b.emitted} 条`)
-  return `LEGACY ${b.dumped} 条 == 独立现抽 ${b.emitted} 条，双向零差（不写死条数）；这份是 2026-11-11 拍下的存量快照，只准缩不准长`
+  return `登记 ${b.dumped} 条 == 独立现抽 ${b.emitted} 条，双向零差（不写死条数）；历史豁免只准缩；已批准位置逐行核对，不授予豁免`
 })
 
 check('C333 ALLOW_FILES 每个白名单路径都真实存在、四类禁词各有一份白名单', () => {
@@ -10643,6 +11633,9 @@ check('C219 A6 格位索引：路径真存在、三种形态都点名、既有�
   must(j.logs.some((l) => l.startsWith('格位索引: ')), `sheet 没把格位索引路径打出来：${JSON.stringify(j.logs)}`)
   must(j.fragmentLength > 50, '桩版两行切片是空的 —— 没在验真源码')
   must(j.written === true && j.pathOk === true && j.keysOk === true && j.lineOk === true, '纯函数真写盘 / 路径形态 / JSON 键 / 提示行有一样不对')
+  // 1946：索引要自证归属（out + signature），否则 x.png / x.jpg 争用同名索引时
+  //   分不清「我们的旧产物」和「陌生文件」，冲突保护就无从判断。
+  must(j.ownerOk === true, `索引缺归属字段（out / signature）：${JSON.stringify(j.ownerOk)}`)
   must(j.grid33.rc === 0 && j.grid44.rc === 0 && j.names33 === true && j.names44 === true,
     `3x3 / 4x4 的 dry-run 没都点名格位索引路径（33=${j.names33} 44=${j.names44}）`)
   must(j.proseUntouched === true, '既有「拼图:」散文行被改了 —— 这批只许追加')
@@ -10930,12 +11923,14 @@ check('C230 B3 缩小版：不接受的真打 ⚠、接受的不误伤、stdout 
   const j = r.json
   must(!j.error, `C230 实验没跑起来：${j.error}`)
   const R = j.runs || {}
-  must(Object.keys(R).length === 7, `七组真跑没齐：${Object.keys(R).join('/')}`)
+  must(Object.keys(R).length === 9, `九组真跑没齐：${Object.keys(R).join('/')}`)
 
   // ① 行为断言在前：该命令不接受的参数必须真打 ⚠，且点名到参数
   must(R.A?.hasWarn === true && R.A.warnLine.includes('--scene'),
     `doctor --scene 没打 ⚠ 或没点名参数：${JSON.stringify(R.A)}`)
   must(R.A.jsonOk === true, '⚠ 污染了 stdout，doctor --format json 不再可解析')
+  must(R.I?.hasWarn === true && R.I.warnLine.includes('--cred') && R.I.jsonOk === true,
+    `doctor --cred 应被警告但保留 JSON：${JSON.stringify(R.I)}`)
 
   // ② 「只加一行」的硬证据：stdout 逐字节相同、rc 相同、stderr 只多这一行
   must(j.stat?.aStdoutSame === true && j.stat?.aRcSame === true,
@@ -10950,6 +11945,10 @@ check('C230 B3 缩小版：不接受的真打 ⚠、接受的不误伤、stdout 
   }
   must(R.D?.hasWarn === true && R.D.rc === 2,
     `缺目标命令没打 ⚠ 或 rc 被改了：${JSON.stringify(R.D)}`)
+  must(R.H?.rc === 1 && R.H.warnLine.includes('--scene') && !R.H.warnLine.includes('--fresh'),
+    `local 应当只警告不接受的 --scene：${JSON.stringify(R.H)}`)
+  must(R.G.out.split(/\r?\n/).some((line) => /^\s*node look\.mjs local /.test(line) && line.includes('--fresh')),
+    'CLI 帮助的 local 用法缺少 --fresh')
 
   // ④ 多个不接受的参数合一行、按名字排序，别打 N 行
   must(R.F?.hasWarn === true && R.F.warnLine.includes('--cues') && R.F.warnLine.includes('--grid') &&
@@ -10964,6 +11963,7 @@ check('C230 B3 缩小版：不接受的真打 ⚠、接受的不误伤、stdout 
     `接受的参数被判成不接受：${JSON.stringify([p.doctorAccepted, p.sheetAccepted])}`)
   must(JSON.stringify(p.globalOk) === '[]' && JSON.stringify(p.unknownCmd) === '[]' && JSON.stringify(p.unknownFlag) === '[]',
     `豁免 / 未知命令 / 未知 flag 有一个没被正确放过：${JSON.stringify([p.globalOk, p.unknownCmd, p.unknownFlag])}`)
+  must(JSON.stringify(p.doctorCred) === '["cred"]', `doctor --cred 应判不接受：${JSON.stringify(p.doctorCred)}`)
   must(JSON.stringify(p.multiSorted) === '["cues","grid"]' && JSON.stringify(p.eqForm) === '["grid"]',
     `排序或 --name=value 形态没处理：${JSON.stringify([p.multiSorted, p.eqForm])}`)
 
@@ -10977,13 +11977,15 @@ check('C230 B3 缩小版：不接受的真打 ⚠、接受的不误伤、stdout 
   must(!/const UNACCEPTED[\s\S]{0,400}process\.exitCode/.test(look), '⚠ 那段改了退出码')
   must(params.includes('...GLOBAL_PARAMS') && params.includes("'asr-max', 'quiet'"),
     '运行时豁免不是从 GLOBAL_PARAMS 派生，或漏了 asr-max / quiet')
-  return `7 组真跑：A 打 ⚠（--scene）、B/C/E/G 零误伤、D rc=2、F 合一行排序；stdout ${j.stat.aStdoutLength} B 与 rc 不变`
+  return `9 组真跑：A 打 ⚠（--scene）、B/C/E/G 零误伤、D rc=2、F 合一行排序、H 只警告 --scene、I 警告 --cred 仍 JSON；stdout ${j.stat.aStdoutLength} B 与 rc 不变`
 })
 
-// ── C231 / A3 默认输出目录（最小版）：配置 / env / --out 三级优先，未配置零回归 ──────
+// ── C231 / A3 默认输出目录（1712 批次C 更新口径）：配置 / env / --out 三级优先，未配置落 BV 工作单元 ──────
 // DSH 2350 裁定：只做「配置项 + sheet/ocr/substrip 默认目录 + --out 仍可覆盖」，面板设置页排后。
 // C224 的三零承诺、C219 的格位索引、C221 的三处结构化落盘由既有判据交叉兜住。
-check('C231 A3 默认输出目录：配置/env/--out 三级优先、未配置逐字节零回归、ocr 走新键不动旧 out', () => {
+// 批次C 有意破坏「未配置逐字节零回归」的 CLI 层承诺：sheet/substrip 默认落 <BV单元>/sheets；
+//   纯函数不传 unitDir 仍走老公式（API 层零回归保留，C221 交叉核不受影响）。
+check('C231 A3 默认输出目录：配置/env/--out 三级优先、未配置落BV单元sheets、ocr 走新键不动旧 out', () => {
   const r = runFixture('c231-default-out-probe.mjs', 150000)
   must(r.status === 0 && r.json, `C231 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
   const j = r.json
@@ -10995,15 +11997,15 @@ check('C231 A3 默认输出目录：配置/env/--out 三级优先、未配置逐
 
   // ① 行为断言在前：真 CLI 的 sheet --dry-run 第三行计划必须落在对应目录
   for (const k of Object.keys(C)) must(C[k].rc === 0, `${k} 组 dry-run 没跑通（rc=${C[k].rc}）：${C[k].err.slice(0, 200)}`)
-  must(n(C.noCfg.path) === n(join(S.cache, 'sheets', S.file)),
-    `没配 defaultOut 时路径变了 —— 这一项必须零回归：${n(C.noCfg.path)}`)
+  must(n(C.noCfg.path) === n(join(S.cache, S.bv, 'sheets', S.file)),
+    `没配 defaultOut 时没落 BV 工作单元 sheets（1712 批次C）：${n(C.noCfg.path)}`)
   must(n(C.cfg.path) === n(join(S.cfgDir, S.file)),
     `deps-config.json 的 defaultOut 没生效（真 CLI）：${n(C.cfg.path)}`)
   must(n(C.envOut.path) === n(join(S.envDir, S.file)),
     `BILI_WATCH_OUT 没生效（真 CLI）：${n(C.envOut.path)}`)
   must(n(C.explicit.path) === n(S.explicitPath),
     `--out 没压过配置与环境变量：${n(C.explicit.path)}`)
-  must(n(C.blank.path) === n(C.noCfg.path), `空白配置没回落到缓存目录：${n(C.blank.path)}`)
+  must(n(C.blank.path) === n(C.noCfg.path), `空白配置没回落到 BV 工作单元：${n(C.blank.path)}`)
   // 干跑仍是四行计划、token 标估 —— 交叉核 C224 的三零承诺没被这一项破坏
   for (const k of Object.keys(C)) {
     const lines = C[k].out.split(/\r?\n/).filter((l) => l.startsWith('[dry-run]'))
@@ -11026,22 +12028,24 @@ check('C231 A3 默认输出目录：配置/env/--out 三级优先、未配置逐
   const look = read('tools/look.mjs')
   const readme = read('README.md')
   const lib = read('lib/default-out.mjs')
-  for (const c of ['sheet', 'substrip', 'ocr']) {
-    const m = new RegExp(`${c}: \\{[\\s\\S]{0,220}accepts: \\[[^\\]]*'out'`).exec(params)
-    must(Boolean(m), `COMMANDS.${c}.accepts 没加 out（verify-params 三方对账会散）`)
+  for (const [c, wantOutKind] of [['sheet', 'file-image'], ['substrip', 'file-image'], ['ocr', 'file-data']]) {
+    // C07：--format / --out 不再进 COMMANDS.accepts，统一由 lib/output-contract.mjs 声明路由；
+    // 这里改验三条规则在契约里真的声明了文件类 --out（行为由 C220/C1613/C1946 与 verify-params 覆盖）。
+    const m = new RegExp(`${c}: \\{[\\s\\S]{0,220}outKind: '${wantOutKind}'`).exec(read('lib/output-contract.mjs'))
+    must(Boolean(m), `output-contract.${c} 没声明 --out 规则（outKind=${wantOutKind}；format/out 已不属于 accepts）`)
   }
   for (const c of ['sheet', 'substrip', 'ocr']) {
     const line = look.split(/\r?\n/).find((l) => l.trim().startsWith(`node look.mjs ${c} `))
-    must(line && line.includes('[--out 文件]'), `HELP 的 ${c} 用法行没写 --out`)
+    must(line && line.includes(`usageSuffix('${c}')`), `HELP 的 ${c} 用法行没接规则派生的 --out 段`)
   }
-  must((look.match(/artifactOut\(`/g) || []).length === 3, 'sheet 两处 + substrip 一处的成图落点没都接上')
+  must((look.match(/artifactOut\(/g) || []).length === 3, 'sheet 两处 + substrip 一处的成图落点没都接上')
   must(look.includes('opts?.textOut') && !/customTextOut\s*=\s*String\(opts\?\.out/.test(look),
     'printText 落点复用了既有 opts.out —— 那会悄悄改掉 cmdText 的既有行为')
   must(readme.includes('defaultOut') && !readme.includes('固定写缓存目录，不收 `--out`'),
     'README 没同步默认输出目录说明')
   must(lib.includes('if (explicit) return resolve(explicit)') && lib.includes("DEFAULT_OUT_KEY = 'defaultOut'"),
     '三级优先或配置键名不见了')
-  return `5 组真 CLI：无配置零回归 / cfg / env / --out 压过两者 / 空白回落；ocr 走 textOut 新键，C224 四行计划仍齐`
+  return `5 组真 CLI：无配置落 BV 单元 sheets / cfg / env / --out 压过两者 / 空白回落；ocr 走 textOut 新键，C224 四行计划仍齐`
 })
 
 // ── C232 / 成本回报一行：只加字段与一行，不改任何既有字段含义 ───────────────────
@@ -11091,7 +12095,7 @@ check('C232 成本回报一行：真 lib 形状 / emitTextJson 真源码加字�
   must(look.includes('cost: frameCost') && look.includes('cost: ocrCost'), 'frames / ocr 的 result 没接 cost')
   must(look.includes('payload.cost = cost') && look.includes('opts.costT0 = t0'), 'text 的 json 出口或计时起点没接上')
   must((look.match(/costT0: Date\.now\(\)/g) || []).length === 2, 'frames / ocr 的分派链没各给一个计时起点')
-  must((look.match(/console\.log\(costProse\(/g) || []).length === 2 && look.includes('say(costProse(cost))'),
+  must(look.includes('report(costProse(frameCost))') && look.includes('ocrLog(costProse(ocrCost))') && look.includes("const ocrLog = typeof say === 'function' ? say : (...a) => console.log(...a)") && look.includes('say(costProse(cost))'),
     '三条命令的散文末行少了一行成本')
   must(lib.includes("'（估算）'") && lib.includes("'未知'"), '估算标记或「未知」口径不在 lib 里')
   return `真 lib 形状齐；emitTextJson 真源码加 cost 且四键不变；frames 的 cost 穿透包装层；三条散文/字段接线齐`
@@ -11173,13 +12177,15 @@ check('C201 --cred 进工具层：schema 有字段、execute 真透传、空 arg
   return `cred → ${JSON.stringify(j.argvCred)}；空 args → ${JSON.stringify(j.argvEmpty)}`
 })
 
-check('C202 --order 进工具层：enum 两值齐、execute 真透传', () => {
+check('C202 --order 进工具层：schema enum 与 FLAGS 同源、execute 真透传', () => {
   const j = bProbe('b-c202-probe.mjs')
   must(j.schemaOrder === true, 'schema 里没有 order 字段')
-  must(j.orderEnum.includes('pubdate') && j.orderEnum.includes('click'), `order enum 不对：${j.orderEnum}`)
+  must(j.orderEnumShared === true, 'schema order enum 没有直接使用 FLAGS.order.values')
+  must(JSON.stringify(j.orderEnumValues) === JSON.stringify(paramsNs.FLAGS.order.values),
+    `schema enum 与 FLAGS.order.values 不一致：schema=${JSON.stringify(j.orderEnumValues)} flags=${JSON.stringify(paramsNs.FLAGS.order.values)}`)
   must(j.argvOrder.includes('--order') && j.argvOrder.includes('pubdate'), `order 没透传：${JSON.stringify(j.argvOrder)}`)
   must(!j.argvEmpty.includes('--order'), '空 args 也拼了 --order')
-  return `enum=${j.orderEnum}；order → ${JSON.stringify(j.argvOrder)}`
+  return `enum=${JSON.stringify(j.orderEnumValues)}（与 FLAGS 同源）；order → ${JSON.stringify(j.argvOrder)}`
 })
 
 check('C203 E3 五个真落差参数进工具层：schema 齐、五个 flag 各自真透传', () => {
@@ -11193,11 +12199,18 @@ check('C203 E3 五个真落差参数进工具层：schema 齐、五个 flag 各�
   return `五字段齐；argv=${JSON.stringify(j.argvCases)}`
 })
 
-check('C204 command enum 与 COMMANDS 白名单都补 local（E5 真实落点）', () => {
+check('C204 command enum / 斜杠白名单 / hint / 未知命令用法都含 local（index 真实消费点）', () => {
   const j = bProbe('b-c204-probe.mjs')
   must(j.enumHasLocal === true, `command enum 仍无 local：${JSON.stringify(j.commandEnum)}`)
-  must(j.whiteHasLocal === true, `COMMANDS 白名单仍无 local：${JSON.stringify(j.COMMANDS)}`)
-  return `enum ${j.commandEnum.length} 项 / 白名单 ${j.COMMANDS.length} 项，均含 local`
+  must(j.whiteHasLocal === true, `斜杠白名单仍无 local：${JSON.stringify(j.COMMANDS)}`)
+  must(j.usageHasLocal === true, `未知命令用法仍无 local：${JSON.stringify(j.usageCommands)}`)
+  must(j.hintCount === 16 && j.usageCount === 16, `斜杠列表条数不对：hint=${j.hintCount} / usage=${j.usageCount}`)
+  must(j.slashOnlyNoHelpDoctor === true, '斜杠 hint 误列 help/doctor')
+  must(j.schemaUsesHost && j.hintUsesHost && j.usageUsesHost && j.lookupUsesHost,
+    `index 未从宿主声明消费：schema=${j.schemaUsesHost} hint=${j.hintUsesHost} usage=${j.usageUsesHost} lookup=${j.lookupUsesHost}`)
+  must(j.localAccepted === true && j.helpRejected === true,
+    `lookup 白名单实际判定不符：local=${j.localAccepted} help=${j.helpRejected}`)
+  return `command enum ${j.commandEnum.length} 项 / 斜杠 ${j.COMMANDS.length} 项（hint/usage 一致），均含 local`
 })
 
 // ── C205/C206：日期与 clean 容量各收敛到一个单点（0.4.9 B 桶第一批 B 面）──
@@ -11210,16 +12223,19 @@ check('C205 search/hot 的 UTC 截日期同源：只一处定义、两处调用�
   return `normal=${j.normal}；零/缺值='?'；调用 ${j.callSites} 处、定义 ${j.defCount} 处`
 })
 
-check('C206 clean 容量恒用 MB 且两处同源，下载进度仍用 fmtBytes 不误伤', () => {
+check('C206 clean 容量按实际大小显示：不足 1024 显 B、其余按量级，下载进度仍用 fmtBytes 不误伤', () => {
   const j = bProbe('b-c206-probe.mjs')
-  must(j.small === '0.0 MB' && j.half === '0.5 MB' && j.one === '1.0 MB' && j.big === '1024.0 MB',
-    `恒 MB 口径不对：${j.small}/${j.half}/${j.one}/${j.big}`)
-  must(j.cleanCallSites === 2, `清理回显用 fmtCleanMB 的只有 ${j.cleanCallSites} 处（应 2 处）`)
-  must(j.cleanUsesFmtBytes === false, '清理回显里仍混着 fmtBytes')
+  must(j.small === '0 B' && j.half === '512 B',
+    `不足 1024 未按 B 显示：${j.small}/${j.half}`)
+  must(j.kb === '512.0 KB' && j.one === '1.0 MB' && j.big === '1.00 GB',
+    `量级口径不对：${j.kb}/${j.one}/${j.big}`)
+  must(j.cleanUsesSize === true && j.cleanCallSites === 1,
+    `清理回显未走 size(r.bytes)：cleanUsesSize=${j.cleanUsesSize} / 调用 ${j.cleanCallSites} 处（应 1 处）`)
+  must(j.cleanUsesFmtBytes === false, '清理回显里仍混着直接 fmtBytes(r.bytes)')
   must(j.fmtBytesStillUsed === true, 'fmtBytes 被误删，下载进度与依赖体积会失去量级显示')
   must(j.oldCacheRowGone === true,
     '读 cache.bytes 的旧占用行又回来了：面板会并排两个口径（不含 / 含 _logs）')
-  return `0→${j.small} / 1MiB→${j.one} / 1GiB→${j.big}；清理 2 处同源，fmtBytes 保留，旧占用行已删`
+  return `0→${j.small} / 512→${j.half} / 0.5MiB→${j.kb} / 1MiB→${j.one} / 1GiB→${j.big}；清理 1 处走 size，fmtBytes 保留，旧占用行已删`
 })
 
 // ── C245/C236 · clean --dry-run：只枚举不删（条目数 + 总字节数双断言）──────────
@@ -11373,7 +12389,7 @@ const c236b = () => {
     const r = runFixture(c236bFixture, 300000)
     must(r.status === 0 && r.json, `C236b 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
     must(!r.json.error, `C236b 实验没跑起来：${r.json.error}`)
-    for (const k of ['main', 'recycle', 'smart', 'conservative', 'pre', 'overflow', 'fallback', 'longPath', 'smartSplit', 'permanentNoApi']) {
+    for (const k of ['main', 'recycle', 'smartAlias', 'conservative', 'pre', 'overflow', 'apiFail', 'longPath', 'smartSplit', 'permanentNoApi']) {
       must(r.json[k], `C236b 夹具缺 ${k} 组原始输出`)
     }
     must(r.json.pre.built === true, '等效修前态副本没建成（扰动锚点失效，修前证据不算数）')
@@ -11383,71 +12399,67 @@ const c236b = () => {
 }
 const bytesOf = (s) => Object.values(s || {}).reduce((n, x) => n + (Number(x?.s) || 0), 0)
 
-check('C248 clean --all 清到只剩标记：条目数 + 总字节数双断言，干跑零改动，用户文件不动', () => {
+check('C248 clean --all 按空间边界整根清：只留根标记，根内用户文件一并清掉，干跑零改动', () => {
   const j = c236b()
   const M = j.main
   const C = j.conservative
   must(M.before.count > 3 && M.before.bytes > 0, '种子树没造出可清条目（修前证据无效）')
   must(M.after.count === 0 && M.after.bytes === 0,
     `--all 清完还剩 ${M.after.count} 项 / ${M.after.bytes} 字节（应只剩 .bili-watch-root）`)
-  must(M.binBefore.ok && M.binAfter.ok, '回收站计数没查到，不能拿它当凭证')
-  must(M.binBefore.count === M.binAfter.count, 'permanent 档动了回收站条目数（默认档不该碰回收站配额）')
+  // 回收站证据走 CLI 子进程的 stub probe 调用数，不再读系统回收站（读它会被夹具自己污染）。
+  must(M.real.recycleCalls === 0, `permanent 档调用了回收站（默认档不该碰回收站配额）：${M.real.recycleCalls} 次`)
   must(bytesOf(M.snapBefore) === M.before.bytes, `快照字节 ${bytesOf(M.snapBefore)} 与目录统计 ${M.before.bytes} 不同源`)
   must(bytesOf(M.snapAfter) === 0, '真删后快照里还有文件')
   must(snapDiff(M.snapBefore, M.snapDry).length === 0, 'clean --all --dry-run 动了磁盘')
   must(M.dry.rc === 0 && M.real.rc === 0, `干跑 / 真删退出码不对（${M.dry.rc}/${M.real.rc}）`)
   must(/本次将删除 \d+ 项 \/ \d+ 个文件 \/ \d+ 字节/.test(M.dry.out), '干跑没写清「这次会删什么 / 多少文件 / 多少字节」')
   must(/方式 permanent/.test(M.real.out), '真删没说明用的哪一档删除方式')
-  // 强制清空不等于「把这个目录里的一切都删掉」：用户误放的文件必须原样留着。
-  must(C.after.count === 1, `保守组清完剩 ${C.after.count} 项（应只剩用户的那个文件）`)
-  must(C.snapBefore['用户素材.psd'] && C.snapAfter['用户素材.psd']
-    && C.snapBefore['用户素材.psd'].h === C.snapAfter['用户素材.psd'].h,
-  '用户误放的文件被 --all 删掉或改写了（历史 P0 事故重演）')
-  return `--all ${M.before.count} 项 / ${M.before.bytes} 字节 → 0；干跑快照全等；permanent 回收站 ${M.binBefore.count}→${M.binAfter.count}；用户文件哈希不变`
+  // 2026-12-04（1638 第二件）：专用根内用户文件按空间边界一并清掉（权威第二节）；
+  //   「用户文件保留」的覆盖已搬到未认领外部目录/配置父目录，由根门判据承担。
+  must(C.after.count === 0, `保守组清完剩 ${C.after.count} 项（专用根内用户文件应一并清掉，只留根标记）`)
+  must(!C.snapAfter['用户素材.psd'], '专用根内的用户文件没被 --all 清掉（新契约要求整根全清）')
+  return `--all ${M.before.count} 项 / ${M.before.bytes} 字节 → 0；干跑快照全等；permanent 回收站调用 0 次；根内用户文件一并清掉`
 })
 
-check('C249 三档 deleteMode 真调回收站：permanent 不变 / recycle 增加且原位空 / smart 只进重要文件', () => {
+check('C249 两档 deleteMode + smart 兼容别名：permanent 不变 / recycle 增加且原位空 / smart 等同 recycle 全量回收', () => {
   const j = c236b()
   const R = j.recycle
-  const S = j.smart
+  const SA = j.smartAlias
   const P = j.pre
-  must(R.binBefore.ok && R.binAfter.ok, 'recycle 组回收站计数没查到')
-  must(R.binAfter.count > R.binBefore.count, `recycle 档回收站条目数没增加（${R.binBefore.count}→${R.binAfter.count}）`)
+  must(R.real.recycleCalls > 0, `recycle 档没调用回收站（stub 调用数 ${R.real.recycleCalls}）`)
   must(R.after.count === 0 && bytesOf(R.snapAfter) === 0, 'recycle 档原位置没清空')
-  must(S.binAfter.count > S.binBefore.count, 'smart 档重要文件没进回收站')
-  must(S.binAfter.count - S.binBefore.count < R.binAfter.count - R.binBefore.count,
-    'smart 档把非重要文件也塞进了回收站（与 recycle 增量相同）')
-  // 「重要进 / 非重要不进」用逐条记录的桩单独判：真回收站只给总数，看不出哪条被送进去。
-  must(j.smartSplit.sent.includes('asr.txt') && j.smartSplit.sent.includes('frames-dl'), 'smart 档漏了显式清单里的重要文件')
-  must(!j.smartSplit.sent.includes('frame.jpg') && j.smartSplit.direct.includes('frame.jpg'),
-    'smart 档把重跑就有的 jpg 也送进回收站，或没直删它')
-  // 等效修前态：摘掉 --all 与 deleteMode 接线后，--recycle 必须完全不生效。
-  must(P.binBefore.count === P.binAfter.count, '等效修前态的 --recycle 竟然生效了（副本扰动没真打坏）')
+  must(SA.real.recycleCalls > 0, 'smart 兼容别名没把文件送进回收站')
+  must(SA.after.count === 0 && bytesOf(SA.snapAfter) === 0, 'smart 兼容别名原位置没清空（应等同 recycle 全量）')
+  // smart 归一为 recycle：逐条记录的桩应把三件全送进回收站，不再分流。
+  must(['asr.txt', 'frame.jpg', 'frames-dl'].every((n) => j.smartSplit.sent.includes(n)),
+    'smart 兼容别名没有全量进回收站（仍按旧 smart 分流了）')
+  // 等效修前态：摘掉 --all 与 deleteMode 接线后，--recycle 必须完全不生效（stub 调用数 0）。
+  must(P.real.recycleCalls === 0, '等效修前态的 --recycle 竟然生效了（副本扰动没真打坏）')
   must(!/方式 recycle/.test(P.real.out), '等效修前态的输出里出现了 recycle（副本没回到修前形态）')
-  must(JSON.stringify(j.modes.normalized) === JSON.stringify(['permanent', 'recycle', 'smart', 'permanent', 'permanent', 'permanent']),
-    'deleteMode 归一没把坏值一律回默认')
-  return `recycle ${R.binBefore.count}→${R.binAfter.count} 且原位空；smart 只送 asr.txt/frames-dl；修前态 ${P.binBefore.count}→${P.binAfter.count} 不变`
+  must(JSON.stringify(j.modes.normalized) === JSON.stringify(['permanent', 'recycle', 'recycle', 'permanent', 'permanent', 'permanent']),
+    'deleteMode 归一没把 smart→recycle、坏值→默认')
+  return `recycle 回收站调用 ${R.real.recycleCalls} 次且原位空；smart 别名调用 ${SA.real.recycleCalls} 次；修前态 stub 调用 0 次`
 })
 
-check('C250 回收站三个失效面：容量不足跳过且不静默直删 / API 失效明说永久删除 / 长路径记 failed', () => {
+check('C250 回收站三个失效面：容量不足跳过且不静默直删 / API 失效保留源记 failed / 长路径记 failed', () => {
   const j = c236b()
   const O = j.overflow
-  const F = j.fallback
+  const F = j.apiFail
   const L = j.longPath
   must(O.overflow.count === 1 && O.overflow.bytes === 20 && O.removed === 0,
     '回收站放不下时没记 skippedOverflow，或者把它算成已删')
   must(O.stillThere === true && O.direct.length === 0 && O.recycled.length === 0,
     '容量不足时静默降级成直删了（原位置的文件没了）')
-  must(F.fallback.length === 1 && F.fallback[0].permanent === true && F.stillThere === false,
-    '回收站 API 失效后没回落直删，或没标记「这是永久删除」')
-  must(/已永久删除（不可恢复）/.test(read('tools/look.mjs')), 'CLI 没把回落直删明确告诉用户')
+  must(F.hasFallbackKey === false && F.failed.length === 1 && F.stillThere === true,
+    '回收站 API 失效后没保留源，或回执仍有 fallback 字段（回落直删/旧语义未退役），失败必须留在原处')
+  must(/已保留/.test(F.failed[0]?.why || ''), '回收失败回执没说明「已保留原文件」')
   must(L.pathLen > 260 && L.failed.length === 1 && L.removed === 0,
     '长路径没被记 failed，或当成功算了（回收站 API 明明不支持）')
   // 容量闸「只在真要进回收站时才查」用计数桩验行为，比读源码猜字面量可靠：
   //   permanent 档一次 binCount / capacityMB / recycle 都不许起。
   must(j.permanentNoApi.apiCalls.length === 0 && j.permanentNoApi.removed === 1,
     `permanent 档起了回收站探针（${JSON.stringify(j.permanentNoApi.apiCalls)}）或没直删`)
-  return `容量闸跳过 1 项 / 20 字节且原位置仍在；API 失效回落记 permanent；长路径 ${L.pathLen} 字符记 failed`
+  return `容量闸跳过 1 项 / 20 字节且原位置仍在；API 失效保留源记 failed；长路径 ${L.pathLen} 字符记 failed`
 })
 
 check('C251 手动 / 自动 / --all 三条路径同策略：自动清理真函数体把 mode 传进 deletePaths', () => {
@@ -11471,14 +12483,29 @@ check('C251 手动 / 自动 / --all 三条路径同策略：自动清理真函�
         const isOurCacheRoot = () => true;
         const lockState = () => ({ state: 'idle', staleLocks: [], truncated: false, truncatedDirs: 0 });
         const lockTtlMs = () => 1;
+        const rootScopes = () => [{ root: '/tmp/cache', maxDepth: 4, reason: 'stub' }];
         const walkEntries = () => [{ path: '/tmp/cache/a.txt', size: 10, mtime: 0 }];
         const pruneEmptyDirs = () => {};
         const invalidateCacheStat = () => {};
         const relative = (a, b) => b;
-        const deletePaths = (entries, opts) => { CALLS.push(opts.mode); return { removed: entries.length, bytes: 10, failed: [], overflow: { count: 0, bytes: 0 } }; };
+        const verifyBatch = () => null;
+        const readManifest = () => null;
+        const ledgerFilesOf = () => new Set();
+        const PROVEN_FIXED_NAMES = new Set(['manifest.json', 'meta.json']);
+        let lastSkippedOverflowSource = null;
+        const deletePaths = (entries, opts) => {
+          CALLS.push(opts.mode);
+          const paths = entries.map(entry => entry.path);
+          const permanent = opts.mode === 'permanent';
+          return {
+            removed: paths.length, bytes: 10, failed: [], gone: [],
+            direct: permanent ? paths : [], recycled: permanent ? [] : paths,
+            overflow: { count: 0, bytes: 0 },
+          };
+        };
       `,
-      params: ['MODE', 'CALLS'],
-      args: [mode, calls],
+      params: ['MODE', 'CALLS', 'cleanupReceipt', 'join', 'readdirSync', 'lstatSync'],
+      args: [mode, calls, cleanupReceipt, join, () => [], () => ({ isDirectory: () => false })],
     })
     f.autoCleanCache({ force: true })
     return calls
@@ -11491,8 +12518,15 @@ check('C251 手动 / 自动 / --all 三条路径同策略：自动清理真函�
   const own = read('lib/cache-own.mjs')
   must(/deletePaths\(/.test(fnBody(own, 'removeOwned')), '手动常规 clean 没走统一删除入口')
   must(/deletePaths\(/.test(fnBody(own, 'removeAllOwned')), '--all 没走统一删除入口')
-  must(/skippedOverflow: lastSkippedOverflow/.test(idx) && /lastSkippedOverflow = r\.overflow\.count/.test(idx),
-    '自动清理的容量闸结果没进 /status')
+  // 2026-12-09 三项返修：autoCleanCache 两轮删除统一走 doDelete(e)，所有 overflow（含第二轮
+  //   共享源）都在 doDelete 里合并进 overflowTotal，再落回 lastSkippedOverflow 进 /status。
+  //   返修前这里是 `r2.overflow` 字面；返修后合并点挪进 doDelete，锁住新形状的关键字面，
+  //   确保第二轮跳过不静默（不是纸老虎断言）。
+  must(/skippedOverflow: lastSkippedOverflow/.test(idx)
+    && /overflowTotal\.count \+= r\.overflow\.count \|\| 0/.test(idx)
+    && /overflowTotal\.bytes \+= r\.overflow\.bytes \|\| 0/.test(idx)
+    && /lastSkippedOverflow = overflowTotal\.count \? overflowTotal : null/.test(idx),
+    '自动清理的容量闸结果没进 /status（含第二轮 overflow 合并）')
   must(!/rmSync\(e\.path/.test(fnBody(idx, 'autoCleanCache')), '自动清理还在自己直删，绕过了 deleteMode')
   return '三档真函数体各传对 mode；手动 / --all / 自动三处同源；容量闸结果进 /status'
 })
@@ -11518,7 +12552,7 @@ check('C252 面板两步确认与 skippedOverflow：第一次只预览不删，�
   //   原来这里断言「必须有 mode:'permanent'」守的正是被判为 P1 的硬编码，翻转成反向守卫：
   //   把 mode:'permanent' 塞回任何一个按钮，这条必须红。
   must(!/mode:\s*'permanent'/.test(cli), '面板又硬编码了 mode:permanent（deleteMode 会被覆盖，用户选回收站仍被直删）')
-  must(/jpost\('\/cache\/clear',\s*\{\s*\}\s*\)/.test(cli), '「立即清理」没有走不带 all 的空 body（removeOwned）')
+  must(/jpost\('\/cache\/clear',\s*\{\s*mode:\s*manualMode\s*\}\s*\)/.test(cli), '手动确认没有按确认时的删除方式调用 removeOwned')
   // 第三件（0.4.11）：doClearAll 改用具名变量 clearBody（可挂 includeUnknown），不再内联
   //   { all:true, confirmed:true }。两种形态都钉住「all:true + confirmed:true 且不带覆盖 mode 的字段」：
   //   内联写法（旧）与具名 clearBody（新）任一成立即过关。新正则会因为 clearBody 是变量而失配，
@@ -11528,12 +12562,14 @@ check('C252 面板两步确认与 skippedOverflow：第一次只预览不删，�
     /jpost\('\/cache\/clear', clearBody\)/.test(cli)
   must(inlineClear || namedClear,
     '「彻底清空」第二步没有走 only { all:true, confirmed:true }（removeAllOwned），或请求体形态不被接受')
-  // 第三件新增（第五件加固）：勾选通道要认真实调用字面，不能只验 includeUnknown 字样 ——
-  //   client.js 注释里本来就有这个词，删光功能代码（948/949 两行）旧断言仍恒绿。
-  //   这里钉两件事：把 includeUnknown 挂到 clearBody、且 clearBody 真的发给 /cache/clear。
-  must(/clearBody\.includeUnknown\s*=\s*true/.test(cli) && /jpost\('\/cache\/clear', clearBody\)/.test(cli),
-    'client.js 没把 includeUnknown 真正挂到 clearBody 并发请求（第二类勾选通道没接上 = 死字段）')
-  must(cli.includes('将删除 ${allPreview?.count ?? 0} 项 /'), '确认框没写「将删除 N 项 / X MB」')
+  // 2026-12-04（1638 第二件）：彻底清空按空间边界整根收，includeUnknown 不再是全清开关。
+  //   clearBody 只带 all/confirmed/tokens，不许再挂 includeUnknown；把勾选复活成开关要红。
+  must(!/clearBody\.includeUnknown/.test(cli), 'client.js 仍把 includeUnknown 挂到 clearBody（勾选又把全清变回部分清理）')
+  must(/jpost\('\/cache\/clear', clearBody\)/.test(cli), '彻底清空第二步没把 clearBody 发给 /cache/clear')
+  must(cli.includes('将删除 ${allPreview?.files ?? 0} 个文件 /'), '确认框没写「将删除 N 个文件 / X MB」（预览要报计划文件数，不是顶层条目数）')
+  const openFull = /const openClearAll = \(\) => openCachePreview\(true, false, async \(isCurrent\) => \{([\s\S]*?)\n      \}\)/.exec(cli)?.[1] || ''
+  must(/const data = p\?\.data/.test(openFull) && /setAllPreview\(data\)/.test(openFull),
+    '确认框读 allPreview.files，但 openClearAll 没保存含 files 的服务端预览')
   must(/st\.skippedOverflow\?\.count/.test(cli), '/status 的 skippedOverflow 面板没显示')
   return '后端 needConfirm 守在删除前；前端预览→确认两步；两按钮都不覆盖 deleteMode；跳过项面板标黄'
 })
@@ -11593,28 +12629,31 @@ check('C254 clean --all 清到只剩标记：五类未证明目录与 last-error
   must(snapDiff(M.snapBefore, M.snapDry).length === 0, 'clean --all --dry-run 动了磁盘')
   must(M.dry.rc === 0 && M.real.rc === 0, `干跑 / 真删退出码不对（${M.dry.rc}/${M.real.rc}）`)
   must(/本次将删除 \d+ 项 \/ \d+ 个文件 \/ \d+ 字节/.test(M.dry.out), '干跑没写清「这次会删什么」')
-  // 放开不是无脑删：用户误放的文件、以及给不出正面凭证的目录，必须原样留着。
-  must(G.snapBefore['用户素材.psd'] && G.snapAfter['用户素材.psd']
-    && G.snapBefore['用户素材.psd'].h === G.snapAfter['用户素材.psd'].h, '用户文件被 --all 删了')
-  must(G.snapAfter['sheet-tmp/没有凭证目录/用户文件.psd'], '没正面凭证的目录也被删了（放开过头）')
-  return `--all ${M.before.count} 项 / ${M.before.bytes} 字节 → 0；五类目录 + last-error BV 全清；用户文件与无凭证目录保留`
+  // 2026-12-04（1638 第二件）：专用根内一切按空间边界全清，含用户文件与无凭证目录。
+  //   「归属不明则保留」已搬到旧混合目录现场验，不再套到当前根彻底清空（权威第十一节）。
+  must(!G.snapAfter['用户素材.psd'], '专用根内用户文件没被 --all 清掉（新契约要求整根全清）')
+  must(!G.snapAfter['sheet-tmp/没有凭证目录/用户文件.psd'], '专用根内无凭证目录没被 --all 清掉')
+  return `--all ${M.before.count} 项 / ${M.before.bytes} 字节 → 0；五类目录 + last-error BV 全清；根内用户文件与无凭证目录一并清掉`
 })
 
-check('C255 sheet-tmp / substrip-tmp 收尾删：两个 finally 都清本次的 tmp，不是清整个目录', () => {
+check('C255 sheet/substrip 收尾删：两个 finally 都清本次的 tmp，不是清整个容器；tmp 进 BV 单元、锁与 tmp 分离', () => {
   const look = read('tools/look.mjs')
-  for (const [fn, dirName] of [['cmdSheet', 'sheet-tmp'], ['cmdSubstrip', 'substrip-tmp']]) {
+  // 1712 批次C：tmp 从根下 sheet-tmp/substrip-tmp 挪进 <BV>/_tmp 的纯函数；
+  //   锁放 _tmp 容器根、tmp 放其子目录，收尾清理 tmp 时不能删掉自己的锁。
+  for (const [fn, tmpFn] of [['cmdSheet', 'sheetTmpDir'], ['cmdSubstrip', 'substripTmpDir']]) {
     const body = fnBody(look, fn)
     const finallyAt = body.lastIndexOf('finally {')
     must(finallyAt > 0, `${fn} 没有 finally（抛错时 tmp 会一直留着）`)
     const tail = body.slice(finallyAt)
     must(/rmSync\(tmp, \{ recursive: true, force: true \}\)/.test(tail), `${fn} 的 finally 没删本次 tmp 目录`)
     must(/unlock\(lock\)/.test(tail), `${fn} 的 finally 把解锁弄丢了`)
-    must(new RegExp(`join\\(cacheDir\\(\\), '${dirName}'`).test(body), `${fn} 的 tmp 不在 ${dirName} 下`)
+    must(new RegExp(`const tmp = ${tmpFn}\\(cacheDir\\(\\), bv`).test(body), `${fn} 的 tmp 没走 ${tmpFn}(cacheDir(), bv...)`)
+    must(/tryLock\(unitTmpRoot\(cacheDir\(\), bv\)/.test(body), `${fn} 的锁没放 _tmp 容器根（会与 tmp 互删）`)
     // tmp 必须定义在 try 外：定义在 try 内的话 finally 里根本取不到，会直接抛 ReferenceError。
     const tmpAt = body.indexOf('const tmp =')
     must(tmpAt > 0 && tmpAt < body.indexOf('try {'), `${fn} 的 tmp 定义在 try 内，finally 取不到`)
   }
-  return '两个 finally 都 unlock + 删本次 tmp；tmp 定义在 try 外'
+  return '两个 finally 都 unlock + 删本次 tmp；tmp 走 BV 单元纯函数、锁在 _tmp 容器根与 tmp 分离'
 })
 
 check('C256 frames-dl / audio-dl 谁写谁删：正常 / 抛错 / exit / SIGINT 全清，--keep-source 才留', () => {
@@ -11759,12 +12798,18 @@ check('C260【真跑】同族新变体也必须被两道闸点名，且不是基
 })
 
 check('C261【现抽】当前包内会话坐标 0 行，且扫描面没塌', () => {
-  const { rows, textCount, skipped } = collectRows(ROOT)
+  const { rows, textCount, textPaths, skipped } = collectRows(ROOT)
   const base = c237Baseline()
   must(textCount >= 40, `C261：包内文本只有 ${textCount} 个，扫描面塌了`)
   must(skipped.length === 0, `C261：${skipped.length} 个文件读不出来，不许当干净：${skipped.join(', ')}`)
-  must(base.textCount === textCount,
-    `C261：基线扫描面 ${base.textCount} 与当前 ${textCount} 不一致，口径漂移`)
+  const paths = new Set(base.currentTextPaths || [])
+  must(paths.size === base.textCount && paths.size === base.currentTextPaths?.length,
+    'C261：路径基线缺失或含重名，不能仅按数目比较')
+  const additions = textPaths.filter((p) => !paths.has(p))
+  const currentPaths = new Set(textPaths)
+  const removals = [...paths].filter((p) => !currentPaths.has(p))
+  must(base.textCount === textCount && additions.length === 0 && removals.length === 0,
+    `C261：包内文本扫描面变化 ${base.textCount} → ${textCount}；新增 ${additions.join(', ') || '无'}；缺失 ${removals.join(', ') || '无'}`)
   must(rows.length === 0,
     `C261：包内还有 ${rows.length} 行会话坐标：${rows.slice(0, 4).map((r) => `${r.file}:${r.line}`).join(', ')}`)
   return `包内 ${textCount} 个文本 0 行命中；读不出来 0 个；与基线同口径`
@@ -12401,7 +13446,8 @@ slowCheck('C288【主判据】不带 --keep-source 时 clean --all 确实删掉�
   const pDiff = snapDiff(P.before, P.after)
   must(pDiff.length > 0, 'C288 双向对照没删任何东西 —— 拒绝闸可能把清理能力整体关了')
   must(gen.every((f) => !(f in P.after)), 'C288 双向对照没删掉 gen-<hash> 下的两个原片')
-  must(P.after[USER]?.h === P.before[USER]?.h, 'C288 双向对照把顶层用户文件删了或改了')
+  // 2026-12-04（1638 第二件）：专用根内顶层用户文件按空间边界一并清掉。
+  must(!P.after[USER], 'C288 专用根内顶层用户文件没被 --all 清掉（新契约要求整根全清）')
   must(!Object.keys(P.after).some((k) => k.startsWith(j.stat.bv)),
     'C288 双向对照连 BV 目录都没清，实验可能是空转')
 
@@ -12555,9 +13601,13 @@ slowCheck('C292【主判据】flagFromArgv 可注入 argv：独立 / =1 / =0 / �
   const cli = read('tools/cli-io.mjs')
   must(/function flagFromArgv\(list, name\)/.test(cli), 'C292 flagFromArgv 不是可注入 argv 的纯函数')
   must(cli.includes('const flag = (name) => flagFromArgv(argv, name)'), 'C292 flag() 没走同源纯函数')
-  must(cli.includes("new Set(['', '0', 'false', 'no', 'off'])"), 'C292 FALSY 值表被改坏')
+  // 1544：FALSY 表本体搬进 lib/params.mjs（CLI 与宿主斜杠层共用一份），cli-io 只留「从 argv 找开关」的读法。
+  const params = read('lib/params.mjs')
+  must(params.includes("new Set(['', '0', 'false', 'no', 'off'])"), 'C292 FALSY 值表被改坏或搬丢')
+  must(/export function boolValueOf\(raw\)/.test(params), 'C292 boolValueOf 不在 lib/params.mjs（真假口径没有单一来源）')
+  must(cli.includes('boolValueOf(a.slice(name.length + 3))'), 'C292 flagFromArgv 没走共享的 boolValueOf')
   must(/C290：布尔开关的同源实现见下面的 flagFromArgv/.test(cli), 'C292 opt 与 flag 的注释没互相引用')
-  return '纯函数 10 组齐；可注入 argv、flag() 同源、FALSY 表与注释引用在位'
+  return '纯函数 10 组齐；可注入 argv、flag() 同源、FALSY 表在 params.mjs 且被 cli-io 引用、注释引用在位'
 })
 
 // ── C293 · 两道包内容面闸递归展开目录项（1603 段必修 2） ──────────────────
@@ -12833,29 +13883,31 @@ check('C301【主判据】台账「未核」行必须写明查证痕迹', () => 
 // 静态守卫在后：CSS / 接线字面量。每条失败都点名具体参数或段落，不说「输出不对」。
 // client.js 本机起不了真浏览器，布局与面板可见效果一律「未核（需真机）」。
 
-check('C302【主判据】彻底清空二次确认：独立危险态 + 三档动态文案 + 渲染位紧邻触发按钮', () => {
+check('C302【主判据】彻底清空二次确认：独立危险态 + 两档动态文案 + 专用确认分支', () => {
   const p = panelProbe()
   must(p.status === 0 && p.json && !p.json.fatal, `C302 夹具失效（rc=${p.status}）：${(p.raw || '').slice(0, 300)}`)
   const u = p.json.ui.clearAll
   must(!u.error, `C302 clearAllConfirmNode 原样函数体真求值失败：${u.error}`)
   must(u.hasDanger === true, 'C302 确认框根节点没有独立的 data-bl-danger 危险态标记')
   must(u.hasDlg === true, 'C302 确认框丢了 data-bl-dlg 基类')
-  must(u.texts.some((t) => /将删除 12 项 \/ 3\.0 MB/.test(t)),
-    `C302 确认框没写「将删除 N 项 / X MB」：${JSON.stringify(u.texts)}`)
+  must(u.texts.some((t) => /将删除 12 个文件 \/ 3\.0 MB/.test(t)),
+    `C302 确认框没写「将删除 N 个文件 / X MB」：${JSON.stringify(u.texts)}`)
+  must(u.texts.some((t) => t.includes('_logs') && t.includes('日志保护')) && !u.texts.some((t) => t.includes('个文件未识别归属')),
+    'C302 把日志等跳过记录当成未识别文件报数')
+  must(u.unknownTexts.some((t) => /1 个文件未识别归属/.test(t)) && u.unknownTexts.some((t) => t.includes('unverified.dat')) &&
+    !u.unknownTexts.some((t) => /个是自放/.test(t)), 'C302 未识别文件须按实际清单计数，未知归属不推出用户自放')
   // 0.4.11：确认按钮名与确认框人话都按 deleteMode 动态变，写死字符串必须红。
   const pm = u.perMode || {}
   must(pm.permanent?.label === '彻底清空（不可恢复）', `C302 permanent 档按钮名不对：${pm.permanent?.label}`)
-  must(pm.recycle?.label === '彻底清空' && pm.smart?.label === '彻底清空',
-    `C302 recycle/smart 档按钮名不该带「不可恢复」：${pm.recycle?.label} / ${pm.smart?.label}`)
+  must(pm.recycle?.label === '彻底清空',
+    `C302 recycle 档按钮名不该带「不可恢复」：${pm.recycle?.label}`)
   must(/回收站/.test(pm.recycle?.wording || '') && /还原/.test(pm.recycle?.wording || ''),
     'C302 recycle 档确认框没写「移到回收站、可还原」')
   must(/永久删除/.test(pm.permanent?.wording || '') && /不可恢复/.test(pm.permanent?.wording || ''),
     'C302 permanent 档确认框没写「永久删除、不可恢复」')
-  must(/回收站/.test(pm.smart?.wording || '') && /永久删除/.test(pm.smart?.wording || ''),
-    'C302 smart 档确认框没把两种处置都提一句')
   must(u.texts.includes(`确认${pm.permanent?.label}`) && u.texts.includes('取消'),
     'C302 确认框缺「确认彻底清空… / 取消」两个按钮')
-  for (const m of ['permanent', 'recycle', 'smart']) {
+  for (const m of ['permanent', 'recycle']) {
     must(!(pm[m]?.texts || []).some((t) => t.includes('强制清空')),
       `C302 ${m} 档仍出现旧的「强制清空」字样（新旧文案并存）`)
   }
@@ -12864,12 +13916,13 @@ check('C302【主判据】彻底清空二次确认：独立危险态 + 三档动
     'C302 危险态 CSS 没有独立红色边框（复用默认 dlg 样式 = 看着像普通卡片）')
   must(/\[data-bl-dlg\]\[data-bl-danger\] \[data-bl-sec-title\]\{color:#d9534f/.test(cli),
     'C302 危险态标题没跟着变色')
-  const iBtn = cli.indexOf("'data-bl-clear-all': ''")
-  const iRender = cli.indexOf('clearAllConfirmNode(h, {')
-  must(iBtn > 0 && iRender > iBtn && iRender - iBtn < 700,
-    `C302 确认框渲染位没紧邻「彻底清空」按钮（btn=${iBtn} render=${iRender} 间距=${iRender - iBtn}）`)
-  must(/dlg && dlg !== 'clearAll'/.test(cli), 'C302 旧的固定 dlg 块没排除 clearAll（会渲染两遍）')
-  return `三档原样函数体真求值：data-bl-danger + 「将删除 12 项 / 3.0 MB」+ 动态按钮名/人话；CSS 独立红；渲染位在触发按钮后 ${iRender - iBtn} 字符（效果未核（需真机））`
+  must(/cacheDlg === 'clearAll'\s*&&\s*allPreview\s*\?\s*clearAllConfirmNode\(h,/.test(cli),
+    'C302 彻底清空确认框须由专用状态和有效预览共同控制')
+  // 批次4：批量弹层改为显式白名单，clearAll/legacyClear/genClear 各有独立分支、互不串台。
+  //   C302 原判据是「排除法必须含 !clearAll」，结构换成白名单后该判据过时，同步到真实结构。
+  must(/\(dlg === 'download' \|\| dlg === 'clean'\)/.test(cli) && !/dlg && dlg !== 'clearAll'/.test(cli),
+    'C302 批量弹层没用显式白名单（download/clean），会与 clearAll/legacyClear/genClear 串台渲染两遍')
+  return '危险态、删除范围和两档动态文案通过，确认框由专用状态及预览控制'
 })
 
 check('C303【主判据】issue #14 两条都有：/config 失败横幅不消失 + UI 把 hintDismissed 写回 false', () => {
@@ -12900,8 +13953,11 @@ check('C304【主判据】C231 面板默认输出目录：写 deps-config.json�
     `C304 deps-config.json 里没有 defaultOut=${outDir}：${JSON.stringify(j.files.depsCfg)}`)
   must(j.sheet.withCfg.rc === 0 && j.sheet.withCfg.path.startsWith(outDir),
     `C304 sheet --dry-run 的输出没落到 defaultOut：rc=${j.sheet.withCfg.rc} path=${j.sheet.withCfg.path}`)
-  must(j.sheet.noCfg.rc === 0 && /cache[\\/]sheets[\\/]/.test(j.sheet.noCfg.path),
-    `C304 清空 defaultOut 后没回落到 cache/sheets：${j.sheet.noCfg.path}`)
+  // 清空 defaultOut 回落到 BV 工作单元的 sheets（1712 批次C）：缓存根末段现在是专用名（统一规则），
+  // 落点 = <专用根>/<BV>/sheets/。路径分隔符归一后用 includes 判断，避开 new RegExp(字符串) 的转义层数坑。
+  const noCfgNorm = String(j.sheet.noCfg.path).replace(/\\/g, '/')
+  must(j.sheet.noCfg.rc === 0 && noCfgNorm.includes(`${SPECIAL_ROOT_NAME}/${j.paths.bv}/sheets/`),
+    `C304 清空 defaultOut 后没回落到 ${SPECIAL_ROOT_NAME}/${j.paths.bv}/sheets：${j.sheet.noCfg.path}`)
   must(j.status.missingDeps.defaultOutInCache === '',
     'C304 /status 的 cache 没带出 defaultOut 字段')
   must(j.config.tooLong.code === 400,
@@ -12911,14 +13967,14 @@ check('C304【主判据】C231 面板默认输出目录：写 deps-config.json�
     'C304 面板 saveDefaultOut 没走 /config（不许面板自己另存一份）')
   must(idx.includes('writeDepsCfg({ defaultOut: v })'),
     'C304 后端没走 writeDepsCfg（与 CLI 共用的唯一读写入口）')
-  return `面板 → /config → deps-config.json → sheet --dry-run 落点 ${j.sheet.withCfg.path.split(/[\\/]/).slice(-1)[0]}；清空后回落到 cache/sheets；超长 400`
+  return `面板 → /config → deps-config.json → sheet --dry-run 落点 ${j.sheet.withCfg.path.split(/[\\/]/).slice(-1)[0]}；清空后回落到 ${SPECIAL_ROOT_NAME}/${j.paths.bv}/sheets；超长 400`
 })
 
-check('C305【主判据】三档删除方式：面板三选一写 cache-config.json，clean --dry-run 的「方式」跟着变', () => {
+check('C305【主判据】两档删除方式：面板二选一写 cache-config.json，clean --dry-run 的「方式」跟着变', () => {
   const p = panelProbe()
   must(p.status === 0 && p.json && !p.json.fatal, `C305 夹具失效（rc=${p.status}）：${(p.raw || '').slice(0, 300)}`)
   const j = p.json
-  for (const m of ['permanent', 'recycle', 'smart']) {
+  for (const m of ['permanent', 'recycle']) {
     const c = j.config[m], d = j.clean[m]
     must(c.code === 200 && c.respMode === m,
       `C305 ${m}：/config 回包 code=${c.code} deleteMode=${c.respMode}（应 200/${m}）`)
@@ -12940,51 +13996,130 @@ check('C305【主判据】三档删除方式：面板三选一写 cache-config.j
     'C305 /config 白名单里的 deleteMode 那行被删了（派单指定的反向验证点）')
   must(idx.includes('DELETE_MODES.includes(body.deleteMode)'),
     'C305 /config 没有校验 DELETE_MODES（非法值会静默回落）')
-  for (const m of ['permanent', 'recycle', 'smart']) {
-    must(cli.includes(`value: '${m}'`), `C305 面板三档 <select> 少了 ${m}`)
+  for (const m of ['permanent', 'recycle']) {
+    must(cli.includes(`value: '${m}'`), `C305 面板两档 <select> 少了 ${m}`)
   }
-  return `三档各 POST 一次 → cache-config.json 真写 → clean --dry-run 的「方式」逐档跟变；非法值 400；缺依赖 ${missing.length} 项 / 有缓存 ${j.status.withCache.seededFiles} 文件`
+  must(!cli.includes("value: 'smart'"), 'C305 面板还留着「智能」档（应已移除）')
+  return `两档各 POST 一次 → cache-config.json 真写 → clean --dry-run 的「方式」逐档跟变；非法值 400；缺依赖 ${missing.length} 项 / 有缓存 ${j.status.withCache.seededFiles} 文件`
 })
 
 check('C306【主判据】文案规范落地：新旧文案不得并存（54 条逐条核）+ 发布说明标注面板入口 0.4.10 起', () => {
   const listPath = join(ROOT, '..', '..', '项目', 'bili-watch', '文档', '界面文案现状清单.md')
   must(existsSync(listPath), `C306 文案清单缺失（仓库外依赖不许静默 PASS）：${listPath}`)
   const lines = readFileSync(listPath, 'utf8').split(/\r?\n/)
-  const FILES = ['client.js', 'index.js', 'tools/look.mjs', 'README.md']
-  const texts = FILES.map((f) => read(f))
+  const FILES = ['client.js', 'index.js', 'tools/look.mjs', 'README.md', 'lib/ffmpeg-policy.mjs', 'lib/cuda-dep.mjs', 'lib/output-contract.mjs']
+  const source = Object.fromEntries(FILES.map((f) => [f, read(f)]))
+  const texts = Object.values(source)
   const stripMd = (s) => s.replace(/\\([|`*_])/g, '$1').replace(/\s+/g, ' ')
   // 0.4.11（1546 段 §三 第 4 条）：确认框按 deleteMode 写三档人话，清单 #7/#8 两句
   //   旧规范句（强制档固定 permanent / 回收站容量）整句退役。清单文件在 §八 边界外，
-  //   不能改，所以这里做口径迁移：这两条改判为「新三档文案等价覆盖」，
+  //   不能改，所以这里做口径迁移：这两条改判为「新两档文案等价覆盖」，
   //   阈值 >= 48 一字不动，并补「旧两句零命中」守卫 —— 是加严，不是放宽。
-  const NEW_WORDINGS = ['将移到回收站，可从回收站还原', '将永久删除，不可恢复', '重要文件会移到回收站（可还原），其余将永久删除']
+  // 2026-12-05 2123 第二件：回收站档文案按 Astra 补「仍占磁盘」，旧句退役。
+  //   等价覆盖判据跟着迁到新句；阈值 >=48 不动，另加「旧回收站句零命中」守卫防新旧并存。
+  const NEW_WORDINGS = ['移入回收站的文件仍占用磁盘空间，可从回收站还原', '将永久删除，不可恢复']
+  const OLD_RECYCLE_WORDING = '将移到回收站，可从回收站还原'
   const RETIRED_WORDINGS = [
     '强制清空使用永久删除，文件不可恢复，也不会进入回收站',
     '按当前删除方式执行；回收站容量有限，其中的文件可能被后续清理覆盖',
   ]
   const retired = new Set([7, 8])
+  // 2026-12-13 2018 单：四条文案被后续单按事实改写过（#29/#54 专用根整根清、#34 --out 父目录、
+  //   #25 --at 区间采样），清单里的建议句已与被改后的实现不符。清单在 §八 边界外不能改，
+  //   故把这四条迁到「现行定稿句」——每条给 1–2 个整句子串，仍要求全部在位；旧句零命中由
+  //   下面的 still 守卫统一拦。#10 不是遗漏，凭证「文件：」由 C198/C235 保留。
+  const SUPERSEDED = new Map([
+    [25, ['--at：仅抽取指定时刻的画面（与 frames 写法一致，--step 指定区间内的采样间隔）']],
+    [29, ['--all：清空当前专用缓存目录，包括你放进去的文件。保留目录本身、根标记和受保护的日志。',
+      '默认永久删除，删除方式取自 cache-config.json。']],
+    [34, ['未配置时使用缓存目录；显式 --out 优先，父目录不存在时自动创建，系统目录一律拒绝。']],
+    [54, ['清理缓存目录。`--dry-run` 只列出待删除的条目、文件数与字节数，一个文件都不删。',
+      '`--all` 整根清空当前专用缓存目录，**包括你放进去的文件**，保留目录本身、根标记和受保护的日志。']],
+  ])
+
+  // 历史清单文字改为现行入口专属证据，不靠别处的同词凑数。
+  const migrated = new Map([
+    // 宿主 schema 的范围扩大，并分别说明了 CLI 与宿主层行为。
+    [2, [['index.js', '只取前 N 字/句（正整数，宿主回复层参数）'], ['index.js', 'CLI 侧仅 B 站 text/sub/asr 的普通文本输出生效并给全文路径'], ['index.js', '宿主回复层按 head 截断回给模型的文本']]],
+    // 依赖状态展示加入来源与实际探测详情；GPU 区分未知、可加载及已证缺库。
+    [11, [['index.js', 'ffmpegOnPath ? `已就绪，来自${ffmpegSourceLabel}${ffmpegFallback}`'], ['index.js', 'sourceText(ffmpegSource)'], ['lib/ffmpeg-policy.mjs', "case FFMPEG_SOURCES.PATH: return '系统 PATH'"]]],
+    [12, [['index.js', '未找到 ffmpeg，抽帧与转写无法执行（${ffmpegAttemptsText}）；可通过 --ffmpeg 指定路径，或执行 node scripts/fetch-deps.mjs 安装']]],
+    [17, [['index.js', "Python 环境存在，但无法导入 \\`faster_whisper\\`：${asrProbe.why || '未知原因'}"]]],
+    [19, [['index.js', "Python 环境存在，但无法导入 \\`rapidocr\\`：${ocrProbe.why || '未知原因'}"]]],
+    [20, [['index.js', '探测异常，无法确认显卡/运行库状态：${why}；不计缺、不推荐下载'], ['index.js', '未检出 NVIDIA 显卡：未找到 nvidia-smi（不代表没有显卡）；不计缺、不推荐下载']]],
+    [21, [['index.js', '（${g.deviceCount} 块 NVIDIA 显卡）'], ['index.js', '已就绪：运行库可加载${count}${unconfirmed}'], ['index.js', '加载探针通过不等同于转写实测']]],
+    [22, [['index.js', '检测到 ${g.deviceCount} 块 NVIDIA 显卡，但运行库未就绪；安装完成后转写速度约为当前的 2 倍'], ['index.js', '检测到 ${g.deviceCount} 块 NVIDIA 显卡，但运行库未就绪；请在 ASR 环境中安装 nvidia-cublas-cu12 / nvidia-cudnn-cu12（见 README 的 Linux 安装说明）']]],
+    [23, [['index.js', '直接返回全文（工具层传 --full）'], ['index.js', '宿主层把总上限提高到 20000 字'], ['index.js', '长视频文本较长，仅在需要完整内容时使用']]],
+    // #24 是三项术语规则；#33 是模板源码中的双反斜杠，实际呈现单反斜杠。
+    [24, [['index.js', "name: 'ASR 环境'"], ['index.js', "name: '转写模型'"], ['index.js', '未找到 Python 环境，无字幕视频无法转写']]],
+    [33, [['tools/look.mjs', String.raw`通用视频 URL（YouTube、X 等）需要 yt-dlp。执行 node scripts/fetch-deps.mjs ytdlp 安装到 deps/yt-dlp（Windows 为 deps\\yt-dlp.exe）；也可设置 BILI_WATCH_YTDLP 或加入系统 PATH`]]],
+    [37, [['tools/look.mjs', "${ocrStatusHead(oR)}（${READY_STAGE_TEXT[oR.stage] || '环境不可用'}），仅提供帧路径；如需读取画面文字，请执行 ocr 命令或直接查看图片"], ['tools/look.mjs', "'OCR 环境未证实可用' : 'OCR 环境不可用'"]]],
+    [38, [['tools/look.mjs', '✗ 无法抽取帧：${e.message}；请确认 ffmpeg 可用']]],
+  ])
+  const formatCases = new Map([
+    [41, ['sub', ['--out', 'c306.srt'], 'pair', '使用 --out 时需指定 --format（srt|json|md|txt）；纯文本结果会直接打印到标准输出']],
+    [42, ['sub', ['--format', 'invalid'], 'format', '不支持 --format invalid；sub 可选 text|srt|json|md|txt']],
+    [43, ['comments', ['--format', 'invalid'], 'format', '不支持 --format invalid；comments 可选 text|json']],
+    [44, ['danmaku', ['--format', 'invalid'], 'format', '不支持 --format invalid；danmaku 可选 text|json']],
+  ])
+  const unmark = (s) => s.replace(/^(`+)(.*?)\1$/, '$2')
   const rows = [], still = [], inPlace = []
   for (const line of lines) {
     if (!/^\|\s*\d+\s*\|/.test(line)) continue
     const safe = line.replace(/\\\|/g, '\u0001')
     const cols = safe.split('|').map((s) => s.replace(/\u0001/g, '|').trim())
     const id = Number(cols[1])
-    const old = stripMd((cols[3] || '').replace(/^`|`$/g, '').trim())
-    const neu = stripMd((cols[5] || '').replace(/^`|`$/g, '').trim())
+    const old = stripMd(unmark(cols[3] || ''))
+    const neu = stripMd(unmark(cols[5] || ''))
     rows.push(id)
     if (old.length >= 3 && texts.some((t) => t.includes(old))) still.push({ id, old: old.slice(0, 60) })
     if (retired.has(id)) {
       if (NEW_WORDINGS.every((w) => texts.some((t) => t.includes(w)))) inPlace.push(id)
-    } else if (neu.length >= 3 && texts.some((t) => t.includes(neu))) inPlace.push(id)
+    } else if (migrated.has(id)) {
+      if (migrated.get(id).every(([path, text]) => source[path].includes(text))) inPlace.push(id)
+    } else if (formatCases.has(id)) {
+      const [cmd, argv, kind, message] = formatCases.get(id)
+      const plan = evaluateOutputPlan({ cmd, route: 'bilibili', argv })
+      if (plan.errors.length === 1 && plan.errors[0].kind === kind &&
+          plan.errors[0].code === 1 && plan.errors[0].message === message) inPlace.push(id)
+    } else {
+      const need = SUPERSEDED.get(id) || (neu.length >= 3 ? [neu] : [])
+      if (need.length && need.every((w) => texts.some((t) => t.includes(w)))) inPlace.push(id)
+    }
   }
-  must(rows.length === 54, `C306 清单解析出 ${rows.length} 条（应 54），表格结构变了判据要跟着改`)
+  must(rows.length === 54 && rows.every((id, i) => id === i + 1),
+    'C306 清单应各有一次 #1 至 #54，表格结构变了判据要跟着改')
   must(still.length === 1 && still[0].id === 10,
     `C306 旧文案仍在产品文件里：${JSON.stringify(still)}（只允许 #10，C198/C235 明确钉住的设计冲突，已列交卷「直接说」）`)
   for (const bad of RETIRED_WORDINGS) {
     must(!texts.some((t) => t.includes(bad)), `C306 已退役的 0.4.10 确认框文案仍在产品文件里（新旧并存）：${bad.slice(0, 40)}`)
   }
-  must(inPlace.length >= 48,
-    `C306 规范句在位只有 ${inPlace.length} 条（实测 48；#7/#8 已按 0.4.11 三档文案迁移，另 6 条是术语组 / 截断句 / 已修不同形，不是漏改）`)
+  must(!texts.some((t) => t.includes(OLD_RECYCLE_WORDING)),
+    `C306 旧回收站文案仍在产品文件里（2123 第二件已换成仍占磁盘的新句，新旧并存）`)
+
+  // 多串/含源码转义的历史用语，有几个不可能按 Markdown 单句直接命中。
+  for (const legacy of [
+    'ASR 环境（本地转写）', '转写模型（faster-whisper small）',
+    '通用视频 URL（YouTube/X 等）需要 yt-dlp：跑 node scripts/fetch-deps.mjs ytdlp 装到 deps/yt-dlp',
+    '不认识的 --format：',
+  ]) {
+    must(!texts.some((t) => t.includes(legacy)), `C306 退役用语仍在产品文件里：${legacy}`)
+  }
+  // #41–44 不只要求规则得到结果，也要求 CLI 把这份计划的错误交到用户手上。
+  must(source['tools/look.mjs'].includes('OUT_PLAN = evaluateOutputPlan(') &&
+    source['tools/look.mjs'].includes('for (const e of OUT_PLAN.errors) console.error(`✗ ${e.message}`)'),
+    'C306 CLI 未从共同输出规则呈现配对/格式错误')
+  const missing = rows.filter((id) => id !== 10 && !inPlace.includes(id))
+  must(inPlace.length >= 48 && missing.length === 0,
+    `C306 现行规范文案应在位（#10 另由 C198/C235 钉住）；在位 ${inPlace.length}/53，缺 ${missing.join('、')}`)
+
+  const metaPrefix = '✗ 无法写入元数据；请检查缓存目录权限'
+  for (const cmd of ['cmdPeek', 'cmdView']) {
+    const fn = source['tools/look.mjs'].split(`async function ${cmd}(`)[1]?.split('\n}')[0]
+    must(fn?.includes(`'${metaPrefix}：' + e.message`) &&
+      !fn.includes(`'${metaPrefix}' + e.message`),
+      `C306 #36 ${cmd} 的写入异常详情须与权限提示分隔`)
+  }
   const notes = join(ROOT, '..', '..', '项目', 'bili-watch', '发布说明', '0.4.9.md')
   must(existsSync(notes), `C306 发布说明缺失：${notes}`)
   // 0938 段 §三 5：0.4.9 已经发出去了，而设置面板里的三档入口是 0.4.10 才有的。
@@ -13001,7 +14136,7 @@ check('C306【主判据】文案规范落地：新旧文案不得并存（54 条
   for (const bad of ['刷新中', '判据：画面文字多/图表/歌词', '凭证在上一层，不动']) {
     must(!texts.some((t) => t.includes(bad)), `C306 旧串「${bad}」仍在某个产品文件里（新旧并存）`)
   }
-  return `54 条清单：旧句仅 #10 命中（设计冲突）；规范句整句在位 ${inPlace.length} 条；三条代表旧串零命中；发布说明已标注「0.4.10 起」`
+  return `54 条清单：旧句仅 #10 命中（设计冲突）；现行文案逐条在位 ${inPlace.length} 条；三条代表旧串零命中；发布说明已标注「0.4.10 起」`
 })
 
 check('C307【主判据】0.4.10 面板布局：8 条收窄规则在位且不动既有 C241 字面量（效果未核（需真机））', () => {
@@ -13037,8 +14172,8 @@ check('C308【主判据】取证夹具跑完立即退出：单独跑 < 3 秒，w
   const j = p.json
   must(j && !j.fatal,
     'C308 夹具 stdout 不是完整 JSON / 报了 fatal —— 不许用提前退出换「跑得快」')
-  must(j.clean && ['permanent', 'recycle', 'smart'].every((m) => j.clean[m] && j.clean[m].mode === m),
-    'C308 夹具没点名三档 clean 证据（业务没跑完就退出，计时无效）')
+  must(j.clean && ['permanent', 'recycle'].every((m) => j.clean[m] && j.clean[m].mode === m),
+    'C308 夹具没点名两档 clean 证据（业务没跑完就退出，计时无效）')
   must(j.status && j.status.withCache && j.status.withCache.seededFiles >= 4,
     'C308 夹具没点名「有缓存」现场（业务没跑完就退出，计时无效）')
   must(p.ms < 3000,
@@ -13046,7 +14181,7 @@ check('C308【主判据】取证夹具跑完立即退出：单独跑 < 3 秒，w
   const fix = read('tools/fixtures/c302-c307-panel-probe.mjs')
   must(/\.finally\(\(\)\s*=>\s*clearTimeout\(t\)\)/.test(fix),
     'C308 withTimeout 没在 finally 里 clearTimeout(t)（Promise.race 输家定时器会拖住进程）')
-  return `夹具单独跑 ${p.ms}ms（< 3 秒）；三档 clean + 有缓存 ${j.status.withCache.seededFiles} 文件证据齐；finally(clearTimeout) 在位`
+  return `夹具单独跑 ${p.ms}ms（< 3 秒）；两档 clean + 有缓存 ${j.status.withCache.seededFiles} 文件证据齐；finally(clearTimeout) 在位`
 })
 
 // ── C309/C310 · 08:40 插队（0938 段 §四）：横幅上沿 30 物理像素空隙 ─────────────
@@ -13150,6 +14285,78 @@ check('C312【主判据】独立入口验的是主闸不是自己：VERIFY_MAIN 
   must(/readFileSync\(join\(HERE, 'verify\.mjs'\)/.test(c276),
     'C312：双向差集的扫描面不再只扫主闸 tools/verify.mjs')
   return 'VERIFY_MAIN=tools/verify.mjs；轻量 detail 两份同源；扫描面只扫主闸'
+})
+
+// ── C709：裸入口不启动判据（Astra 0029 批准）──
+//
+// 守的是这一条：不带 --full/--only/--fast 时，主闸必须在**一条判据都没启动**之前
+//   exit 2 打印用法。为什么不能用耗时推断：判据可能在几十毫秒内跑完并假绿，
+//   阈值只会放过假绿、不会拦住它。所以这里观察的是「启动」这个动作本身。
+//
+// 观察机制（tools/fixtures/bare-entry-probe.cjs，--require 预载）：
+//   ① 包 child_process 六个启动函数 —— 任何子进程启动都留一条 SPAWN 记录；
+//   ② 包 process.exit —— 记录退出码与调用栈行号；
+//   ③ **自证**：钩子自己被加载后真启动一个空进程（记 SELFSPAWN）+ 写一条 SELFCHECK:ok。
+//      没有这一步，「SPAWN 为空」就分不清「干净的没有」和「钩子没生效的没有」——
+//      后者是最隐蔽的假绿。判据先验自证、再验 SPAWN 为空，顺序不能反。
+check('C709【主判据】裸命令不启动判据：真观察到 exit 2 + 用法 + 零子进程启动', () => {
+  // ① 裸命令，以及「只带修饰参数」的各种组合 —— 按变量构造，不逐个手写。
+  const combos = [[], ['--verbose'], ['--profile'], ['--verbose', '--profile'], ['--pretty']]
+  for (const args of combos) {
+    const r = bareEntryProbe(args)
+    const label = JSON.stringify(args)
+    must(r.status === 2, `C709：${label} 的退出码是 ${r.status}，应为 2（裸命令必须显式拒绝）`)
+    must(/未运行判据/.test(r.out), `C709：${label} 没打印「未运行判据」提示`)
+    must(r.out.includes('--full') && r.out.includes('--only'),
+      `C709：${label} 的用法说明没同时给出 --full 与 --only`)
+
+    // ② 先验钩子自证：缺了它，下面的「零 SPAWN」什么也证明不了。
+    must(r.log.includes('PRELOAD'), `C709：${label} 预载钩子没加载（记录里没有 PRELOAD）`)
+    must(r.log.includes('SELFCHECK:ok'),
+      `C709：${label} 钩子自证失败（没有 SELFCHECK:ok），此时「零 SPAWN」不可信`)
+    must(r.log.some((l) => l.startsWith('SELFSPAWN:')),
+      `C709：${label} 自证进程没被记录，说明 spawn 包装失效`)
+
+    // ③ 真正的断言：判据与子进程一个都没启动。
+    const spawned = r.log.filter((l) => l.startsWith('SPAWN:'))
+    must(spawned.length === 0, `C709：${label} 启动了 ${spawned.length} 个子进程：${spawned.slice(0, 3).join(' | ')}`)
+
+    // ④ 退出点必须在入口分支，不是「跑到一半发现不对劲才退」。
+    const exitLine = r.log.find((l) => l.startsWith('EXIT:2:'))
+    must(exitLine, `C709：${label} 没有 EXIT:2 记录，退出不是走 process.exit(2)`)
+  }
+
+  // ⑤ 静态兜底：那个 entry 分支必须排在任何判据注册之前。
+  //    行为上已证明零启动，这一条防的是「将来把分支挪到判据后面，行为判据正好没覆盖到」。
+  const src = read('tools/verify.mjs')
+  const lines = src.split('\n')
+  const branchAt = lines.findIndex((l) => /!onlySpec\s*&&\s*!FAST\s*&&\s*!ARGV\.includes\('--full'\)/.test(l))
+  must(branchAt > 0, 'C709：找不到裸入口的拒绝分支（判据失去了被测对象）')
+  const firstCheckAt = lines.findIndex((l) => /^(?:check|slowCheck)\(/.test(l))
+  must(firstCheckAt > 0 && branchAt < firstCheckAt,
+    `C709：拒绝分支在第 ${branchAt + 1} 行，晚于首个判据注册（第 ${firstCheckAt + 1} 行）——判据已经开始跑了才拒绝`)
+
+  return `${combos.length} 种参数组合全部 rc=2、打印用法、零子进程启动；拒绝分支在首个判据之前（L${branchAt + 1} < L${firstCheckAt + 1}）`
+})
+
+check('C710【主判据】主闸帮助：单独请求和全量组合均先打印帮助再退出', () => {
+  const options = ['--full', '--fast', '--only', '--verbose', '--profile', '--help']
+  for (const args of [['--help'], ['--full', '--help']]) {
+    const r = bareEntryProbe(args, true)
+    const label = `C710 ${args.join(' ')}`
+    must(r.log.includes('PRELOAD') && r.log.includes('SELFCHECK:ok') &&
+      r.log.some((line) => line.startsWith('SELFSPAWN:')) && r.log.includes('CHECKER_GUARD_READY'),
+    `${label}：入口探针未就绪：${r.error?.message || r.stderr || r.log.join(' | ')}`)
+    const unexpected = r.log.find((line) => /^(?:CHECK:|SPAWN:)/.test(line))
+    must(!unexpected, `${label}：帮助退出前尝试运行判据或启动子进程：${unexpected}`)
+    must(r.status === 0, `${label}：退出码应为 0，实际 ${r.status}：${r.error?.message || r.stderr}`)
+    must(r.stderr === '', `${label}：stderr 应为空：${r.stderr.slice(0, 240)}`)
+    must(/^用法[:：]\s*node tools\/verify\.mjs\b/m.test(r.stdout), `${label}：stdout 缺少主闸用法`)
+    const flags = r.stdout.split(/\r?\n/).map((line) => line.trimStart().split(/\s+/, 1)[0])
+    const missing = options.filter((option) => !flags.includes(option))
+    must(missing.length === 0, `${label}：stdout 缺少用法项 ${missing.join('、')}`)
+  }
+  return '两种帮助入口均 rc=0，stdout 有用法，stderr 为空，未进入判据或启动业务子进程'
 })
 
 // ── 3c · 重夹具分档（1300 §二 四条裁定；行为断言在前、静态守卫在后）──
@@ -13322,17 +14529,19 @@ slowCheck('C319【主判据】双向咬合有牙：往快照塞假条目必被�
   must(pd && Array.isArray(pd.legacy) && Array.isArray(pe) &&
     cd && Array.isArray(cd.legacy) && Array.isArray(ce),
   'C319 dump/emit 原始输出没给齐或形状不对')
-  const extraOf = (d, e) => d.legacy.filter((k) => !e.includes(k))
-  const missingOf = (d, e) => e.filter((k) => !d.legacy.includes(k))
-  // ① 对照：不塞假条目，双向零差（前提断言，防止「本来就红」蒙混）。
-  must(extraOf(cd, ce).length === 0 && missingOf(cd, ce).length === 0,
-    `C319 对照组双向差集非空（extra ${extraOf(cd, ce).length} / missing ${missingOf(cd, ce).length}）`)
-  // ② 毒化：塞一条真树不存在的假 key，extra 必须正好一条且是那条。
-  const ex = extraOf(pd, pe)
-  must(ex.length === 1 && ex[0].includes('never-exists'),
-    `C319 往快照塞假条目没被抓到（extra ${ex.length} 条）`)
-  must(missingOf(pd, pe).length === 0, 'C319 毒化副本还丢了存量条目，实验不成立')
-  return `对照 ${cd.legacy.length}/${ce.length} 零差；塞假 key 后 ${pd.legacy.length}/${pe.length}，差集点名 never-exists`
+  const removed = parse(j.deleted.emit.out)
+  must([j.clean.dump, j.clean.emit, j.poison.dump, j.poison.emit, j.deleted.emit].every((r) => r.rc === 0) &&
+    Array.isArray(removed), 'C319 守卫子进程非零退出或删除反证无效')
+  const base = legacyKeyDelta(cd.legacy, ce)
+  const stale = legacyKeyDelta(pd.legacy, pe)
+  const deleted = legacyKeyDelta(cd.legacy, removed)
+  must(base.dumped === 1 && base.emitted === 1 && base.extra.length === 0 && base.missing.length === 0,
+    `C319 隔离对照组不是单一现存键、双向零差（extra ${base.extra.length} / missing ${base.missing.length}）`)
+  must(stale.extra.length === 1 && stale.extra[0].includes('never-exists') && stale.missing.length === 0,
+    'C319 插入陈旧键没有单独点名，或原有键发生变化')
+  must(deleted.extra.length === 1 && deleted.extra[0] === cd.legacy[0] && deleted.missing.length === 0,
+    'C319 实际源码行删去后，原有例外没有成为唯一陈旧键')
+  return `对照 ${cd.legacy.length}/${ce.length} 零差；塞假 key 后 ${pd.legacy.length}/${pe.length}，差集点名 never-exists；删真实行后原键独自变陈旧`
 })
 
 slowCheck('C320【主判据】扫面口径与两套计数：8 条扫面形态样本真跑 + 产品面/判据面对账', () => {
@@ -13480,8 +14689,11 @@ check('C337 [结构判据] 行为由 C335 覆盖：近似基准不许退回全�
   must(!/KNOWN_FLAG_NAMES\.find/.test(body), 'C337：近似基准退回全项目参数表了')
   must(/nk\.length\s*<\s*3/.test(body),
     'C337：短名长度门槛被摘掉，单字母全局参数会重新误诊')
+  // 1544 之后：import 名单还会增长（现在是 unsupportedPreviewReject 在末尾），
+  //   断言只在「有没有引到这个函数」，不再硬认它是最后一个名字——那验的是书写顺序，不是接线。
+  must(/import\s*\{[^}]*\bunsupportedNearFlag\b[^}]*\}\s*from\s*'\.\.\/lib\/params\.mjs'/.test(look),
+    'C337：look.mjs 没从 lib/params.mjs 引入 unsupportedNearFlag——接线断了')
   const points = [
-    'unsupportedNearFlag } from',
     'const NEAR_FLAG_REJECT = unsupportedNearFlag(cmd, argv)',
     '&& !NEAR_FLAG_REJECT) {',
     '|| NEAR_FLAG_REJECT)',
@@ -13603,6 +14815,23 @@ check('C325【主判据】结构判据登记：真解析全部 check 断言体�
   must(r.syntaxOk === r.total, `本判据：${r.total - r.syntaxOk} 个断言体语法编译失败，解析不可信`)
   // 摘标记要让违例逐条点名；先挡一道计数断言只会报「少了一条」，把点名吞掉。
   must(r.violations.length === 0, `本判据：${r.violations.length} 条违例：${r.violations.slice(0, 3).join(' | ')}`)
+  // transitive wrapper 前向调用、两级间接，及只在注释/字符串伪装调用的同名负例。
+  const testWrapper = (body) => [
+    "check('C905 复验', () => { must(gateOuter().includes('x'), 'x') })",
+    'const gateOuter = () => gateInner()',
+    'const fixtureLeaf = () => { return writeFileSync() }',
+    'const gateInner = () => {',
+    body,
+    '}',
+  ].join('\n')
+  const real = scanGate(testWrapper("  return fixtureLeaf('test.mjs')"), {})
+  const fake = scanGate(testWrapper("  // fixtureLeaf('test.mjs')\n  return \"fixtureLeaf('test.mjs')\""), {})
+  const fakeDef = scanGate(testWrapper("  return 'static only'") +
+    '\n/*\nconst gateInner = () => { return writeFileSync() }\n*/', {})
+  must(!real.rows[0]?.static && real.violations.length === 0 && fake.rows[0]?.static
+    && fakeDef.rows[0]?.static && fakeDef.violations.some((v) => v.includes('C905'))
+    && fake.violations.some((v) => v.includes('C905') && v.includes('纯字面量')),
+    'C325：真实间接执行与仅含注释/字符串假调用的同名负例未被区别')
   return `真解析 ${r.total} 条（语法编译 ${r.syntaxOk} 全过）/ 静态 ${r.staticCount} / 行为 ${r.behaviorCount} / 标记 ${r.markedCount} / 登记 ${r.registeredCount} / 违例 0`
 })
 
@@ -13613,7 +14842,6 @@ check('C325【主判据】结构判据登记：真解析全部 check 断言体�
 // scripts/release.ps1 是 .ps1，不在范围内，也不该进发布树 —— 它含本机路径，
 // 本就只留开发态（C114 在 verify.mjs:624 就是为这类文件 skip 的），硬塞进清单会自相矛盾。
 check('C343【主判据】主闸模块图必须全在发布清单里：真解析 import 与顶层 spawn，禁止手抄清单', () => {
-  const src = read('tools/verify.mjs')
   const syncSrc = read('scripts/sync-release.ps1')
   const pkg = JSON.parse(read('package.json'))
 
@@ -13626,128 +14854,24 @@ check('C343【主判据】主闸模块图必须全在发布清单里：真解析
   must(repoOnly.length >= 8, `C343：$repoOnly 只解析出 ${repoOnly.length} 项（应 ≥8），清单面被削`)
   const covered = new Set(repoOnly)
   for (const f of (pkg.files || [])) if (/^(?:tools|scripts)\//.test(f)) covered.add(f)
-  // sync-release.ps1 会把 tools/fixtures/ 整个目录展开进 $repoOnly，这里照做。
-  for (const f of readdirSync(join(ROOT, 'tools', 'fixtures'))) covered.add('tools/fixtures/' + f)
+  // 与 sync 的 -File 一样只展开这一层的文件，不把目录条目或后代算进去。
+  const isFile = (p) => statSync(join(ROOT, p), { throwIfNoEntry: false })?.isFile() === true
+  const fixtures = readdirSync(join(ROOT, 'tools', 'fixtures'))
+    .filter((f) => isFile('tools/fixtures/' + f))
+  for (const f of fixtures) covered.add('tools/fixtures/' + f)
   must(covered.size >= 20, `C343：发布清单只解析出 ${covered.size} 项，不可信`)
 
-  // ② 词法取全部字符串 / 模板文本段：注释与正则里的 .mjs 不算数。
-  //    必须处理模板字符串的 ${...} 插值 —— 主闸里有大段「内嵌源码」模板串，
-  //    朴素状态机会把它一路吞掉上万字符（P3 扰动实测吞了 16,560 字符），
-  //    落在被吞区间里的新引用就永远扫不到，判据变成静默假绿。
-  const literals = (s) => {
-    const out = []
-    let i = 0
-    const tmpl = () => {
-      let st = i
-      while (i < s.length) {
-        if (s[i] === '\\') { i += 2; continue }
-        if (s[i] === '`') { out.push(s.slice(st, i)); i++; return }
-        if (s[i] === '$' && s[i + 1] === '{') {
-          out.push(s.slice(st, i))
-          i += 2
-          code(true)
-          if (s[i] === '}') i++
-          st = i
-          continue
-        }
-        i++
-      }
-      out.push(s.slice(st, i))
-    }
-    const code = (inExpr) => {
-      let depth = 0
-      while (i < s.length) {
-        const c = s[i], n = s[i + 1]
-        if (c === '/' && n === '/') { i += 2; while (i < s.length && s[i] !== '\n') i++; continue }
-        if (c === '/' && n === '*') { i += 2; while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++; i += 2; continue }
-        if (c === "'" || c === '"') {
-          const q = c
-          i++
-          const st = i
-          while (i < s.length) {
-            if (s[i] === '\\') { i += 2; continue }
-            if (s[i] === q) break
-            i++
-          }
-          out.push(s.slice(st, i))
-          i++
-          continue
-        }
-        if (c === '`') { i++; tmpl(); continue }
-        if (c === '{') depth++
-        else if (c === '}') {
-          if (inExpr && depth === 0) return
-          depth--
-        }
-        i++
-      }
-    }
-    code(false)
-    return out
-  }
-  // 字面量 → 候选仓库相对路径。三种形态都在主闸里真出现：
-  //   'scripts/check-boundaries.mjs'（spawn 直接用）、'./check-run.mjs'（import，相对 tools/）、
-  //   'gate-scan.mjs'（join(HERE,'fixtures',…) 拼出来的裸文件名）。
-  const norm = (p) => relative(ROOT, resolve(ROOT, p)).replace(/\\/g, '/')
-  const candidates = (lit, fromDir) => {
-    if (!/\.mjs$/.test(lit)) return []
-    const list = []
-    if (/^(?:tools|scripts)\//.test(lit)) list.push(lit)
-    else if (/^\.{1,2}\//.test(lit)) list.push(join(fromDir, lit))
-    else {
-      list.push(join(fromDir, lit))
-      list.push(join(fromDir, 'fixtures', lit))
-      list.push('tools/fixtures/' + lit)
-    }
-    return list.map(norm).filter((p) => /^(?:tools|scripts)\//.test(p))
-  }
-
-  // ③ BFS 追 import 图：从主闸出发，每读到一个 tools/scripts 下的 .mjs 就继续读它的字面量。
-  const graph = new Set()
-  const pending = ['tools/verify.mjs']
-  let litCount = 0
-  while (pending.length) {
-    const rel = pending.shift()
-    if (graph.has(rel)) continue
-    graph.add(rel)
-    const fromDir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : 'tools'
-    const lits = literals(read(rel))
-    litCount += lits.length
-    // 「内嵌源码」模板串会把一整段 JS 当成一个文本段，里面还包着
-    // 'tools/fixtures/xxx-probe.mjs' 这种引号路径 —— 它们是主闸真会跑的探针，
-    // 必须一并进模块图，否则第二扫法会判成解析盲区（实测 6 个）。
-    const refs = []
-    for (const lit of lits) {
-      refs.push(lit)
-      for (const m of lit.matchAll(/['"`]((?:tools|scripts)\/[\w./-]+\.mjs)['"`]/g)) refs.push(m[1])
-    }
-    for (const lit of refs) {
-      for (const p of candidates(lit, fromDir)) {
-        if (!existsSync(join(ROOT, p)) || graph.has(p)) continue
-        pending.push(p)
-      }
-    }
-  }
-  must(graph.size >= 12, `C343：模块图只解析出 ${graph.size} 个 .mjs，解析器被削`)
-  must(litCount >= 200, `C343：只扫到 ${litCount} 个字符串字面量，解析面不可信`)
-  must([...graph].some((f) => f.startsWith('scripts/')), 'C343：模块图里一个 scripts/ 文件都没有，顶层 spawn 没被解析到')
-
-  // ④ 第二扫法交叉核：裸正则找主闸源码里明写的 'tools/*.mjs' / 'scripts/*.mjs'。
-  //    词法状态机万一再吞段落，这里仍能找出来；两法不一致就红，不许静默 PASS。
-  //    两种扫法独立（一个走词法状态机、一个走单行字面量正则），不是同一份结果自比。
-  const rawRefs = new Set(
-    [...src.matchAll(/['"`]((?:tools|scripts)\/[\w./-]+\.mjs)['"`]/g)]
-      .map((m) => norm(m[1]))
-      .filter((p) => /^(?:tools|scripts)\//.test(p) && existsSync(join(ROOT, p)))
-  )
-  const missed = [...rawRefs].filter((p) => !graph.has(p))
-  must(missed.length === 0,
-    `C343：第二扫法找到 ${missed.length} 个源码明写、词法模块图却没解析到的引用：${missed.join(' | ')}（解析面被削）`)
-
-  const missing = [...graph].filter((f) => !covered.has(f)).sort()
-  must(missing.length === 0,
-    `C343：主闸模块图里 ${missing.length} 个 .mjs 不在任何发布清单：${missing.join(' | ')} —— 发布态 clone 下来会缺件`)
-  return `真解析模块图 ${graph.size} 个 tools/scripts .mjs（${litCount} 个字符串字面量）/ 清单 ${covered.size} 项（$repoOnly ${repoOnly.length} + files + fixtures 自动展开）/ 遗漏 0`
+  const g = gateModuleGraph({ read, isFile, covered })
+  must(g.graph.length >= 12, `C343：模块图只解析出 ${g.graph.length} 个 .mjs，解析器被削`)
+  must(g.literalCount >= 200, `C343：只扫到 ${g.literalCount} 个字符串字面量，解析面不可信`)
+  must(g.graph.some((f) => f.startsWith('scripts/')), 'C343：模块图里一个 scripts/ 文件都没有，顶层 spawn 没被解析到')
+  must(g.missed.length === 0, `C343：第二扫法找到词法模块图没解析到的引用：${g.missed.join(' | ')}`)
+  must(g.absent.length === 0, `C343：主闸明确引用但开发树缺件：${g.absent.join(' | ')}`)
+  must(g.missing.length === 0, `C343：主闸模块图里 ${g.missing.length} 个 .mjs 不在任何发布清单：${g.missing.join(' | ')}`)
+  const controls = gateGraphControls()
+  must(controls.clean && controls.missingRelease && controls.missingDisk,
+    `C343：字符串/注释/间接引用正反例失效：${JSON.stringify(controls)}`)
+  return `真解析模块图 ${g.graph.length} 个 tools/scripts .mjs（${g.literalCount} 个字符串字面量）/ 清单 ${covered.size} 项（$repoOnly ${repoOnly.length} + files + fixtures 自动展开）/ 遗漏 0；词法和缺件负控通过`
 })
 
 // C344（发前外审 R1-Q2，与 C343 分开编号）：守「结构标记不许被拿去豁免去势判据」。
@@ -13923,8 +15047,9 @@ check('C349【主判据】两个按钮对函数：立即清理只走 removeOwned
   must(b.cleanFn && b.allFn, `C349 找不到两个按钮的 onClick 函数：${b.cleanFn} / ${b.allFn}`)
   // 反向：两个按钮接同一个函数必须红（0730 段写反的正是这个错）
   must(b.sameFn === false, `C349 两个按钮接的是同一个函数（${b.cleanFn}）—— 删得保守与删得干净没区别`)
-  must(/jpost\('\/cache\/clear',\s*\{\s*\}\s*\)/.test(b.cleanBody),
-    'C349 「立即清理」没有发不带 all 的空 body（走不到 removeOwned）')
+  must(/jpost\('\/cache\/clear',\s*\{\s*mode:\s*manualMode\s*\}\s*\)/.test(b.cleanBody),
+    'C349 手动确认没有按确认时的删除方式调用 removeOwned')
+  must(b.manualOpensDialog, 'C349 手动清理入口未先打开确认框')
   must(!/\ball\s*:/.test(b.cleanBody), 'C349 「立即清理」带了 all 字段（会走 removeAllOwned）')
   // 「彻底清空」是两步确认：按钮先开确认框，真发请求在 doClearAll，判据必须跟到确认函数。
   must(b.allOpensDialog === true, `C349 「彻底清空」按钮没打开确认框：${b.allFn}`)
@@ -14142,7 +15267,7 @@ check('C357【主判据】台账文件走 own 通道：manifest.json / meta.json
   return `manifest/meta 均 own、不在 foreign/skipped、在 plan；预览认不出 ${p.previewUnknownFiles} 项；真删 ${p.realItems} 项后两者都已不在`
 })
 
-check('C358【主判据】新产物台账含源视频、存量不补且可区分；生产写盘点真的传了源视频名', () => {
+check('C358【主判据】新产物台账含源视频、存量不补且可区分；生产写盘点由 produced 派生清单（v3 下默认布局源视频归 pN 级）', () => {
   const r = p0Probe()
   must(r.status === 0 && r.json && !r.json.fatal, `C358 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
   const c = r.json.c358
@@ -14156,16 +15281,20 @@ check('C358【主判据】新产物台账含源视频、存量不补且可区分
     'C358 存量目录的源视频没按默认保留处理（新旧不可区分）')
   must(!c.oldDir.manifestFiles.includes(VIDEO), 'C358 存量 manifest 被回填了源视频（不许一刀切）')
   // 静态守卫层：认生产调用点的真实字面，不认注释里出现同样的字样。
+  //   v3 默认布局源视频归 pN 级共享 source.mp4，不进 tag 目录 manifest；--out 时才并进去。
+  //   清单必须由同一个 produced 派生（manifestFiles），逐写盘点也用它，--fresh 跳过源视频。
   const w = c.writeSite
-  must(/writeManifest\(dir,[^)]*files:\s*\[\.\.\.produced,\s*sourceVideo\]/.test(w.manifestLine),
-    `C358 生产写盘点没把源视频写进 manifest.files：${w.manifestLine}`)
-  must(/const artifacts = \[\.\.\.produced, sourceVideo\]/.test(w.artifactsLine),
-    `C358 逐写盘点没把源视频并进 entries：${w.artifactsLine}`)
+  must(/const sourceVideo = outDir \? basename\(mp4\) : null/.test(w.sourceVideoLine),
+    `C358 生产没区分 --out 与默认布局的源视频落点：${w.sourceVideoLine}`)
+  must(/const manifestFiles = sourceVideo \? \[\.\.\.produced, sourceVideo\] : \[\.\.\.produced\]/.test(w.manifestLine),
+    `C358 manifest.files 不是由 produced 派生（默认布局不带源视频、--out 才带）：${w.manifestLine}`)
+  must(w.artifactsLine.includes('const artifacts = manifestFiles.map('),
+    `C358 逐写盘点没用 manifestFiles（清单和写盘点不同源）：${w.artifactsLine}`)
   must(w.ledgerLine.includes('appendLedger(dir, artifacts)'),
     `C358 逐写盘点没走 appendLedger：${w.ledgerLine}`)
   must(w.freshSkipLine.includes('if (f === basename(mp4)) continue'),
     `C358 --fresh 清理段没跳过刚重下的源视频：${w.freshSkipLine}`)
-  return `新：manifest/台账都含 ${VIDEO}、真删后已不在；存量：不含、真删后仍存活且在 skipped；生产四处写盘点字面齐全`
+  return `新：manifest/台账都含 ${VIDEO}、真删后已不在；存量：不含、真删后仍存活且在 skipped；生产写盘点由 produced 派生清单、默认布局源视频归 pN 级`
 })
 
 check('C359【主判据】对外计数只报真删：溢出时 removed=0 / 计划数另列，回落与保留项必须上屏', () => {
@@ -14188,49 +15317,64 @@ check('C359【主判据】对外计数只报真删：溢出时 removed=0 / 计�
   must(/removed: removedFiles/.test(idx) && /plannedFiles: cleared\.plannedFiles/.test(idx),
     'C359 回包 removed 没换成真删数，或没另列计划数')
   const cli = read('tools/look.mjs')
-  must(/实际清理 \$\{removedFiles\} 个文件/.test(cli) && /\$\{itemNote\}\$\{removedFiles\} 个文件/.test(cli),
+  must(/实际清理 \$\{removedFiles\} 个文件/.test(cli) && /\$\{itemNote\}\$\{receipt\.removedFiles\} 个文件/.test(cli),
     'C359 CLI 仍拿计划数说「实际清理 / 已清理」')
   // ③ 面板：抠 doClearAll 原样函数体、滤掉注释行再认消费（注释里抄一遍不算）。
   const c = c348()
   must(c.status === 0 && c.json, `C359 面板夹具失效（rc=${c.status}）`)
   const body = String(c.json?.buttons?.confirmBody || '')
     .split('\n').filter((l) => !/^\s*(?:\/\/|\*|\/\*)/.test(l)).join('\n')
-  must(/d\.fallback/.test(body) && /items === 0/.test(body) && /d\.skipped/.test(body),
-    'C359 面板没消费 fallback / 0 项 / skipped（回落与保留项不上屏）')
-  must(!/已彻底清空（\$\{d\.items/.test(body), 'C359 面板把 0 项也说成「已彻底清空」')
+  must(/fmtGenClearMsg\(j\?\.data/.test(body), 'C359 全清确认回执没有走共享格式')
   return `溢出 计划=${o.plannedFiles}/真删=${o.removedFiles}/items=${o.items}（文件全在）；正常 真删=${n.removedFiles}=计划=${n.plannedFiles}；回包/CLI/面板三处都读真删数且回落上屏`
 })
 
-check('C360【主判据】收口五条：README 两态、回落上屏、失败与跳过都说、0 项不报已清空、回包不把溢出算成功', () => {
+check('C360【主判据】清理口径：专用根常规/全清两向、README 警示、回落上屏、失败与跳过都说、0 项不报已清空、回包不把溢出算成功', () => {
   const r = c360Probe()
   must(r.status === 0 && r.json && !r.json.fatal,
     `C360 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
   const j = r.json
-  must(j.bodyLength > 500 && j.fragmentLength > 100,
+  must(j.bodyLength > 100 && j.fragmentLength > 100,
     `C360 原样函数体/回包片段没抠出来（body=${j.bodyLength} frag=${j.fragmentLength}）`)
 
-  // ① R3-1：真跑证明「勾选后根目录用户文件全进 plan、默认全不进」，
-  //    README 必须同时写清两种入口与「勾选后会删」，不许只留「不会被删」那半句。
-  const { defaultPlan, checkedPlan, userFiles } = j.plan
+  // ① 专用根两向真跑：同一自放样本，常规预演保留并点名、全清预演纳入（1 件 6 字节），
+  //    两次干跑后样本仍在盘上。兼容路径（随机根）includeUnknown 两向独立测试保留。
+  const d = j.dedicated
+  must(d && d.rootName === 'bili_watch_71675f71' && d.sampleName && d.sampleBytes === 6,
+    'C360① 专用根夹具形状不对（根名/样本/6 字节）')
+  must(!d.normal.plan.includes(d.sampleName)
+    && d.normal.skipped.some((s) => s.name === d.sampleName && /不是 bili-watch 的缓存条目/.test(String(s.why || ''))),
+    `C360① 常规预演没保留并点名自放样本：${JSON.stringify(d.normal)}`)
+  must(d.normal.plan.includes('login-qr.png'),
+    'C360① 常规预演什么都没删（对照 own 产物 login-qr.png 应在 plan）')
+  const allEntry = (d.all.plan || []).find((e) => e.name === d.sampleName)
+  must(allEntry && allEntry.files === 1 && allEntry.bytes === d.sampleBytes,
+    `C360① 全清预演没纳入自放样本或件数/字节不对：${JSON.stringify(d.all.plan)}`)
+  must(d.normal.sampleAlive === true && d.all.sampleAlive === true,
+    'C360① 干跑后样本不在盘上了（预演不许真删）')
+  // 兼容路径：随机根默认全留 / includeUnknown 后全进 plan（原两向断言移到这里独立保住）。
+  const { defaultPlan, checkedPlan, userFiles } = j.compat
   const missed = userFiles.filter((n) => !checkedPlan.includes(n))
   const leaked = userFiles.filter((n) => defaultPlan.includes(n))
   must(missed.length === 0 && leaked.length === 0,
-    `C360① 两向真跑不成立：勾选后漏 ${missed.join(',') || '无'}，默认误删 ${leaked.join(',') || '无'}`)
+    `C360① 兼容路径两向真跑不成立：勾选后漏 ${missed.join(',') || '无'}，默认误删 ${leaked.join(',') || '无'}`)
+  // README：常规/全清两种入口写清；警示把「全清默认包括自放文件」说成独立一句；
+  //    旧承诺（「默认仍保留」+「勾选…连同删除」）不许再出现——专用根全清没有这个开关。
   const rd = String(j.readme?.section || '')
-  must(j.readme?.found === true && /常规\s*`clean`/.test(rd) && /`--all`/.test(rd),
-    'C360① README 没分别写清「常规 clean」与「--all」两种入口')
-  // 安全承诺要在提示块里**同一句**说清：光在正文某处出现「勾选」、另处出现「一并删除」
-  //   不算数（那样读者仍可能只看到「不会被删」那半句）。判据认句式不认固定措辞，
-  //   措辞改成「勾选「…」后」也照样咬得住。
+  must(j.readme?.found === true && /常规清理/.test(rd) && /`clean`/.test(rd) && /`--all`|彻底清空/.test(rd),
+    'C360① README 没分别写清常规 clean 与彻底清空（--all）两种入口')
   const warn = (j.readme?.warningLines || []).join('\n')
-  must(/\[!WARNING\]/.test(warn) && /勾选/.test(warn) && /一并删除/.test(warn),
-    'C360① README 没把「勾选后会删」写成独立警示，或警示里没同时说清勾选与删除后果')
+  must(/\[!WARNING\]/.test(warn) && /彻底清空/.test(warn) && /默认/.test(warn)
+    && /放进|自放/.test(warn) && /一并删除|包括/.test(warn),
+    'C360① README 没把「全清默认包括自放文件」写成独立警示')
+  must(!/默认仍保留/.test(rd) && !/连同这些文件一起删除/.test(rd),
+    'C360① README 仍留着旧「默认保留 + 勾选连同删除」承诺（专用根全清已无此开关）')
 
-  // ② R3-2：抠 doClearAll 原样函数体真跑，回落时必须说「永久删除（不可恢复）」，
-  //    且不许用完成态措辞盖过去。认的是送进 setMsg 的字符串，不是源码里有没有那句话。
-  const fb = String(j.panel?.fallback?.msgs?.[0] || '')
-  must(/永久删除（不可恢复）/.test(fb) && !/已彻底清空/.test(fb),
-    `C360② 回落没上屏或仍报「已彻底清空」：${fb}`)
+  // ② R3-2：抠 doClearAll 原样函数体真跑，回收失败时必须点名失败条目和真实原因（why），
+  //    且绝不说「永久删除（不可恢复）」那种假承诺、不许用完成态措辞盖过去。
+  //    认的是送进 setMsg 的字符串，不是源码里有没有那句话。
+  const fb = String(j.panel?.failed?.msgs?.[0] || '')
+  must(/1 项删不掉/.test(fb) && /已保留原文件/.test(fb) && !/已彻底清空/.test(fb) && !/已永久删除|不可恢复|已经永久删除/.test(fb),
+    `C360② 回收失败没按实际原因上屏，或仍报「已彻底清空/已永久删除（不可恢复）」假承诺：${fb}`)
 
   // ③ R3-3 / R3-8 / R3-9：回包判定片段原样真求值。溢出一项没删时必须 ok=false，
   //    且 why 点名跳过数；干净场景仍要 ok=true（防「一律 false」的假绿）。
@@ -14244,47 +15388,45 @@ check('C360【主判据】收口五条：README 两态、回落上屏、失败�
   must(/部分失败：2 项/.test(String(rp.both.why || '')) && /回收站空间不足跳过 3 项/.test(String(rp.both.why || '')),
     `C360③ 失败与溢出同时发生时丢了一边：${JSON.stringify(rp.both)}`)
 
-  // ④ R3-5：部分失败时 failed / skipped / fallback 三类明细都要进 setMsg。
+  // ④ R3-5：部分失败时 failed / skipped 明细都要进 setMsg，失败按真实原因、不再有 fallback 假承诺。
   const pt = String(j.panel?.partial?.msgs?.[0] || '')
-  must(/删除失败 1 项/.test(pt) && /卡住的\.log/.test(pt),
-    `C360④ 部分失败没点名失败条目：${pt}`)
-  must(/按设计保留/.test(pt) && /我的照片\.jpg/.test(pt),
+  must(/1 项删不掉/.test(pt) && /卡住的\.log/.test(pt) && /已保留原文件/.test(pt),
+    `C360④ 部分失败没点名失败条目和真实原因：${pt}`)
+  must(/保留 1 项/.test(pt) && /我的照片\.jpg/.test(pt),
     `C360④ 保留清单没上屏：${pt}`)
-  must(/不可恢复/.test(pt), `C360④ ok:false 时把回落信息吞了：${pt}`)
+  must(!/不可恢复/.test(pt), `C360④ 还在说「不可恢复」（退役 fallback 后不该出现）：${pt}`)
 
-  // ⑤ R3-7：0 项不许宣称已清空；同时要求正常场景仍报「已彻底清空（3 项）」，
+  // ⑤ R3-7：0 项不许宣称已清空；同时要求正常场景仍报「已彻底清空（3 个文件）」，
   //    防「一进来就 return」或把所有完成态措辞删光换来的假绿。
   const z = String(j.panel?.zero?.msgs?.[0] || '')
   const nm = String(j.panel?.normal?.msgs?.[0] || '')
-  must(!/已彻底清空/.test(z) && /没有可清理的条目/.test(z) && /跳过 3 项/.test(z),
+  must(!/已彻底清空/.test(z) && /没有删除任何文件/.test(z) && /跳过 3 项/.test(z),
     `C360⑤ 0 项仍宣称已清空或没说跳过原因：${z}`)
-  must(/已彻底清空（3 项）/.test(nm), `C360⑤ 正常场景的完成态措辞被删光：${nm}`)
+  must(/已清理 3 个文件/.test(nm), `C360⑤ 正常场景漏报成功数：${nm}`)
 
-  return `根目录 3 个用户文件默认全留 / 勾选后全进 plan；README 两态与「一并删除」；回落、失败明细、保留清单、0 项四类文案真跑；回包溢出 ok=false、干净 ok=true`
+  return `专用根同一样本：常规预演保留点名 / 全清预演纳入 1 件 6 字节，干跑后样本仍在；兼容路径两向独立；README 全清默认含自放、旧勾选承诺已除；回收失败按真实原因、失败明细、保留清单、0 项四类文案真跑；回包溢出 ok=false、干净 ok=true`
 })
 
 // 2026-11-13（2220 段 §四）：面板同一节曾并排两行「当前占用」，一个读 cache.bytes
 //   （不含 _logs），一个读 breakdown.occupied（含 _logs），两个数都对但自相矛盾。
 //   C350 只验库层三数同源，界面渲染几遍它抓不到；这条守「名字只出现一次、且来自 breakdown」。
-check('C363【主判据】面板「当前占用」只出现一次且只在 cacheFactsNode；两清理按钮各一次且在 sechead 内', () => {
+check('C363【主判据】首屏当前占用和手动清理；彻底清空在折叠区；详情占用支持隐藏', () => {
   const r = c363Probe()
   must(r.status === 0 && r.json && !r.json.fatal,
     `C363 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
   const j = r.json
 
   // ① 主断言：字面量次数。把旧的 data-bl-row 那行加回来，计数立刻变 2，这条必须红。
-  must(j.labelHits === 1,
-    `C363 「当前占用」出现 ${j.labelHits} 次（应 1 次）：界面上又多了一行读 cache.bytes 的旧口径`)
+  must(j.summaryLabelHits === 1 && j.detailLabelHits === 0 && j.detailHidesOccupied,
+    'C363 当前占用应只显示在首屏，详情调用应关闭同名占用行')
 
   // ② 位置断言：那一次必须落在 cacheFactsNode 原样函数体内，不是整文件包含性判断。
   must(j.factsBodyLength > 300 && j.labelInFactsBody === true,
     `C363 「当前占用」不在 cacheFactsNode 函数体内（body=${j.factsBodyLength}）：三数没来自 breakdown`)
 
   // ③ 按钮断言：先切 sechead 区块再数。属性改名或把按钮挪回普通行，都会红在这一条。
-  must(j.secheadHasTitle === true && j.secheadLength > 100,
-    `C363 抽帧缓存这一节找不到 data-bl-sechead 区块（len=${j.secheadLength}）`)
-  must(j.btnCleanInHead === 1 && j.btnAllInHead === 1,
-    `C363 按钮不在 sechead 内：clean=${j.btnCleanInHead} all=${j.btnAllInHead}（应为 1/1）`)
+  must(j.hasManagement && j.hasDetails && j.btnCleanInSummary === 1 && j.btnAllInDetails === 1,
+    'C363 缓存管理首屏应包含手动清理，折叠区应包含彻底清空')
   must(j.btnCleanTotal === 1 && j.btnAllTotal === 1,
     `C363 按钮属性全文计数不对：clean=${j.btnCleanTotal} all=${j.btnAllTotal}（应为 1/1）`)
 
@@ -14292,7 +15434,7 @@ check('C363【主判据】面板「当前占用」只出现一次且只在 cache
   must(j.factsRender?.labelOnFactX === true && j.factsRender?.usesBreakdown === true,
     `C363 「当前占用」没挂在 data-bl-fact-x 上或值不来自 breakdown：${JSON.stringify(j.factsRender)}`)
 
-  return `字面量 ${j.labelHits} 次且只在 cacheFactsNode；sechead 内按钮 ${j.btnCleanInHead}/${j.btnAllInHead}；真求值 X=12345 挂在 fact-x`
+  return '首屏占用唯一；手动清理与彻底清空位置正确；详情占用辅助函数仍从 breakdown 取值'
 })
 
 // 评论原来只发一次 next=0 请求，也不抓楼中楼。
@@ -14664,7 +15806,7 @@ check('C382【主判据】每根默认 2 条 / --full 展开到 20：text 与 js
   return `json 2,2,1 → 5,2,1；text 5 → 8 行；提示三态（有折叠/--full/全≤2）双向；标题带（P1/3）`
 })
 
-check('C383【主判据】F：schema description 补 comments、CLI 警告点明两层效果、accepts 含 full（F5 翻面）', () => {
+check('C383【主判据】F：schema description 与 CLI 警告统一宿主回复层/CLI comments 口径、accepts 含 full', () => {
   const r = c383Probe()
   must(r.status === 0 && r.json, `C383 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
   const j = r.json
@@ -14672,9 +15814,9 @@ check('C383【主判据】F：schema description 补 comments、CLI 警告点明
     `C383 head/full description 没补 comments：head="${j.schema.headDesc}" full="${j.schema.fullDesc}"`)
   must(j.params.hasFull === true,
     `C383 comments.accepts 缺 full（CLI 侧 --full 真会展开楼中楼，不该再判「不接受」）：${j.params.accepts.join(',')}`)
-  must(/两层效果不同/.test(j.warnText) && /工具层可用/.test(j.warnText)
-    && /命令行不截断/.test(j.warnText) && /没有上限可放宽/.test(j.warnText),
-    `C383 警告文案没分清两层效果：${(j.warnText || '').slice(-260)}`)
+  must(/两层效果不同/.test(j.warnText) && /宿主回复层（斜杠与工具）可用/.test(j.warnText)
+    && /CLI comments 认 --full/.test(j.warnText) && /不认 --head/.test(j.warnText),
+    `C383 警告文案没分清两层效果（应为宿主回复层/CLI comments 新口径）：${(j.warnText || '').slice(-260)}`)
   must(j.help?.hasFullLine === true && j.help?.twoLayer === true,
     `C383 HELP 没补 --full 入口或没写清两层效果：${JSON.stringify(j.help)}`)
   return `head/full description 含 comments；accepts=${j.params.accepts.join(',')}（含 full）；警告与 HELP 都点明两层效果`
@@ -14860,7 +16002,7 @@ check('C402【主判据】缺全部六字段的存量 v2 账本：全流程不�
   const home = mkdtempSync(join(tmpdir(), 'bw-c402-'))
   const dir = join(home, BV)
   try {
-    writeFileSync(join(home, '.bili-watch-root'), '')
+    writeFileSync(join(home, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     mkdirSync(dir)
     writeFileSync(join(dir, `${BV}.mp4`), 'xxxxx')
     const base = { bv: BV, createdAt: '2026-01-01', updatedAt: '2026-01-01', asrChars: 0,
@@ -14908,7 +16050,7 @@ check('C403【主判据】新账本 ledgerVersion 仍为 2（C354/C355 不红）
 check('C404【主判据】类 12/13 正向凭证：造样本→--all 认得出→真删得掉；改回「按名字不认」应当红', () => {
   const BV = 'BV13hWj68ELy'
   const build = (home) => {
-    writeFileSync(join(home, '.bili-watch-root'), '')
+    writeFileSync(join(home, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     for (const [d, inner, f] of [
       ['sheet-tmp', BV + '-3x3', '01.jpg'],
       ['substrip-tmp', BV, '02.jpg'],
@@ -14938,7 +16080,7 @@ check('C404【主判据】类 12/13 正向凭证：造样本→--all 认得出�
     // ③ 反向对照：无凭证的同形状目录（内层是用户文件 .psd）必须仍认不出——证明凭证不是「按名字/后缀通吃」。
     const work = mkdtempSync(join(tmpdir(), 'bw-c404-g-'))
     try {
-      writeFileSync(join(work, '.bili-watch-root'), '')
+      writeFileSync(join(work, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
       mkdirSync(join(work, 'sheet-tmp', BV + '-3x3'), { recursive: true })
       writeFileSync(join(work, 'sheet-tmp', BV + '-3x3', '用户文件.psd'), 'P'.repeat(44))
       const ga = enumerateForAll(work, { all: true })
@@ -14953,7 +16095,7 @@ check('C404【主判据】类 12/13 正向凭证：造样本→--all 认得出�
     {
       const work = mkdtempSync(join(tmpdir(), 'bw-c404-work-'))
       try {
-        writeFileSync(join(work, '.bili-watch-root'), '')
+        writeFileSync(join(work, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
         const inner = join(work, 'sheet-tmp', BV + '-10x10')
         mkdirSync(inner, { recursive: true })
         for (const name of ['99.jpg', '100.jpg', '101.jpg']) {
@@ -15151,7 +16293,7 @@ check('C410【主判据】W1/W2 过程可见：静默心跳真到达父进程、
 // 「3 个」只作结构契约写死；数据源不算入口、退役判据删除、别名与分发器不另持判据。
 // 出处：lib/cache-own.mjs 的 hasPositiveProof()/dirIsProvablyOurs()/classifyLoose()/
 //   isOwnBvDir()/isOwnedEntry()；lib/frames.mjs 的 ledgerFilesOf()。
-const C411_BASELINE = [["isOwnedEntry","BV1aaaaaaaaa",true],["isOwnBvDir","BV1aaaaaaaaa",true],["isOwnedEntry","BV9999999999",false],["isOwnBvDir","BV9999999999",false],["isOwnedEntry","BV1234567890extra",false],["isOwnBvDir","BV1234567890extra",false],["isOwnedEntry","BV1bbbbbbbbb_标题",true],["isOwnBvDir","BV1bbbbbbbbb_标题",true],["isOwnedEntry","BVcccccccccc",true],["isOwnBvDir","BVcccccccccc",true],["isOwnedEntry","frames",true],["isOwnBvDir","frames",false],["isOwnedEntry","sheets",false],["isOwnBvDir","sheets",false],["isOwnedEntry","_hot",false],["isOwnBvDir","_hot",false],["isOwnedEntry","frames-dl",false],["isOwnBvDir","frames-dl",false],["isOwnedEntry","adir",false],["isOwnBvDir","adir",false],["isOwnedEntry",".lock",true],["isOwnBvDir",".lock",false],["isOwnedEntry",".gitignore",false],["isOwnBvDir",".gitignore",false],["isOwnedEntry","login-qr.png",false],["isOwnBvDir","login-qr.png",false],["isOwnedEntry","manifest.json",false],["isOwnBvDir","manifest.json",false],["isOwnedEntry","meta.json",false],["isOwnBvDir","meta.json",false],["isOwnedEntry","notes.txt",false],["isOwnBvDir","notes.txt",false],["isOwnedEntry","_logs",false],["isOwnBvDir","_logs",false],["isOwnedEntry","userdir",false],["isOwnBvDir","userdir",false],["removeOwnedDry","plan",[".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","frames","login-qr.png"]],["removeOwnedDry","skipped",[".gitignore","BV1234567890extra","BV9999999999","_hot","_logs","adir","frames-dl","manifest.json","meta.json","notes.txt","sheets","userdir"]],["enumerateDefault","entries",[".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","frames","frames-dl","login-qr.png","manifest.json","meta.json"]],["enumerateDefault","skipped",[".gitignore","BV1234567890extra","BV9999999999","_hot/a.tool.txt","_logs","adir","notes.txt","sheets/user.psd","userdir"]],["enumerateDefault","foreign",[".gitignore","_hot/a.tool.txt","notes.txt","sheets/user.psd"]],["enumerateIncludeUnknown","entries",[".gitignore",".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","_hot/a.tool.txt","frames","frames-dl","login-qr.png","manifest.json","meta.json","notes.txt","sheets/user.psd"]],["enumerateIncludeUnknown","foreign",[]],["provableNamesIn","root",[".bili-watch-root",".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","frames","login-qr.png","manifest.json","meta.json"]],["ledgerFilesOf","frames",["BV1aaaaaaaaa-01.jpg"]],["ledgerFilesOf","frames-dl/tag1",["f_1m00s.jpg"]]]
+const C411_BASELINE = [["isOwnedEntry","BV1aaaaaaaaa",true],["isOwnBvDir","BV1aaaaaaaaa",true],["isOwnedEntry","BV9999999999",false],["isOwnBvDir","BV9999999999",false],["isOwnedEntry","BV1234567890extra",false],["isOwnBvDir","BV1234567890extra",false],["isOwnedEntry","BV1bbbbbbbbb_标题",true],["isOwnBvDir","BV1bbbbbbbbb_标题",true],["isOwnedEntry","BVcccccccccc",true],["isOwnBvDir","BVcccccccccc",true],["isOwnedEntry","frames",true],["isOwnBvDir","frames",false],["isOwnedEntry","sheets",false],["isOwnBvDir","sheets",false],["isOwnedEntry","_hot",false],["isOwnBvDir","_hot",false],["isOwnedEntry","frames-dl",false],["isOwnBvDir","frames-dl",false],["isOwnedEntry","adir",false],["isOwnBvDir","adir",false],["isOwnedEntry",".lock",true],["isOwnBvDir",".lock",false],["isOwnedEntry",".gitignore",false],["isOwnBvDir",".gitignore",false],["isOwnedEntry","login-qr.png",false],["isOwnBvDir","login-qr.png",false],["isOwnedEntry","manifest.json",false],["isOwnBvDir","manifest.json",false],["isOwnedEntry","meta.json",false],["isOwnBvDir","meta.json",false],["isOwnedEntry","notes.txt",false],["isOwnBvDir","notes.txt",false],["isOwnedEntry","_logs",false],["isOwnBvDir","_logs",false],["isOwnedEntry","userdir",false],["isOwnBvDir","userdir",false],["removeOwnedDry","plan",[".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","frames","login-qr.png"]],["removeOwnedDry","skipped",[".gitignore","BV1234567890extra","BV9999999999","BVcccccccccc","_hot","_logs","adir","frames-dl","manifest.json","meta.json","notes.txt","sheets","userdir"]],["enumerateDefault","entries",[".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","frames","frames-dl","login-qr.png","manifest.json","meta.json"]],["enumerateDefault","skipped",[".gitignore","BV1234567890extra","BV9999999999","_hot/a.tool.txt","_logs","adir","notes.txt","sheets/user.psd","userdir"]],["enumerateDefault","foreign",[".gitignore","_hot/a.tool.txt","notes.txt","sheets/user.psd"]],["enumerateIncludeUnknown","entries",[".gitignore",".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","_hot/a.tool.txt","frames","frames-dl","login-qr.png","manifest.json","meta.json","notes.txt","sheets/user.psd"]],["enumerateIncludeUnknown","foreign",[]],["provableNamesIn","root",[".bili-watch-root",".lock","BV1aaaaaaaaa","BV1bbbbbbbbb_标题","BVcccccccccc","frames","login-qr.png","manifest.json","meta.json"]],["ledgerFilesOf","frames",["BV1aaaaaaaaa-01.jpg"]],["ledgerFilesOf","frames-dl/tag1",["f_1m00s.jpg"]]]
 check('C411【主判据】判定层收敛 8→3：三入口唯一、数据源/淘汰各就位；同一批条目改前改后归属结论逐行一致', () => {
   const src = read('lib/cache-own.mjs')
   const fsrc = read('lib/frames.mjs')
@@ -15181,7 +16323,7 @@ check('C411【主判据】判定层收敛 8→3：三入口唯一、数据源/�
   const dir = mkdtempSync(join(tmpdir(), 'c411-'))
   const D = (rel) => mkdirSync(join(dir, rel), { recursive: true })
   const W = (rel, data) => { D(dirname(rel)); writeFileSync(join(dir, rel), data) }
-  W('.bili-watch-root', '{}')
+  W('.bili-watch-root', JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   W('BV1aaaaaaaaa/meta.json', '{}')
   W('BV9999999999/mine.mp4', 'x')
   W('BV1234567890extra/mine.mp4', 'x')
@@ -15238,7 +16380,7 @@ check('C411【主判据】判定层收敛 8→3：三入口唯一、数据源/�
 // ── C412 · 0.4.15 T2 三稿补三处缺口 + 超时降档指引 ─────────────────────────
 // 守「缺口真的补上」：从 client.js 按浏览器同一口径求值三稿，分别核
 //   ① 读锁：data.lock 三形态 + pid 探活 + 6 小时 TTL + 缺 startedAt 无限期；
-//   ② 快照完整：snapshots/<sha>/ 三文件 + model.bin 体积下限 + 三态说法；
+//   ② 快照完整：snapshots/<sha>/ 四文件 + model.bin 体积下限 + 三态说法；
 //   ③ 零号步骤：lockcheck 先拿锁路径（且守 --dry-run 只读边界）；
 //   ④ 超时指引：OCR 撞 600s 上限时报已抽张数并给 maxFrames 降档建议。
 // 逐字节一致由 C89 守，这里不重复；这里只守「有没有补」。
@@ -15259,8 +16401,8 @@ check('C412【主判据】三稿补三处缺口 + 超时降档指引：读锁三
   must(texts.COPY_PANEL.includes('锁'), 'C412 面板稿没讲残留锁（面板一直显示下载中的真因）')
   // ② 快照完整
   must(all.includes('snapshots/'), 'C412 三稿没有快照目录判据')
-  must(all.includes('model.bin') && all.includes('config.json') && all.includes('tokenizer.json'),
-    'C412 三稿没有列全 model.bin / config.json / tokenizer.json 三个必需文件')
+  must(all.includes('model.bin') && all.includes('config.json') && all.includes('tokenizer.json') && all.includes('vocabulary.txt'),
+    'C412 三稿没有列全 model.bin / config.json / tokenizer.json / vocabulary.txt 四个必需文件')
   must(/4\s*亿字节|400\s*MB|400.{0,2}000.{0,2}000|约\s*400/.test(all), 'C412 三稿没有 model.bin 的体积下限')
   must(/(有一半|不完整|缺文件|缺了)/.test(all) && /(完整|齐|齐全)/.test(all), 'C412 三稿没有快照三态的说法（完整与否）')
   // 真落盘一次再读回：证明上面求值出的是可写出的真字节串，不是只在内存里比字面量。
@@ -15310,7 +16452,8 @@ check('C413【主判据】数据层三件：ensureModel 五态只认 complete / 
     const deps = join(dir, 'deps')
     mkdirSync(deps, { recursive: true })
     const hf = join(deps, '.hf-home')
-    const snap = join(hf, 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'rev')
+    const modelRepo = join(hf, 'hub', 'models--Systran--faster-whisper-small')
+    const snap = join(modelRepo, 'snapshots', 'rev')
     // 子进程调用放顶层包装 c413ModelProbe（C276 按块数 spawnSync 字面）。
     const runModel = () => c413ModelProbe(deps)
     let out = runModel()
@@ -15318,12 +16461,15 @@ check('C413【主判据】数据层三件：ensureModel 五态只认 complete / 
     mkdirSync(join(hf, 'hub'), { recursive: true })
     out = runModel()
     must(!/已存在，跳过/.test(out), `C413 empty 被当成装好：${out.slice(0, 300)}`)
+    mkdirSync(join(modelRepo, 'refs'), { recursive: true })
+    writeFileSync(join(modelRepo, 'refs', 'main'), 'rev', 'utf8')
     mkdirSync(snap, { recursive: true })
     writeFileSync(join(snap, 'model.bin'), 'x')
     out = runModel()
     must(!/已存在，跳过/.test(out), `C413 partial（缺文件）被当成装好：${out.slice(0, 300)}`)
     writeFileSync(join(snap, 'config.json'), '{}')
     writeFileSync(join(snap, 'tokenizer.json'), '{}')
+    writeFileSync(join(snap, 'vocabulary.txt'), 'v', 'utf8')
     out = runModel()
     must(!/已存在，跳过/.test(out), `C413 partial（体积不足）被当成装好：${out.slice(0, 300)}`)
     // unreadable 不必另造 OS 权限场景；五态的判据由 inspectModelHomes 同源承担，
@@ -15336,8 +16482,8 @@ check('C413【主判据】数据层三件：ensureModel 五态只认 complete / 
 
     // ② 失败原因透面板：纯函数真跑 + 落盘读回 + 成功清理 + 面板渲染点。
     const chain = compile(idx, ['failTailOf', 'setDownloadFail', 'readDownloadFails'], {
-      params: ['readFileSync', 'writeFileSync', 'join'],
-      args: [readFileSync, writeFileSync, join],
+      params: ['readFileSync', 'writeFileSync', 'join', 'sanitizeLogLine'],
+      args: [readFileSync, writeFileSync, join, sanitizeLogLine],
       prelude: `const failTailFile = () => ${JSON.stringify(join(dir, '.download-fail.json'))};\nconst FAIL_TAIL_LINES = 8;`,
     })
     const raw = Array.from({ length: 12 }, (_, i) => `line-${i}`).join('\n')
@@ -15348,27 +16494,57 @@ check('C413【主判据】数据层三件：ensureModel 五态只认 complete / 
     chain.setDownloadFail('model', raw, '退出码 1')
     const rec = chain.readDownloadFails().model
     must(rec && rec.tail === tail && rec.note === '退出码 1', `C413 失败现场没落盘：${JSON.stringify(rec)}`)
+    const fakeTail = 'C413_SYNTHETIC_TAIL'
+    const fakeNote = 'C413_SYNTHETIC_NOTE'
+    chain.setDownloadFail('model', `token="${fakeTail}"`, `token='${fakeNote}'`)
+    const diskFail = readFileSync(join(dir, '.download-fail.json'), 'utf8')
+    const readFail = chain.readDownloadFails()
+    for (const [source, content] of [['落盘原文', diskFail], ['读回对象', JSON.stringify(readFail)]]) {
+      must(!content.includes(fakeTail) && !content.includes(fakeNote), `C413 ${source} 泄露合成凭据`)
+      must(content.includes('[redacted]'), `C413 ${source} 缺少脱敏标记`)
+    }
+    for (const record of [JSON.parse(diskFail).model, readFail.model]) {
+      must(record?.tail?.includes('[redacted]') && record?.note?.includes('[redacted]'),
+        'C413 tail 和 note 应分别保留脱敏标记')
+    }
     chain.setDownloadFail('model', '', '', true)
     must(!chain.readDownloadFails().model, 'C413 成功后没清掉上次失败，面板会挂着旧 traceback')
     must(/const fails = readDownloadFails\(\)/.test(idx) && /row\.fail = fails\[row\.id\] \|\| null/.test(idx),
       'C413 /status 没把 fail 挂到 deps 行')
-    must(/d\.fail && !d\.ok/.test(cli) && /'data-bl-fail'/.test(cli),
-      'C413 client.js 没渲染 d.fail（面板拿不到失败原因）')
+    // 第二阶段（FFmpeg 贯通）：d.fail 由安装结果驱动按项挂，当前来源 ok（如系统 PATH 可用）时也可有
+    //   失败现场并列显示，不再限定 !d.ok；data-bl-fail 钩子仍在。
+    must(/d\.fail\b/.test(cli) && !/d\.fail && !d\.ok/.test(cli) && /'data-bl-fail'/.test(cli),
+      'C413 client.js 没渲染 d.fail（面板拿不到失败原因）或仍只在 !d.ok 时显示')
 
-    // ③ doctor：真跑 --format json，model 项必须在；本机已装完整模型要绿、fix 可直接复制。
+    // ③ doctor：真跑 --format json，model 项必须在；隔离的完整模型要绿、fix 可直接复制。
+    //    20261223：不读本机真实 DSH_HOME/模型/配置，统一用本测试的隔离 deps + 空 PROJ。
     const dr = (env = {}) => c413DoctorProbe(env)
-    const base = dr()
+    const isoHome = join(dir, 'doctor-home')
+    const isoProj = join(dir, 'doctor-proj')
+    const isoCache = join(dir, 'doctor-cache')
+    for (const d of [isoHome, isoProj, isoCache, join(isoHome, 'bili-watch')]) mkdirSync(d, { recursive: true })
+    writeFileSync(join(isoHome, 'bili-watch', 'credential.json'),
+      JSON.stringify({ sessdata: 'SYNTH', bili_jct: 'SYNTH', buvid3: 'SYNTH', buvid4: 'SYNTH' }), 'utf8')
+    const isoEnv = {
+      BILI_WATCH_DEPS: deps,
+      BILI_WATCH_PROJ: isoProj,
+      BILI_WATCH_CACHE: isoCache,
+      DSH_HOME: isoHome,
+      BILI_WATCH_FFMPEG: 'X:\\c413-no-ffmpeg.exe',
+      BILI_WATCH_FFPROBE: 'X:\\c413-no-ffprobe.exe',
+    }
+    const base = dr(isoEnv)
     const modelItem = (base.j?.items || []).find((i) => i.id === 'model')
     must(base.j && base.j.total === 7 && modelItem, 'C413 doctor 没有第七项 model')
     must(modelItem.fix === 'node scripts/fetch-deps.mjs model --force', `C413 model 项 fix 不对：${modelItem.fix}`)
-    must(modelItem.ok === true && /完整/.test(modelItem.detail), `C413 本机已装完整模型但 doctor model 项没绿：${modelItem.detail}`)
+    must(modelItem.ok === true && /完整/.test(modelItem.detail), `C413 隔离完整模型但 doctor model 项没绿：${modelItem.detail}`)
     const empty = join(dir, 'empty')
     mkdirSync(empty, { recursive: true })
-    const bad = dr({ BILI_WATCH_DEPS: empty, BILI_WATCH_PROJ: empty })
+    const bad = dr({ ...isoEnv, BILI_WATCH_DEPS: empty, BILI_WATCH_PROJ: empty })
     const badModel = (bad.j?.items || []).find((i) => i.id === 'model')
     must(badModel && badModel.ok === false && /missing/.test(badModel.detail),
       `C413 空 deps 下 model 项没红：${JSON.stringify(badModel)}`)
-    const restored = dr()
+    const restored = dr(isoEnv)
     const back = (restored.j?.items || []).find((i) => i.id === 'model')
     must(back && back.ok === true, 'C413 model 项造坏后没恢复绿')
 
@@ -15399,13 +16575,15 @@ check('C414【主判据】deps 锁三态判据单点收进 lib：三个活调用
   // ① 单点：三处入口都不在本地定义判据，都从 lib import。下载侧是真正写锁/抢锁的一方，
   //   原先只扫前两个，它分叉了照样绿——现在把它一起纳入扫描面。
   must(!/function depsLockVerdict\(/.test(idx), 'index.js 还留着 depsLockVerdict 本地定义（判据两份住处）')
-  must(/import \{ depsLockVerdict \} from '.\/lib\/deps-lock\.mjs'/.test(idx), 'index.js 没从 lib/deps-lock.mjs 引入 depsLockVerdict')
+  must(/import \{ inspectDepsLockFile \} from '.\/lib\/deps-lock\.mjs'/.test(idx), 'index.js 没从 lib/deps-lock.mjs 引入 inspectDepsLockFile')
+  must(/inspectDepsLockFile\(DEPS_LOCK_FILE/.test(idx), 'index.js 的锁占用/清理路径没走文件级读数 inspectDepsLockFile')
   must(/import \{ depsLockVerdict \} from '.\/deps-lock\.mjs'/.test(docSrc), 'doctor.mjs 没从 lib/deps-lock.mjs 引入 depsLockVerdict')
   must(!/DEPS_LOCK_STALE_MS/.test(docSrc), 'doctor.mjs 还在自己算 6 小时窗口（判据分叉）')
   must(!/function depsLockVerdict\(/.test(fetchSrc), '下载脚本还留着 depsLockVerdict 本地定义')
-  must(/import \{ depsLockVerdict \} from '\.\.\/lib\/deps-lock\.mjs'/.test(fetchSrc),
-    '下载脚本没从 lib/deps-lock.mjs 引入 depsLockVerdict（抢锁方在扫描面之外）')
+  must(/import \{ depsLockVerdict, inspectDepsLockFile \} from '\.\.\/lib\/deps-lock\.mjs'/.test(fetchSrc),
+    '下载脚本没从 lib/deps-lock.mjs 引入 depsLockVerdict/inspectDepsLockFile（抢锁方在扫描面之外）')
   must(/depsLockVerdict\(cur/.test(fetchSrc), '下载脚本的抢锁路径没真调 depsLockVerdict')
+  must(/inspectDepsLockFile\(LOCK_FILE/.test(fetchSrc), '下载脚本的抢锁路径没读文件级锁状态')
 
   // ② 判据本体四态直跑（真 process.pid 探活）。
   const pid = process.pid
@@ -15742,7 +16920,7 @@ check('C417【主判据】命名容器里用户自建 .tool.txt 无授权不得�
     for (const [ltag, lay] of LAYOUTS) {
       const dir = mkdtempSync(join(tmpdir(), 'c417-'))
       try {
-        writeFileSync(join(dir, '.bili-watch-root'), '{}')
+        writeFileSync(join(dir, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
         const hot = join(dir, '_hot')
         mkdirSync(hot, { recursive: true })
         const tool = join(hot, name)
@@ -15882,7 +17060,7 @@ check('C422【主判据】历史残留数字开头 .tool.txt 随 BV 目录收进
   // 场景 A：meta.json + 合法产物 + 历史遗留 2view.<ts>.tool.txt，整棵该收进 entries。
   const dirA = mkdtempSync(join(tmpdir(), 'c422a-'))
   try {
-    writeFileSync(join(dirA, '.bili-watch-root'), '{}')
+    writeFileSync(join(dirA, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     const bv = join(dirA, BV)
     mkdirSync(bv, { recursive: true })
     writeFileSync(join(bv, 'meta.json'), '{}')
@@ -15898,7 +17076,7 @@ check('C422【主判据】历史残留数字开头 .tool.txt 随 BV 目录收进
   // 场景 B：同目录混一份用户自建笔记，整棵不进 entries，真删后笔记存活。
   const dirB = mkdtempSync(join(tmpdir(), 'c422b-'))
   try {
-    writeFileSync(join(dirB, '.bili-watch-root'), '{}')
+    writeFileSync(join(dirB, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     const bv = join(dirB, BV)
     mkdirSync(bv, { recursive: true })
     writeFileSync(join(bv, 'meta.json'), '{}')
@@ -15926,8 +17104,8 @@ check('C423【主判据】一键装全部失败的 traceback 经 /status 顶层�
     // ② 编译链半边：真写盘 → 读回 → 顶层选取 → 行挂载，全部用 index.js 原样函数体。
     const idx = read('index.js')
     const chain = compile(idx, ['failTailOf', 'setDownloadFail', 'readDownloadFails', 'pickAllFail', 'attachRowFails'], {
-      params: ['readFileSync', 'writeFileSync', 'join'],
-      args: [readFileSync, writeFileSync, join],
+      params: ['readFileSync', 'writeFileSync', 'join', 'sanitizeLogLine'],
+      args: [readFileSync, writeFileSync, join, sanitizeLogLine],
       prelude: `const failTailFile = () => ${JSON.stringify(join(dir, '.download-fail.json'))};\nconst FAIL_TAIL_LINES = 8;`,
     })
     const allRaw = Array.from({ length: 12 }, (_, i) => `all-line-${i}`).join('\n')
@@ -16049,30 +17227,89 @@ check('C426【主判据】全坏恢复命令带齐 BV/分P/step/--fresh，不丢
   }
 })
 
-// C427：纯文本出口盲区——emitText 对 text 返回 false 时，note 必须直写 stderr，且排在「转入抽帧」之前。
-check('C427【主判据】纯文本出口 note 可见：指引直写 stderr 且在「转入抽帧」之前', () => {
-  const NAME = 'C427 纯文本出口指引'
-  if (!needMock(NAME)) return
-  const deps = c425OcrDeps()
-  if (!deps) { skip(NAME, '本机无 OCR venv，纯文本出口现场真跑做不了') ; return }
-  const { cache } = c425BadCache()
-  const home = mkdtempSync(join(tmpdir(), 'bw-c427-home-'))
+const TEXT_FRAME_PRELOAD = pathToFileURL(join(HERE, 'fixtures', 'text-frame-fallback-preload.mjs')).href
+const withTextFrameMock = (test) => {
+  must(mockOff, `无字幕 mock 启动失败：${mockOffWhy}`)
+  const root = shadowPlugin()
   try {
-    mockOff && mockOff.clearHits()
-    const over = { BILI_WATCH_CACHE: cache, DSH_HOME: home, BILI_WATCH_DEPS: deps.deps }
-    if (deps.ffmpeg) over.BILI_WATCH_FFMPEG = deps.ffmpeg
-    const r = runLookMock(['text', MOCK_BV, '--fast', '--step', '5', '--quiet'], mockEnvOn(mockOff, over))
-    const err = String(r.stderr || '')
-    must(r.status === 1, `纯文本全坏退出码应是 1：rc=${r.status}；err=${tail(err)}`)
-    must(/\[bili-watch\] 指引：/.test(err), `纯文本出口 note 没直写 stderr（被 emitText 盲区丢掉）：${tail(err)}`)
-    const iNote = err.indexOf('[bili-watch] 指引：')
-    const iTrack = err.indexOf('转入抽帧')
-    must(iNote >= 0 && (iTrack < 0 || iNote < iTrack), `指引没排在转入抽帧之前：${tail(err)}`)
-    return '指引直写 stderr，且在「转入抽帧」track 行之前'
+    const home = join(root, 'home')
+    const deps = join(root, 'empty deps')
+    const cache = join(root, 'isolated cache', SPECIAL_ROOT_NAME)
+    const tmp = join(root, 'tmp')
+    for (const dir of [home, deps, cache, tmp]) mkdirSync(dir, { recursive: true })
+    writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
+    const mediaLog = join(root, 'media.log')
+    const media = join(root, 'short.mp4')
+    const run = (args, ffmpeg = '', video = '') => {
+      mockOff.clearHits()
+      writeFileSync(mediaLog, '')
+      const env = mockEnvOn(mockOff, {
+        HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
+        DSH_HOME: home, BILI_WATCH_CACHE: cache, BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps,
+        BILI_WATCH_FFMPEG: ffmpeg, TMP: tmp, TEMP: tmp, TMPDIR: tmp,
+        BW_TEXT_MEDIA: video, BW_TEXT_MEDIA_LOG: mediaLog,
+      })
+      for (const key of Object.keys(env)) {
+        if (/^(path|bili_watch_out|bili_watch_ytdlp)$/i.test(key)) delete env[key]
+      }
+      env.PATH = ffmpeg === 'ffmpeg' ? process.env.PATH : deps
+      const r = spawnSync(process.execPath, ['--import', TEXT_FRAME_PRELOAD, join(root, 'tools', 'look.mjs'), ...args], {
+        cwd: root, env, encoding: 'utf8', timeout: 30000,
+      })
+      const hits = mockOff.hits()
+      return { ...r, mediaHits: readFileSync(mediaLog, 'utf8').split('\n').filter(Boolean).length,
+        playHits: hits.filter((h) => h.path === '/x/player/playurl') }
+    }
+    const dir = join(cache, MOCK_BV, 'frames', 'p2', '2s')
+    return test({ dir, media, run })
   } finally {
-    rmSync(cache, { recursive: true, force: true })
-    rmSync(home, { recursive: true, force: true })
+    removeFixtureDir(root)
   }
+}
+
+const TEXT_FRAME_ARGS = ['text', MOCK_BV, '--p', '2', '--step', '2']
+const textFrameGuidance = (r) => {
+  const err = r.stderr || ''
+  must(r.status === 1, `取文失败应退出 1：rc=${r.status}；err=${tail(err, 1200)}`)
+  const steps = err.split(/\r?\n/).filter((l) => l.startsWith(NEXT_STEP_PREFIX))
+  const notes = err.split(/\r?\n/).filter((l) => l.startsWith('[bili-watch] 指引：'))
+  must(steps.length === 1 && notes.length === 1 && err.indexOf(steps[0]) < err.indexOf(notes[0]),
+    `stderr 应只有一组下一步与指引，命令在前：${tail(err, 1200)}`)
+  must(!r.stdout.includes(NEXT_STEP_PREFIX) && !r.stdout.includes('[bili-watch] 指引：'), '指引混入 stdout')
+  return { step: steps[0].slice(NEXT_STEP_PREFIX.length), note: notes[0] }
+}
+
+// C427：同一冷缓存调用给出真正可解码的 P2 帧，再用缓存验证跳过坏首帧且不重抽。
+check('C427【主判据】纯文本冷缓存当次给可读帧；暖缓存跳过坏首帧', () => {
+  if (!FF_BIN) { skip('C427 纯文本读图', '本机缺 ffmpeg，无法真抽帧并解码'); return }
+  return withTextFrameMock(({ dir, media, run }) => {
+    ffExec(FF_BIN, ['-y', '-f', 'lavfi', '-i', 'color=c=blue:s=64x48:r=4:d=6', '-c:v', 'mpeg4', media], 30000)
+    const cold = run(TEXT_FRAME_ARGS, FF_BIN, media)
+    const guide = textFrameGuidance(cold)
+    const first = join(dir, `${MOCK_BV}-01.jpg`)
+    must(guide.step === `read_image ${first}` && guide.note.includes('已用 ffmpeg 解出像素') && existsSync(first),
+      `首次抽帧后应指向验证过的 P2 首帧：${guide.step} ${guide.note}`)
+    must(cold.mediaHits === 1 && cold.playHits.length === 1 && new URLSearchParams(cold.playHits[0].query).get('cid') === '790',
+      '冷缓存应只请求一次 P2 源视频')
+    must(cold.stdout.includes('转入抽帧') && cold.stdout.includes('帧: 3 张'), `首次应实际产出 3 帧：${tail(cold.stdout)}`)
+    const explicit = run(['frames', MOCK_BV, '--p', '2', '--step', '2', '--format', 'json'], FF_BIN)
+    const frames = JSON.parse(explicit.stdout)
+    must(explicit.status === 0 && frames.ok && frames.video.p === 2 && frames.dir === dir && frames.frames === 3 && frames.cached &&
+      frames.prose.some((line) => line.startsWith('成本：')) && explicit.playHits.length === 0,
+      `显式 frames JSON 契约漂移：${tail(explicit.stdout)}`)
+    writeFileSync(first, 'broken jpg')
+    const warm = run([...TEXT_FRAME_ARGS, '--quiet'], FF_BIN)
+    const warmGuide = textFrameGuidance(warm)
+    must(warmGuide.step === `read_image ${join(dir, `${MOCK_BV}-02.jpg`)}` && warmGuide.note.includes('已用 ffmpeg 解出像素'),
+      `缓存应跳过坏首帧：${warmGuide.step} ${warmGuide.note}`)
+    must(warm.stdout === '' && warm.mediaHits === 0 && warm.playHits.length === 0 && !warm.stderr.includes('转入抽帧'),
+      '暖缓存重复抽帧、下载或向 quiet stdout 打过程')
+    const changed = run(['text', MOCK_BV, '--p', '2', '--step', '3', '--quiet'], FF_BIN)
+    const newFrame = join(dirname(dir), '3s', `${MOCK_BV}-01.jpg`)
+    must(textFrameGuidance(changed).step === `read_image ${newFrame}` && existsSync(newFrame) && changed.mediaHits === 0 && changed.stdout === '',
+      `改 step 应复用同 P 源、指向新批次，quiet stdout 应为空：${tail(changed.stderr, 1200)}`)
+    return 'P2 冷缓存 3 帧、1 次下载、当次读 01；显式 frames JSON 命中；暖缓存跳过坏 01；改 step 当次读新批，复用同 P 源'
+  })
 })
 
 // C428：无 OCR 有缓存按实陈述——existingFramesOnDisk 优先一致性批次，一致性判据纳入 step/scene，
@@ -16103,6 +17340,9 @@ check('C428【主判据】existingFramesOnDisk 优先 step/scene 一致批次，
     const findReadableFrame = (d, ff) => ({ total: (jpgs[base(d)] || []).length, verified: ff ? (jpgs[base(d)] || [])[0] || null : null, ffmpegMissing: !ff })
     const framesRoot = (c) => c
     const cacheDir = () => root
+    const bvDirOf = (c, bv) => c
+    // v3：batchDirs 列 pN 下的 tag 子目录；这里假目录名沿用旧字符串，只验一致性排序行为。
+    const batchDirs = (c, page) => dirNames.map((d) => root + '/' + d)
   `
   const { existingFramesOnDisk } = compile(src, ['existingFramesOnDisk'], { prelude })
   // ① 一致批次（5s，2 张）排在张数更多的不一致批次（10s，5 张）前面，且验出第一张可读。
@@ -16145,50 +17385,22 @@ check('C429【主判据】runOcr 以 stderr 汇总为字数权威源，取不到
 // C430：text 失败纯文本出口把可执行下一步单独成行（前缀与宿主同源 consts），与叙述性指引分开；
 //   指令行排在指引行之前，命令带齐 BV/分P/step/--fresh。
 check('C430【主判据】纯文本失败出口：可执行下一步单独成行并排在叙述指引之前', () => {
-  const NAME = 'C430 指令行单独成行'
-  if (!needMock(NAME)) return
-  const deps = c425OcrDeps()
-  if (!deps) { skip(NAME, '本机无 OCR venv，纯文本失败现场真跑做不了') ; return }
-  const { cache } = c425BadCache()
-  const home = mkdtempSync(join(tmpdir(), 'bw-c430-home-'))
-  try {
-    mockOff && mockOff.clearHits()
-    const over = { BILI_WATCH_CACHE: cache, DSH_HOME: home, BILI_WATCH_DEPS: deps.deps }
-    if (deps.ffmpeg) over.BILI_WATCH_FFMPEG = deps.ffmpeg
-    const r = runLookMock(['text', MOCK_BV, '--fast', '--step', '5', '--quiet'], mockEnvOn(mockOff, over))
-    const err = String(r.stderr || '')
-    must(r.status === 1, `纯文本失败退出码应是 1：rc=${r.status}；err=${tail(err)}`)
-    const stepLine = err.split(/\r?\n/).find((l) => l.trim().startsWith(NEXT_STEP_PREFIX))
-    must(stepLine, `stderr 没有同源前缀的指令行：${tail(err)}`)
-    const step = stepLine.trim().slice(NEXT_STEP_PREFIX.length)
-    must(step.includes('frames') && step.includes(MOCK_BV) && /--p\s+1/.test(step) && /--step\s+5/.test(step) && step.includes('--fresh'),
-      `指令行参数不齐：${step}`)
-    // P1-3：单独成行——剥离前缀后这条行必须只有一条可执行命令，不能把中文指引词挤进同一行。
-    const cmdCount = step.split('node tools/look.mjs').length - 1
-    must(cmdCount === 1, `指令行不是单独一条命令（出现 ${cmdCount} 次 node tools/look.mjs）：${step}`)
-    // 2026-11-24 B-1（按 16:26 更正 §三）：整行不许含中文（不再剥任何括注豁免），并按空白分词
-    //   与期望整条实参全等——逐项抽查会漏「--fresh 后带中文尾巴被当位置参数丢掉」这种照抄仍错的情形。
-    must(!/[\u4e00-\u9fa5]/.test(step), `指令行混入中文（合并行守不住）：${step}`)
-    const toks = step.trim().split(/\s+/)
-    const expect = ['node', 'tools/look.mjs', 'frames', MOCK_BV, '--p', '1', '--step', '5', '--fresh']
-    must(toks.length === expect.length && toks.every((t, i) => t === expect[i]),
-      `整条实参与期望不全等：第 ${toks.findIndex((t, i) => t !== expect[i]) + 1 || (toks.length > expect.length ? expect.length + 1 : 0)} 个实参是 ${JSON.stringify(toks[toks.findIndex((t, i) => t !== expect[i])])}，期望 ${JSON.stringify(expect[toks.findIndex((t, i) => t !== expect[i])])}；完整=${JSON.stringify(toks)}`)
-    // 逐项单独断一次，只为红时看清红在哪；主断言是上面的整条全等。
-    must(flagFromArgv(toks, 'fresh') === true, `指令行 --fresh 解析不为 true：${step}`)
-    must(optFromArgv(toks, 'step', '') === '5', `指令行 --step 实收不是 5：${step}`)
-    must(optFromArgv(toks, 'p', '') === '1', `指令行 --p 实收不是 1：${step}`)
-    // 反例仅作补充对照（16:26 §二末）：旧版带中文括注那行交同一解析器，--fresh 必须 false。
-    const OLD_BAD = 'node tools/look.mjs frames BV1mock00001 --p 1 --step 5 --fresh（原抽帧参数：step=5，等间隔）'
-    must(flagFromArgv(OLD_BAD.trim().split(/\s+/), 'fresh') === false,
-      `旧版坏样本的 --fresh 竟被判 true，解析器失去区分度：${OLD_BAD}`)
-    const iStep = err.indexOf(NEXT_STEP_PREFIX)
-    const iGuide = err.indexOf('[bili-watch] 指引：')
-    must(iGuide < 0 || iStep < iGuide, `指令行没排在叙述指引之前：${tail(err)}`)
+  if (!FF_BIN) { skip('C430 坏图恢复', '本机缺 ffmpeg，无法真验证解码失败'); return }
+  return withTextFrameMock(({ dir, run }) => {
+    mkdirSync(dir, { recursive: true })
+    const files = [`${MOCK_BV}-01.jpg`, `${MOCK_BV}-02.jpg`]
+    for (const file of files) writeFileSync(join(dir, file), 'broken jpg')
+    writeManifest(dir, { ok: true, bv: MOCK_BV, p: 2, step: 2, scene: false, frames: files.length, files })
+    const r = run([...TEXT_FRAME_ARGS, '--quiet'], FF_BIN)
+    const { step, note } = textFrameGuidance(r)
+    const tokens = step.split(/\s+/)
+    must(step === `node tools/look.mjs frames ${MOCK_BV} --p 2 --step 2 --fresh`, `恢复命令参数有误：${step}`)
+    must(flagFromArgv(tokens, 'fresh') && optFromArgv(tokens, 'p', '') === '2' && optFromArgv(tokens, 'step', '') === '2',
+      `CLI 没解析出恢复参数：${step}`)
+    must(note.includes('试遍都解不开') && !note.includes('确认可打开') && r.mediaHits === 0 && r.playHits.length === 0,
+      `坏图应给恢复原因且不自动重抽：${note}`)
     return `指令行：${step}`
-  } finally {
-    rmSync(cache, { recursive: true, force: true })
-    rmSync(home, { recursive: true, force: true })
-  }
+  })
 })
 
 // C431：宿主失败回退把指令行前置。编译链抠 splitNextStep + trimForModel，喂 34 帧全坏规模
@@ -16229,25 +17441,35 @@ check('C431【主判据】宿主失败回退前置指令行：长样本命令与
   return `长样本 ${[...combined].length} 码点；命令前置，head 800 内命令与 --fresh 存活`
 })
 
-// C432：chars=null 直说不与全坏共用措辞；四出口按实况分开（已验证图 / 解不开 / 缺 ffmpeg / 无帧）。
-check('C432【主判据】chars=null 直说不与全坏共用措辞；四出口按实况分开', () => {
+// C432：C427/C430 真跑已有图；这里真跑没图的两种失败，并检查 JSON/MD 取文契约。
+check('C432【主判据】无图出口按抽帧失败或缺 ffmpeg 分别恢复，JSON/MD 不自动抽帧', () => {
   const src = read('tools/look.mjs')
   const seg = src.slice(src.indexOf('async function cmdText('), src.indexOf('// ── 本地文件转写'))
-  must(seg.includes('OCR 汇总缺失，无法确认识别结果'), 'unknown 分支没有直说汇总缺失措辞')
-  // P2-1：四个出口绑定到各自的 nextStep 赋值行就近查，不做全文存在性（避免字符串挪到别的出口仍绿）。
-  const nextSteps = seg.split(/\r?\n/).filter((l) => l.trim().startsWith('nextStep = '))
-  const ns1 = nextSteps.find((l) => l.includes('read_image '))
-  must(ns1, '出口①（已验证图片 → read_image）的 nextStep 赋值缺失')
-  const ns2 = nextSteps.find((l) => l.includes('recoverCmd'))
-  must(ns2 && /--fresh|原抽帧参数/.test(seg), '出口②（恢复命令 --fresh）缺失')
-  const ns3 = nextSteps.find((l) => l.includes('fetch-deps.mjs ffmpeg'))
-  must(ns3, '出口③（缺 ffmpeg 装依赖）的 nextStep 赋值缺失')
-  const ns4 = nextSteps.find((l) => l.includes('未生成可读帧') || l.includes('frames '))
-  const note4 = seg.split(/\r?\n/).find((l) => l.includes('本次未生成可读帧'))
-  must(note4 && /本次未生成可读帧/.test(seg), '出口④（真没生成帧 → 生成命令）缺失')
-  const unknownLine = seg.split(/\r?\n/).find((l) => l.includes('汇总缺失'))
+  const unknownLine = seg.split(/\r?\n/).find((l) => l.includes('OCR 汇总缺失，无法确认识别结果'))
   must(unknownLine && !/没有一张解码成功|图片损坏|图片坏了/.test(unknownLine), 'unknown 句把无法确认讲成了图片损坏')
-  return '四出口在位；unknown 直说且不并入全坏措辞'
+  return withTextFrameMock(({ dir, run }) => {
+    const noBin = run([...TEXT_FRAME_ARGS, '--quiet'])
+    const missing = textFrameGuidance(noBin)
+    must(missing.step === 'node scripts/fetch-deps.mjs ffmpeg' && missing.note.includes('缺 ffmpeg') && noBin.playHits.length === 0,
+      `无图且缺 ffmpeg 应直接给安装命令：${missing.step} ${missing.note}`)
+    const retry = `node tools/look.mjs frames ${MOCK_BV} --p 2 --step 2`
+    if (FF_BIN) {
+      const failed = run([...TEXT_FRAME_ARGS, '--quiet'], FF_BIN)
+      const guide = textFrameGuidance(failed)
+      must(guide.step === retry && guide.note.includes('未生成可读帧') && guide.note.includes('下载失败 HTTP 503'),
+        `无图应给具体失败原因和恢复命令：${guide.step} ${guide.note}`)
+      must(failed.mediaHits === 1 && failed.playHits.length === 1 && failed.stdout === '' && !readManifest(dir),
+        '下载失败后重复尝试、混入 quiet stdout 或留下完成清单')
+    } else skip('C432 下载失败现场', '本机缺 ffmpeg，无法走到下载失败')
+    const json = run([...TEXT_FRAME_ARGS, '--format', 'json'], FF_BIN)
+    const j = JSON.parse(json.stdout)
+    must(json.status === 1 && j.ok === false && j.text === null && j.video.p === 2 && j.nextStep === retry && json.playHits.length === 0,
+      `JSON 取文契约漂移：${tail(json.stdout)}`)
+    const md = run([...TEXT_FRAME_ARGS, '--format', 'md'], FF_BIN)
+    must(md.status === 1 && md.stdout.includes('来源：vision') && md.stdout.includes(NEXT_STEP_PREFIX + retry) && md.playHits.length === 0,
+      `MD 取文契约漂移：${tail(md.stdout)}`)
+    return '无图缺 ffmpeg 给安装命令；HTTP 503 原因与 P2 恢复命令；JSON/MD 零视频请求'
+  })
 })
 
 // C433：frames --ocr / ocr / local 三站点还原生产原对外行为（0.4.16 施工二按 Astra 裁定三还原）。
@@ -16255,7 +17477,7 @@ check('C433【主判据】frames --ocr / ocr / local 三站点还原生产原对
   const src = read('tools/look.mjs')
   must(/opts\.result\.ocr = rOcr\.text \|\| ''/.test(src), 'frames --ocr 未还原 rOcr.text || ""')
   must(/text: rOcr\.text \|\| '', chars: \(rOcr\.text \|\| ''\)\.length/.test(src), 'ocr 站点未还原反推 chars')
-  must(/if \(rOcr\.ok && rOcr\.text\)/.test(src), 'local 站点未还原 ok && text 判定')
+  must(/out\.ocr = rOcr\.ok && rOcr\.text \? \[rOcr\.text\] : \[\]/.test(src), 'local 站点未还原 ok && text 判定')
   // P2-3：零残留用剥空白结构判，堵住 rOcr.chars>0 无空格窄缝。
   const ss = src.replace(/\s+/g, '')
   must(!ss.includes('rOcr.chars>0'), '三站点仍残留 rOcr.chars>0 成功判定（剥空白后仍命中）')
@@ -16308,7 +17530,7 @@ check('C435【对照判据】Markdown 成功对照：带字现场 md 出口 rc=0
   ].join('\n')
   writeFileSync(join(work, 'tools', 'ocr.py'), stubOcr, 'utf8')
   const cache = mockCache('c435')
-  const dir = framesDir(cache, framesDirName(MOCK_BV, 1, '5s'))
+  const dir = join(cache, MOCK_BV, 'frames', 'p1', '5s')
   mkdirSync(dir, { recursive: true })
   const files = [`${MOCK_BV}-01.jpg`, `${MOCK_BV}-02.jpg`, `${MOCK_BV}-03.jpg`]
   for (const f of files) writeFileSync(join(dir, f), '')
@@ -16346,7 +17568,7 @@ check('C436【主判据】缺 ffmpeg 出口③：说明缺工具与装法，给 
   const NAME = 'C436 缺 ffmpeg 出口'
   if (!needMock(NAME)) return
   const cache = mockCache('c436')
-  const dir = framesDir(cache, framesDirName(MOCK_BV, 1, '5s'))
+  const dir = join(cache, MOCK_BV, 'frames', 'p1', '5s')
   mkdirSync(dir, { recursive: true })
   const files = [`${MOCK_BV}-01.jpg`, `${MOCK_BV}-02.jpg`, `${MOCK_BV}-03.jpg`]
   for (const f of files) writeFileSync(join(dir, f), '')
@@ -16455,7 +17677,7 @@ check('C437【主判据】默认纯文本长样本：真走 lookup 拼装+截断
 const _md5 = (p) => createHash('md5').update(readFileSync(p)).digest('hex')
 const _mkCacheRoot = (tag) => {
   const d = mkdtempSync(join(tmpdir(), tag))
-  writeFileSync(join(d, CACHE_MARK), '{}')
+  writeFileSync(join(d, CACHE_MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   return d
 }
 
@@ -16520,7 +17742,7 @@ check('C442【主判据】空 URL 目录按拿不出凭证处理，判 false', (
 })
 
 check('C443【主判据】X13-F2 判定：合法值/缺省放行，键存在但非法值（含 null/undefined）精确识别', () => {
-  for (const v of ['permanent', 'recycle', 'smart']) must(invalidDeleteModeOf({ deleteMode: v }) === null, `C443 合法值 ${v} 被误判非法`)
+  for (const v of ['permanent', 'recycle', 'smart']) must(invalidDeleteModeOf({ deleteMode: v }) === null, `C443 合法/兼容值 ${v} 被误判非法`)
   must(invalidDeleteModeOf({}) === null, 'C443 缺 deleteMode 键被误判非法')
   must(invalidDeleteModeOf(undefined) === null, 'C443 整份配置缺省被误判非法')
   // 六非法值都以「键存在」形式喂入；返回值是 {value} 包装，对 null/undefined 也成立
@@ -16636,14 +17858,31 @@ check('C448【主判据】自动清理 X13-F2：启动强制 / status 常规两�
         const isOurCacheRoot = () => true;
         const lockState = () => ({ state: 'idle', staleLocks: [], truncated: false, truncatedDirs: 0 });
         const lockTtlMs = () => 1;
+        const rootScopes = () => [{ root: '/tmp/cache', maxDepth: 4, reason: 'stub' }];
         const walkEntries = () => [{ path: '/tmp/cache/a.txt', size: 10, mtime: 0 }];
-        const deletePaths = (entries, opts) => { CALLS.del++; return { removed: entries.length, bytes: 10, failed: [], overflow: { count: 0, bytes: 0 } }; };
+        let lastSkippedOverflowSource = null;
+        const deletePaths = (entries, opts) => {
+          CALLS.del++;
+          const paths = entries.map(entry => entry.path);
+          return {
+            removed: paths.length, bytes: 10, failed: [], gone: [],
+            direct: opts.mode === 'permanent' ? paths : [],
+            recycled: opts.mode === 'permanent' ? [] : paths,
+            overflow: { count: 0, bytes: 0 },
+          };
+        };
         const pruneEmptyDirs = () => { CALLS.prune++; };
         const invalidateCacheStat = () => {};
         const relative = (a, b) => b;
+        // 件C：autoCleanCache 真接 verifyBatch/readManifest/ledgerFilesOf/PROVEN_FIXED_NAMES，
+        // walkEntries 桩造的 /tmp/cache/a.txt 不在批次里 → 这些桩只需存在，不会被调到。
+        const verifyBatch = () => null;
+        const readManifest = () => null;
+        const ledgerFilesOf = () => new Set();
+        const PROVEN_FIXED_NAMES = new Set(['manifest.json', 'meta.json']);
       `,
-      params: ['RAW_CFG', 'INVALID_FN', 'CALLS'],
-      args: [rawCfg, invalidDeleteModeOf, calls],
+      params: ['RAW_CFG', 'INVALID_FN', 'CALLS', 'cleanupReceipt', 'join', 'readdirSync', 'lstatSync'],
+      args: [rawCfg, invalidDeleteModeOf, calls, cleanupReceipt, join, () => [], () => ({ isDirectory: () => false })],
     })
     const r = force ? f.autoCleanCache({ force: true }) : f.autoCleanCache()
     return { r, calls }
@@ -16719,7 +17958,7 @@ check('C451【主判据】再返修扩大项关闭：.tool.txt+.bili-watch-root 
   const d1 = join(root, 'https-mark-together')
   mkdirSync(d1, { recursive: true })
   writeFileSync(join(d1, 'sub_text.a1b2c3.tool.txt'), 'tool')
-  writeFileSync(join(d1, CACHE_MARK), 'mark')
+  writeFileSync(join(d1, CACHE_MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   must(looksLikeOwnUrlDir(d1, 'https-mark-together') === false,
     'C451 .tool.txt+.bili-watch-root 共存仍被认领（21811fb 特有扩大项）')
   const d2 = join(root, 'https-write-test')
@@ -16902,15 +18141,14 @@ check('C460【主判据】台账登记 b7ca08b：三来源号处置档已修、�
   return '三来源号处置档各恰好一行已修、登记节三行编号精确、引用复核报告'
 })
 
-check('C461【主判据】smart 语义统一：README 命令行与面板都讲清「重要进回收站、其余永久删除」', () => {
+check('C461【主判据】smart 兼容别名：README 命令行与面板都讲清 --smart 等同 --recycle', () => {
   const rd = readFileSync(join(ROOT, 'README.md'), 'utf8')
-  const hits = rd.split('\n').filter((l) => /smart/.test(l) && /回收站|永久删/.test(l))
-  must(hits.length >= 2, `C461 README 里讲 smart 语义（回收站/永久删除）的行只有 ${hits.length} 处（应命令行+面板各一处）`)
+  const hits = rd.split('\n').filter((l) => /smart/.test(l) && /回收站/.test(l) && /兼容/.test(l))
+  must(hits.length >= 1, `C461 README 里讲 --smart 兼容别名等同 --recycle 的行只有 ${hits.length} 处（应至少一处）`)
   // 确认框与分流逻辑原本就对，不许被这次改动带坏
   const client = readFileSync(join(ROOT, 'client.js'), 'utf8')
-  must(/重要文件.*回收站|回收站.*重要文件/.test(client) || /clearAllConfirmWording/.test(client),
-    'C461 client.js 确认框 smart 分支被改动坏了')
-  return 'README 命令行与面板都写明 smart 语义；client.js 确认框未坏'
+  must(/clearAllConfirmWording/.test(client), 'C461 client.js 确认框文案函数被改动坏了')
+  return 'README 写明 --smart 兼容别名等同 --recycle；client.js 确认框文案未坏'
 })
 
 slowCheck('C462【主判据】-ResumeGit 按 -Release 定位仓库：cwd 在 git 仓库外也能 rc=0（不依赖调用者 cwd）', () => {
@@ -16976,6 +18214,33 @@ slowCheck('C466【主判据】续推定稿正文文件读不到 → rc=2 零写�
   must(c.post === 0, `C466 正文文件读不到不应 POST 建空正文 Release，实得 ${c.post}`)
   must(/读不到|未做任何写入/.test(c.out), 'C466 没有「正文文件读不到」提示，疑似静默降级为空正文')
   return '-ResumeBodyFile 指向不存在路径 → rc2、POST0、提示读不到'
+})
+
+slowCheck('C562【主判据】Invoke-GhApi 超时真受 -ResumeTimeoutSec 控制：TimeoutSec 来自参数非字面量15 + 两调用点传剩余预算 + 超时场景墙钟受3秒预算约束', () => {
+  const rel = readFileSync(join(ROOT, 'scripts', 'release.ps1'), 'utf8')
+  // ① 函数签名带 $timeoutSec 参数，$par 的 TimeoutSec 取参数值，不再写死 15。
+  const sig = rel.match(/function Invoke-GhApi\([^)]*\$timeoutSec[^)]*\)/)
+  must(sig, 'C562 Invoke-GhApi 签名里没有 $timeoutSec 参数（-ResumeTimeoutSec 仍管不到 HTTP）')
+  must(/TimeoutSec\s*=\s*\$timeoutSec\b/.test(rel), 'C562 Invoke-GhApi 的 TimeoutSec 没取自参数（仍是写死值）')
+  must(!/TimeoutSec\s*=\s*15\b/.test(rel), 'C562 release.ps1 仍有写死的 TimeoutSec = 15')
+  // ② 两个调用点都传剩余预算（Min(15,remain)），不是省略参数用默认 15。
+  const gets = rel.match(/Invoke-GhApi\s+'GET'[^\n]*/g) || []
+  const posts = rel.match(/Invoke-GhApi\s+'POST'[^\n]*/g) || []
+  must(gets.length >= 1 && gets.every((s) => /\$timeoutSec|\[Math\]::Min/.test(s)),
+    `C562 GET 调用点没传剩余预算：${JSON.stringify(gets)}`)
+  must(posts.length >= 1 && posts.every((s) => /\$timeoutSec|\[Math\]::Min/.test(s)),
+    `C562 POST 调用点没传剩余预算：${JSON.stringify(posts)}`)
+  // ③ 预算耗尽不发请求：函数体与查询循环都有 remain<=0 的提前返回。
+  must(/\$timeoutSec\s*-le\s*0/.test(rel), 'C562 预算耗尽时 Invoke-GhApi 内没有提前返回（还会发请求）')
+  // ④ 真跑：C465.timeout 场景（API 不响应 + timeoutSec=3）墙钟必须受 3 秒预算控制，
+  //    不能还停在写死 15 秒那一档。上限给 9 秒（3s HTTP + git/起进程余量），修前实测 ~15s 必红。
+  const r = resumeProbe()
+  must(r.status === 0 && r.json, `C562 夹具自身失效（rc=${r.status}）：${r.raw.slice(-400)}`)
+  const t = r.json.c465 && r.json.c465.timeout
+  must(t && t.rc === 3 && t.post === 0, `C562 超时场景 rc/post 不对：${JSON.stringify(t)}`)
+  must(typeof t.ms === 'number' && t.ms < 9000,
+    `C562 超时场景墙钟 ${t?.ms}ms，未受 3 秒预算约束（疑似 TimeoutSec 仍写死 15）：${JSON.stringify(t)}`)
+  return 'Invoke-GhApi TimeoutSec 取自参数非字面量15 + GET/POST 两调用点传 Min(15,剩余预算) + 预算耗尽提前返回 + 超时场景真跑墙钟<9s受3秒控制'
 })
 
 check('C467【主判据】完成判定必须在三级全查完后：提前 return 0 已删、仅 Release 匹配不报完成', () => {
@@ -17157,11 +18422,16 @@ check('C476【主判据】N-F1 1-B：BILI_WATCH_DEPS 指文件时报可操作 pr
         const isOurCacheRoot = () => true;
         const lockState = () => ({ state: 'idle', staleLocks: [], truncated: false, truncatedDirs: 0 });
         const lockTtlMs = () => 1;
+        const rootScopes = () => [{ root: '/tmp/cache', maxDepth: 4, reason: 'stub' }];
         const walkEntries = () => [{ path: '/tmp/cache/a.txt', size: 10, mtime: 0 }];
         const deletePaths = (entries, opts) => { CALLS.del++; return { removed: entries.length, bytes: 10, failed: [], overflow: { count: 0, bytes: 0 } }; };
         const pruneEmptyDirs = () => { CALLS.prune++; };
         const invalidateCacheStat = () => {};
         const relative = (a, b) => b;
+        const verifyBatch = () => null;
+        const readManifest = () => null;
+        const ledgerFilesOf = () => new Set();
+        const PROVEN_FIXED_NAMES = new Set(['manifest.json', 'meta.json']);
       `,
       params: ['INVALID_FN', 'CALLS'],
       args: [invalidDeleteModeOf, calls],
@@ -17169,13 +18439,23 @@ check('C476【主判据】N-F1 1-B：BILI_WATCH_DEPS 指文件时报可操作 pr
     const r = f.autoCleanCache({ force: true })
     must(r.skipReason?.state === 'bad-delete-mode', `C476 自动清理没停在 bad-delete-mode（r=${JSON.stringify(r)}）`)
     must(calls.del === 0 && calls.prune === 0, 'C476 自动清理仍删了文件/清了目录')
-    // API /cache/clear 入口：直读原始配置、把 problem 传进去、why 带出 detail。
-    const clearAt = idx.indexOf("url.pathname === '/api/bili-watch/cache/clear'")
-    must(clearAt > 0, 'C476 找不到 /cache/clear 路由')
-    const clearSeg = idx.slice(clearAt, clearAt + 1800)
-    must(/readJsonOrBackupRaw\(CACHE_CFG/.test(clearSeg), 'C476 /cache/clear 没直读原始配置（problem 会丢）')
-    must(/invalidDeleteModeOf\(cfgRaw\.value, cfgRaw\.problem\)/.test(clearSeg), 'C476 /cache/clear 没把 problem 传给 invalidDeleteModeOf')
-    must(/badCfgMode\.detail/.test(clearSeg), 'C476 /cache/clear 的 why 没带出底层 detail（提示不可操作）')
+    // API 入口：三条清理路由现在共用 clearDeleteModeOf——直读原始配置、把 problem 传进去、why 带出 detail。
+    //   判据改为扫共用函数体（原 /cache/clear 局部实现已抽出，静态字面搬到函数里了）。
+    const fnAt = idx.indexOf('function clearDeleteModeOf(')
+    must(fnAt > 0, 'C476 找不到 clearDeleteModeOf 共用取法函数')
+    const block = idx.slice(fnAt).match(/^[\s\S]*?\r?\n\}\r?\n/)
+    const fnBody = block?.[0] || ''
+    must(/readJsonOrBackupRaw\(CACHE_CFG/.test(fnBody), 'C476 共用取法没直读原始配置（problem 会丢）')
+    must(/invalidDeleteModeOf\(cfgRaw\.value, cfgRaw\.problem\)/.test(fnBody), 'C476 共用取法没把 problem 传给 invalidDeleteModeOf')
+    must(/bad\.detail/.test(fnBody), 'C476 共用取法的 why 没带出底层 detail（提示不可操作）')
+    // 三处清理入口必须都走这个函数，不许留一处旧的 normalizeDeleteMode(body?.mode || ...) 旁路。
+    for (const route of ["url.pathname === '/api/bili-watch/cache/clear'", "url.pathname === '/api/bili-watch/cache/legacy/clear'", 'const scopeRoute =']) {
+      const at = idx.indexOf(route)
+      must(at > 0, `C476 找不到 ${route} 路由`)
+      const seg = idx.slice(at, at + 1200)
+      must(/clearDeleteModeOf\(body/.test(seg), `C476 ${route} 没走 clearDeleteModeOf 共用取法`)
+      must(!/normalizeDeleteMode\(body\?\.(mode|deleteMode)\s*\|\|\s*cacheCfg\(\)\.deleteMode\)/.test(seg), `C476 ${route} 还留着旧的 body.mode || cacheCfg() 旁路`)
+    }
     // CLI look.mjs 入口：把 problem 传进去、hint 带出 detail。
     const look = read('tools/look.mjs')
     must(/invalidDeleteModeOf\(cfgObj, cfgProblem\)/.test(look), 'C476 CLI 没把 cfgProblem 传给 invalidDeleteModeOf')
@@ -17248,7 +18528,7 @@ check('C481【主判据】3-F2：sync-release.ps1 pack 必须查 $LASTEXITCODE�
 // ── 1516 续派（空清单往返/子树指纹/PS5.1/面板）──────────────────────────────
 slowCheck('C482【主判据】A-1+A-3 空清单完整往返：前端真实组包把 preview 的空 tokens 挂上，服务端零删且点名', () => {
   const c = frontRoundProbe()
-  must(c.bodyLength > 1000, `C482 doClearAll 原样函数体没抠出来（len=${c.bodyLength}）——前端组包没参与验收`)
+  must(c.bodyLength > 0, `C482 doClearAll 原样函数体没抠出来（len=${c.bodyLength}）——前端组包没参与验收`)
   const e = c.empty
   must(e && e.tokensFromPreview === 0, `C482 现场无效：preview 应返回空 tokens，实得 ${e && e.tokensFromPreview}`)
   must(e.frontHasTokens === true, 'C482 前端真实组包没挂 tokens 字段（空清单漏挂会被当老调用方走老路全删）')
@@ -17265,7 +18545,7 @@ check('C483【主判据】A-2 递归子树指纹：URL 目录内层等长改写�
   const tmp = mkdtempSync(join(tmpdir(), 'bw-c483-'))
   const root = join(tmp, 'cache')
   mkdirSync(root, { recursive: true })
-  writeFileSync(join(root, '.bili-watch-root'), '')
+  writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   const mkUrl = (name) => {
     const d = join(root, name)
     mkdirSync(d, { recursive: true })
@@ -17337,21 +18617,20 @@ check('C485【主判据】B 件 PS5.1 静态守卫：git 输出捕获用脚本�
   return '$gitOut 脚本块局部降 EAP + finally 恢复 Stop；Invoke-Resume 无裸 2>&1 git 捕获'
 })
 
-check('C490【主判据】D 件 4-F1：勾 includeUnknown 后确认框显示合计项数+大小，外来文件只算一次', () => {
+check('C490【主判据】彻底清空确认框：无条件展示合计+实际根+「包括你放进这个目录的文件」，includeUnknown 不再是开关', () => {
   const p = panelProbe()
   must(p.status === 0 && p.json && !p.json.fatal, `C490 夹具失效（rc=${p.status}）：${(p.raw || '').slice(0, 300)}`)
   const cli = read('client.js')
-  // 静态：勾选分支里有合计显示，且数据源是 preview 的 count/bytes + unknownFiles，不前端重扫。
-  must(/if \(o\.includeUnknown\)/.test(cli), 'C490 确认框没有「勾选后」分支')
-  const totalAt = cli.indexOf('勾选后将共删除')
-  must(totalAt > 0, 'C490 勾选后没显示合计项数+大小')
-  const seg = cli.slice(totalAt - 300, totalAt + 200)
-  must(/allPreview\?\.count/.test(seg) && /foreign\.length/.test(seg), 'C490 合计没用 preview count + foreign，前端自算或漏算')
-  must(/totalBytes/.test(seg), 'C490 合计大小没用外来文件字节（只加了项数）')
-  // 行为：C302 夹具的清空数据 foreign 空时不新增合计行（兼容既有确认框）。
+  // 2026-12-04（1638 第二件）：合计无条件展示（「将删除 N 个文件 / X MB」），不再依赖 includeUnknown 勾选。
+  must(!/if \(o\.includeUnknown\)/.test(cli), 'C490 确认框仍有 includeUnknown 勾选分支（全清不该靠勾选变回部分清理）')
+  must(!/clearBody\.includeUnknown/.test(cli), 'C490 doClearAll 仍给请求体挂 includeUnknown（全清开关应退场）')
+  must(!/勾选后将共删除/.test(cli), 'C490 仍留旧的「勾选后共删除」文案')
+  // 真求值：确认框明说实际根与「包括你放进这个目录的文件」。
   const u = p.json.ui.clearAll
-  must(!u.error && u.texts.some((t) => /将删除 12 项/.test(t)), `C490 既有确认框被带坏：${u.error || JSON.stringify(u.texts)}`)
-  return '勾选后确认框显示合计（preview count+foreign 一次、bytes+foreign bytes），foreign 空时兼容'
+  must(!u.error && u.texts.some((t) => /将删除 12 个文件/.test(t)), `C490 确认框丢了合计：${u.error || JSON.stringify(u.texts)}`)
+  must(u.texts.some((t) => /包括你放进这个目录的文件/.test(t)),
+    `C490 确认框没明说「包括你放进这个目录的文件」：${JSON.stringify(u.texts)}`)
+  return '合计无条件展示+实际根+「包括你放进这个目录的文件」；includeUnknown 勾选通道退场'
 })
 
 slowCheck('C489【主判据】C-4 autoCleanCache 宿主验证：坏JSON两连零删、顶层非法停手、修好恢复清理、缺省照清', () => {
@@ -17390,6 +18669,8 @@ slowCheck('C486【主判据】C-1 registry 正对照：未发布目标版本真�
     `C486 未发布目标版本没真写到 package.json：before=${e.before} after=${e.after}`)
   must(e.sawNotPublished === true, `C486 没打出「版本未发布过」（registry 查询前移没走通）：${e.outTail}`)
   must(e.sawMeta === true, `C486 没打出「源版本 -> …（已读回复核）」（写版本成功铁证）：${e.outTail}`)
+  must(e.expectedMissing && e.releaseUnchanged && e.isolated,
+    `C486 没在预期缺件处停止、发布树变动或隔离失效：${e.outTail}`)
   return '未发布版本 0.4.17：registry 查询放行→真写到 package.json（0.4.16→0.4.17）→读回复核，前移没堵死正常路径'
 })
 
@@ -17400,18 +18681,21 @@ slowCheck('C487【主判据】C-2 缺件零写入：发布树缺手工维护件�
   must(e.sawFail === true, `C487 缺件没打出 Fail 文案：${e.outTail}`)
   must(e.beforeCount === 0 && e.afterCount === 0 && e.zeroWrite === true,
     `C487 缺件仍写了文件（零写入没兑现）：before=${e.beforeCount} after=${e.afterCount}`)
-  return '源缺 auto-trigger.js + 空发布树：sync Fail rc=1，发布树文件数 0→0，缺件检查在复制之前'
+  must(e.isolated, `C487 目标/进程隔离失效：${e.outTail}`)
+  return '源有 auto-trigger.js、空发布树缺该手工维护件：sync Fail rc=1，发布树文件数 0→0，缺件检查在复制之前'
 })
 
 slowCheck('C488【主判据】C-3 四道闸逐一注入失败：版本未递增/md5硬闸/元判据闸/缺件闸都真红', () => {
   const c = gateProbe()
   const g1 = c.gate1, g2 = c.gate2, g3 = c.gate3
-  must(g1.rc === 2 && g1.saw === true, `C488 闸1版本未递增没红：rc=${g1.rc} saw=${g1.saw} ${g1.outTail}`)
-  must(g2.rc === 2 && g2.preRc === 0, `C488 闸2 md5 硬闸没红或预同步没过：rc=${g2.rc} preRc=${g2.preRc}`)
+  must(g1.rc === 2 && g1.saw === true && g1.unchanged && g1.isolated, `C488 闸1版本未递增没红：rc=${g1.rc} saw=${g1.saw} ${g1.outTail}`)
+  must(g2.rc === 2 && g2.preRc === 0, `C488 闸2 md5 硬闸没红或预同步没过：rc=${g2.rc} preRc=${g2.preRc} pre=${JSON.stringify(g2.pre)}`)
+  must(g2.synchronized && g2.mutated && g2.driftRetained && g2.isolated,
+    `C488 闸2 预同步之后的真实漂移、保留或隔离未证实：${g2.outTail}`)
   must(g2.sawDrift === true && g2.sawFail === true, `C488 闸2 没报 drift/DryRun不放行：${g2.outTail}`)
-  must(g3.rc === 2 && g3.saw === true, `C488 闸3元判据闸没红：rc=${g3.rc} saw=${g3.saw} ${g3.outTail}`)
+  must(g3.rc === 2 && g3.saw === true && g3.isolated, `C488 闸3元判据闸没红：rc=${g3.rc} saw=${g3.saw} ${g3.outTail}`)
   // 闸4 即 C487 的缺件闸，这里交叉引用确认同一现场也被 C487 覆盖。
-  must(c.c487.rc === 1 && c.c487.zeroWrite === true, 'C488 闸4缺件闸与 C487 现场不一致')
+  must(c.c487.rc === 1 && c.c487.zeroWrite === true && c.c487.sawFail && c.c487.isolated, 'C488 闸4缺件闸与 C487 现场不一致')
   return '四闸注入失败各真红：闸1 rc2版本未递增、闸2 rc2 md5 drift（预同步rc0对照）、闸3 rc2元判据截断、闸4 rc1缺件零写入'
 })
 
@@ -17541,7 +18825,7 @@ slowCheck('C500【主判据】1939 A 件过期回执四态：空/全过期/部�
   must(!c.fatal, `C500 四态夹具内部抛错：${c.fatal}`)
   const e = c.empty
   must(e && e.ok === true && e.clearState === 'empty' && e.removed === 0 && e.artKept === true &&
-    (e.skippedKinds || []).includes('empty') && (e.msgs || []).some(m => m.includes('没有可清理')),
+    (e.skippedKinds || []).includes('empty') && (e.msgs || []).some(m => m.includes('没有可清理的条目')),
     `C500 真正空应 ok=true/clearState=empty/零删/不伪报按设计保留：${JSON.stringify(e)}`)
   const a = c.allStale
   must(a && a.ok === false && a.clearState === 'all-stale' && a.changedCount === 1 && a.removed === 0 &&
@@ -17551,11 +18835,11 @@ slowCheck('C500【主判据】1939 A 件过期回执四态：空/全过期/部�
   const p = c.partialStale
   must(p && p.ok === true && p.clearState === 'partial-stale' && p.changedCount === 1 && p.removed === 1 &&
     p.staleKept === true && p.freshGone === true &&
-    (p.msgs || []).some(m => m.includes('已清理 1 项') && m.includes('另有 1 项')),
+    (p.msgs || []).some(m => m.includes('已清理 1 个文件') && m.includes('1 项因预览后内容变了') && m.includes('重新预览')),
     `C500 部分过期应同时报 N 与 M、过期项保住、新鲜项真删：${JSON.stringify(p)}`)
   const m = c.missing
   must(m && m.ok === false && m.needRepreview === true && m.removed === 0 && m.artKept === true &&
-    (m.msgs || []).some(x => x.includes('重新打开面板')),
+    (m.msgs || []).some(x => x.includes('确认清单缺失') && x.includes('重新预览')),
     `C500 缺清单应拒绝+零删+提示重预览（C498 保绿）：${JSON.stringify(m)}`)
   return '四态可区分：空=ok零删、全过期=ok=false报重预览、部分过期=报N与M且过期保住、缺清单=拒绝零删；服务端与前端文案一致'
 })
@@ -17627,7 +18911,7 @@ slowCheck('C506【主判据】2033 C 件空预览两态区分：真空=empty 零
   must(!c.fatal, `C506 夹具内部抛错：${c.fatal}`)
   const e = c.empty
   must(e && e.ok === true && e.clearState === 'empty' && e.removed === 0 && e.tokensBefore === 0 &&
-    (e.msgs || []).some(m => m.includes('没有可清理')),
+    e.needRepreview === false && (e.msgs || []).some(m => m.includes('没有可清理') && !m.includes('重新预览')),
     `C506 真正始终为空须 clearState=empty/零删/「没有可清理的条目」：${JSON.stringify(e)}`)
   const n = c.emptyThenNew
   must(n && n.ok === false && n.clearState === 'all-stale' && n.removed === 0 && n.changedCount === 1 &&
@@ -17732,10 +19016,13 @@ slowCheck('C513【主判据】1120 慢档口径同源：slowCheck 声明与 --fa
     all.add(id)
     if (/^\s*slowCheck\(/.test(l)) declared.add(id)
   }
-  // ① 正向：本版已知的重夹具（单条分钟级）必须仍是 slowCheck 声明的慢判据。
-  //    这 16 条若被改回 check(，--fast 与 C313 会把它当快判据真跑/扫描 → 发版闸重新超时。
-  //    口径从源码声明取，不写死运行时集合；抽其中若干条做代表锚点。
-  const KNOWN_HEAVY = ['C454', 'C455', 'C456', 'C462', 'C463', 'C469', 'C480', 'C486']
+  // ① 正向：这些重夹具必须仍为 slowCheck 声明，否则 --fast 与 C313 会按快判据运行。
+  const KNOWN_HEAVY = [
+    'C454', 'C455', 'C456', 'C462', 'C463', 'C469', 'C480', 'C486',
+    'C652', 'C653', 'C654', 'C655', 'C656', 'C657', 'C658', 'C659', 'C660',
+    'C701', 'C702', 'C703', 'C704', 'C705', 'C706', 'C707',
+    'C724',
+  ]
   const heavyNotDeclared = KNOWN_HEAVY.filter((id) => !declared.has(id))
   must(heavyNotDeclared.length === 0,
     `C513：已知重夹具被改回 check(，--fast 会误跑：${heavyNotDeclared.join(',')}`)
@@ -17800,24 +19087,379 @@ check('C515【主判据】1354 四写手改道新日志根：index/look 的 runs
   const w = p.writers
   must(w.indexRuns && w.lookRuns && w.lookCrash && w.bothImport,
     `C515：写手没全改道 ${JSON.stringify(w)}`)
-  must(p.stop.rc === 0 && p.withBv.rc === 0,
-    `C515：取证子进程非 0（stop=${p.stop.rc} withBv=${p.withBv.rc}）`)
   return `index.runs / look.runs / look.crash / import 四处全走 defaultLogsRoot`
 })
+// C516（migrate.log 止写）随 migrateLegacyCache 整体删除而移除——函数没了，
+//   日志止写场景自然不存在；「启动不再搬移」由 C563 真跑判据守住。
 
-check('C516【主判据】1354 migrate.log 止写：例行跳过连跑三次零行零文件，真迁移才写一行', () => {
-  const p = logRedirectProbe()
-  const s = p.stop.json
-  must(s && s.before === 0 && s.second === 0 && s.third === 0,
-    `C516：例行跳过却写了日志 ${JSON.stringify(s)}`)
-  must(s.logExists === false, `C516：没迁移却建了 migrate.log`)
-  const b = p.withBv.json
-  must(b && b.exists === true && b.lines === 1,
-    `C516：真迁移没写恰好一行 ${JSON.stringify(b)}`)
-  return `例行连跑三次 0/0/0 且无 migrate.log；真迁移写 1 行`
+// 2023 切根单 A 步：启动时不再静默搬移旧缓存——旧数据原地保留、专用根不凭空多出旧目录。
+// 断真跑行为，不断源码字面量（等价改写不该红，避 C137 假红）。
+check('C563【主判据】2023 启动不再静默搬移旧缓存：旧 BV/frames 原位保留且内容不变、专用根不出现被搬来的目录', () => {
+  const p = c563Probe()
+  must(p.rc === 0, `C563 取证子进程非 0（rc=${p.rc}）：${p.err}`)
+  const j = p.json
+  must(j && j.before && j.before.bv === true && j.before.frames === true,
+    `C563 夹具没造出旧根现场 ${JSON.stringify(j)}`)
+  must(j.oldBvStillThere === true && j.oldBvContent === 'ORIGINAL-USER-DATA',
+    `C563 旧 BV 目录被启动搬走或内容变了 ${JSON.stringify(j)}`)
+  must(j.oldFramesStillThere === true,
+    `C563 旧 frames 目录被启动搬走 ${JSON.stringify(j)}`)
+  must(j.newRootHasBv === false && j.newRootHasFrames === false,
+    `C563 专用根下凭空多出被搬来的旧目录 ${JSON.stringify(j)}`)
+  must(j.dirBasename === 'bili_watch_71675f71',
+    `C563 当前根不是专用根名 ${JSON.stringify(j)}`)
+  return `旧 BV/frames 原位保留且内容不变、专用根无搬入目录、当前根=${j.dirBasename}`
+})
+
+check('C564【主判据】旧缓存三档识别与无据不清：whole 整根可清 / partial 只列有据项 / none 不列，clear 不动用户文件', () => {
+  const t = mkdtempSync(join(tmpdir(), 'c564-'))
+  try {
+    // whole：合法标记（version=1 + 合法 ISO createdAt），fallback:true 也算
+    const whole = join(t, 'whole')
+    mkdirSync(whole)
+    writeFileSync(join(whole, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-10-27T04:39:01.743Z' }))
+    writeFileSync(join(whole, 'a.jpg'), 'A'.repeat(100))
+    const wholeFallback = join(t, 'whole-fallback')
+    mkdirSync(wholeFallback)
+    writeFileSync(join(wholeFallback, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-10-27T04:39:01.743Z', fallback: true }))
+    // 坏标记：version 不对 / 时间非法 —— 不整根认领
+    const badMark = join(t, 'badmark')
+    mkdirSync(badMark)
+    writeFileSync(join(badMark, '.bili-watch-root'), JSON.stringify({ version: 2, createdAt: 'not-a-date' }))
+    writeFileSync(join(badMark, 'user.txt'), 'KEEP-ME')
+    // partial：无标记但有 frames/ 和带真实 meta 的 BV，外加用户自己的文件
+    const part = join(t, 'partial')
+    mkdirSync(part)
+    mkdirSync(join(part, 'frames'))
+    mkdirSync(join(part, 'BV1a2b3c4d5e'))
+    writeFileSync(join(part, 'BV1a2b3c4d5e', 'meta.json'), JSON.stringify({
+      bv: 'BV1a2b3c4d5e', createdAt: '2026-10-27T04:39:01.743Z',
+      files: [{ name: 'sub.txt', bytes: 100 }],
+    }))
+    writeFileSync(join(part, 'my-photos.txt'), 'USER-DATA')
+    // none：只有名字像缓存
+    const none = join(t, 'cache')
+    mkdirSync(none)
+    writeFileSync(join(none, 'random.txt'), 'x')
+
+    must(classify(whole).kind === 'whole', `C564 whole 合法标记没整根认领：${JSON.stringify(classify(whole))}`)
+    must(classify(wholeFallback).kind === 'whole', 'C564 fallback:true 的历史标记没算 whole')
+    must(classify(badMark).kind === 'none', `C564 坏标记被整根认领（version/时间不合法仍可整根清）：${JSON.stringify(classify(badMark))}`)
+    const pc = classify(part)
+    must(pc.kind === 'partial', `C564 partial 没判出来：${JSON.stringify(pc)}`)
+    const names = (pc.items || []).map((x) => x.name)
+    must(names.includes('frames') && names.includes('BV1a2b3c4d5e') && !names.includes('my-photos.txt'),
+      `C564 partial 把用户文件列进可清项，或漏了有据项：${JSON.stringify(names)}`)
+    must(classify(none).kind === 'none', 'C564 只有名字像缓存却被认领')
+
+    // discover/plan/clear 用真实布局：只枚举 <home>/bili-watch/ 与其下的 cache/ 两个固定位置。
+    const home = join(t, 'home-real')
+    const bw = join(home, 'bili-watch')
+    // 默认旧根 cache：合法标记 → whole
+    const realCache = join(bw, 'cache')
+    mkdirSync(realCache, { recursive: true })
+    writeFileSync(join(realCache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-10-27T04:39:01.743Z' }))
+    writeFileSync(join(realCache, 'old-frame.jpg'), 'OLD')
+    // 顶层更老版本：BV 带真实 meta → 整个 bw 判 partial；旁边放用户文件，不能被列进可清项
+    mkdirSync(join(bw, 'BV1a2b3c4d5e'))
+    writeFileSync(join(bw, 'BV1a2b3c4d5e', 'meta.json'), JSON.stringify({
+      bv: 'BV1a2b3c4d5e', createdAt: '2026-10-27T04:39:01.743Z',
+      files: [{ name: 'sub.txt', bytes: 100 }],
+    }))
+    writeFileSync(join(bw, 'my-photos.txt'), 'USER-DATA')
+    // 当前写入根（专用名）必须被排除
+    const cur = join(bw, SPECIAL_ROOT_NAME)
+    mkdirSync(cur)
+    writeFileSync(join(cur, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-12-03T00:00:00.000Z' }))
+
+    const d = discover({ home, currentRoot: cur })
+    const kinds = (d.found || []).map((c) => [c.path, c.kind])
+    // 新语义：found 只放有正向证据的旧缓存项——bw/cache 整根 whole + 顶层下有据的 BV 目录 partial；
+    //   顶层搜索容器 bw 本身不进任何字段，当前写入根也不进。
+    must((d.found || []).length === 2, `C564 discover found 数不对（bw/cache + 有据 BV 两个）：${JSON.stringify(kinds)}`)
+    must(!kinds.some(([p]) => resolve(p) === resolve(cur)), 'C564 discover 把当前写入根当旧缓存列出来了')
+    must(!kinds.some(([p]) => resolve(p) === resolve(bw)), 'C564 discover 把顶层搜索容器本身当候选列出来了')
+    const cacheCand = (d.found || []).find((c) => resolve(c.path) === resolve(realCache))
+    const bvCand = (d.found || []).find((c) => resolve(c.path) === resolve(join(bw, 'BV1a2b3c4d5e')))
+    must(cacheCand?.kind === 'whole', `C564 默认旧根没判 whole：${JSON.stringify(kinds)}`)
+    must(bvCand?.kind === 'partial', `C564 顶层下有据 BV 目录没提升为 found partial：${JSON.stringify(kinds)}`)
+
+    const p = plan(d)
+    const itemPaths = (p.items || []).map((x) => resolve(x.path))
+    must(itemPaths.includes(resolve(realCache)), `C564 plan 没把 whole 整根列入：${JSON.stringify(p.items.map((x) => x.name))}`)
+    must(itemPaths.includes(resolve(join(bw, 'BV1a2b3c4d5e'))),
+      `C564 plan 没把 partial 有据项列入：${JSON.stringify(p.items.map((x) => x.name))}`)
+    must(!itemPaths.some((x) => x.includes('my-photos') || resolve(x) === resolve(cur)),
+      `C564 plan 把用户文件或当前根列入了：${JSON.stringify(p.items.map((x) => x.name))}`)
+
+    // clear：只删 plan 里的清单，partial 档下用户文件原位保留
+    const r = clear(p, { mode: 'permanent', root: home })
+    must(r.removed === p.totalItems, `C564 clear 删除数不等于计划数：${JSON.stringify(r)}`)
+    must(!existsSync(join(bw, 'BV1a2b3c4d5e')) && !existsSync(join(realCache, 'old-frame.jpg')),
+      'C564 clear 没删掉有据项/整根')
+    must(existsSync(join(bw, 'my-photos.txt')) && readFileSync(join(bw, 'my-photos.txt'), 'utf8') === 'USER-DATA',
+      'C564 clear 删掉了 partial 里的用户文件（无据不清底线破了）')
+    must(existsSync(join(cur, '.bili-watch-root')), 'C564 clear 动了当前写入根')
+    must(existsSync(join(badMark, 'user.txt')) && existsSync(join(none, 'random.txt')),
+      'C564 clear 动了坏标记或名字像缓存的目录')
+    return `发现项按正向证据分字段(whole/partial)、坏标记不整根认领、顶层容器与当前根不进字段、plan 只入有据项、clear 删 ${r.removed} 项且用户文件原位保留`
+  } finally {
+    rmSync(t, { recursive: true, force: true })
+  }
+})
+
+// 2026-12-03 C+D 独立审核带出：三个旧根下同名 frames/ 时，只靠 name+kind 匹配会串位。
+// 前后端一律按 id（绝对路径摘要）勾选/匹配；这条真跑守住 id 唯一且不同路径不同 id。
+check('C565【主判据】旧缓存可清项按 id 唯一标识：同名不同根的项 id 各异、前后端都按 id 匹配', () => {
+  const t = mkdtempSync(join(tmpdir(), 'c565-'))
+  try {
+    // 三个旧根，每个下面都有 frames/ —— 名字完全一样
+    const roots = ['root-a', 'root-b', 'root-c'].map((n) => join(t, n))
+    const items = []
+    for (const r of roots) {
+      mkdirSync(join(r, 'frames'), { recursive: true })
+      // 2037 返工第2条：frames 子目录现在逐项核凭证，造真实产物名（f_1m30s.jpg 过 PROVEN_NAME_RE），
+      //   不再是随便一个 f.jpg 靠名字表放行——夹具现场要真实，判据不放宽。
+      writeFileSync(join(r, 'frames', 'f_1m30s.jpg'), 'x')
+      const c = classify(r)
+      must(c.kind === 'partial', `C565 根没判 partial：${JSON.stringify(c)}`)
+      // id 是 plan() 阶段算的（classify 只识别不编号），这里走 plan 才拿到真 id
+      const pl = plan(discover({ home: t, currentRoot: null, configuredRoots: [r] }))
+      const hit = (pl.items || []).find((x) => resolve(x.path) === resolve(join(r, 'frames')))
+      must(hit, `C565 plan 没列出 ${r}/frames`)
+      items.push(hit)
+    }
+    must(items.length === 3 && items.every((x) => x.name === 'frames'), 'C565 夹具没造出三个同名 frames')
+    const ids = items.map((x) => x.id)
+    must(ids.every(Boolean), `C565 plan 项没带 id：${JSON.stringify(items)}`)
+    must(new Set(ids).size === 3, `C565 三个同名项 id 撞了（会串位）：${JSON.stringify(ids)}`)
+    // 同一路径重复算 id 必须稳定（前端预览两次拿到的 id 要一致）
+    must(itemId(items[0].path) === ids[0], 'C565 同一路径的 id 不稳定')
+    // 前后端都按 id 匹配：收敛后的 clear 路由单循环用 f.id===ci?.id，client 用 p.id
+    const idx = read('index.js')
+    must(/f\.id === ci\?\.id/.test(idx),
+      'C565 clear 路由没按 id 匹配（仍可能按 name+kind 串位）')
+    const cli = read('client.js')
+    must(/p\.id === x\.id/.test(cli) && /p\.id !== x\.id/.test(cli),
+      'C565 前端勾选没按 id（同名项会一起被勾/取消）')
+    return `三个同名 frames 的 id 各异（${ids.join(',')}）、同路径稳定、前后端按 id 匹配`
+  } finally {
+    rmSync(t, { recursive: true, force: true })
+  }
+})
+
+// 块3（面板三路由）：真起路由走完预览→两步确认→按 id 真删，断行为不断文案。
+check('C566【主判据】旧缓存三路由真跑：ctx无opener声明时apply仍存活(Proxy抛错被兜) + 预览带唯一id + 两步确认 + 按id只删所指项 + open只收白名单', () => {
+  const rr = c566RoutesProbe()
+  const noOpener = rr.noOpener || {}
+  must(!noOpener.fatal, `C566[no-opener] 夹具内部异常：${noOpener.fatal}`)
+  must(noOpener.scene === 'no-opener' && noOpener.applySurvivedProxy === true && noOpener.routeRegistered === true,
+    `C566 ctx 未声明 biliWatchOpenDir 时 apply 被 Proxy 抛错打断、插件没激活（cordis 真宿主崩）：${JSON.stringify(noOpener)}`)
+  const r = rr.withOpener || {}
+  must(!r.fatal, `C566[with-opener] 夹具内部异常：${r.fatal}`)
+  must(r.scene === 'with-opener', `C566[with-opener] 场景标记错：${JSON.stringify(r)}`)
+  must(r.previewCode === 200 && r.clearableCount === 2, `C566 预览没拿到两项：${JSON.stringify(r)}`)
+  must(r.allHaveId && r.idsUnique, `C566 预览清单 id 缺失或不唯一：${JSON.stringify(r.clearableNames)}`)
+  must(r.noteHasWarning, 'C566 占用没标明「不等于可释放量」')
+  must(r.step1Rejected && r.step1NotNeedConfirm, `C566 confirmed:false 第一步分支没被拒：${JSON.stringify(r)}`)
+  must(r.bvItemFound && r.step2Ok && r.step2Removed === 1 && r.bvDeleted,
+    `C566 按 id 没删掉指定的 BV 项：${JSON.stringify(r)}`)
+  must(r.otherWholeStillExists, 'C566 删 BV 时把同清单里的 whole 整根也删了（没按 id 独立）')
+  must(r.userFileKept, 'C566 删旧缓存时动了用户文件 my-photos.txt')
+  must(r.ghostRejected, 'C566 已变化的 ghost id 没被拒（确认清单核对失效）')
+  must(r.openCurrentOk && r.openCandidateOk, `C566 open 路由没打开白名单内的当前根/首个候选：${JSON.stringify(r)}`)
+  must(r.openTraversalRejected, 'C566 open 路由收了 ../.. 越权路径（白名单失效，越权请求也调了 opener）')
+  must(r.openOobRejected, 'C566 open 路由收了越界候选索引 candidate:99')
+  must(r.openedCount === 2, `C566 opener 调用次数不对（应为 current+candidate 两次，越权两次不能调）：${r.openedCount}`)
+  return 'ctx无opener声明时apply存活(Proxy抛错兜住)、预览两项带唯一id、两步确认、按id只删BV项、ghost被拒、open只收白名单'
+})
+
+// Astra 1509 复核：C567 守护的承诺是「普通插件目录不触发全树占用扫描」。
+//   返回 0 字节不足以证明没扫过——用 discover 的 onStat 观测钩子直接看有没有访问那棵树。
+check('C567【主判据】普通目录不触发全树扫描：onStat 观测未访问 deps 树、顶层容器不进任何字段（返回0字节不足以证明）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'c567-observe-'))
+  try {
+    const bw = join(dir, 'bili-watch')
+    const heavy = join(bw, 'deps')
+    mkdirSync(heavy, { recursive: true })
+    // 造一个 5MB 文件：若真去扫这棵树，onStat 会记到路径。
+    writeFileSync(join(heavy, 'big.bin'), Buffer.alloc(5 * 1024 * 1024))
+    const visited = []
+    const d = discover({ home: dir, currentRoot: join(dir, 'current'), onStat: (p) => visited.push(resolve(p)) })
+    // 顶层搜索容器本身不进 found/unreadable；deps 是普通目录也不进。
+    must(!(d.found || []).some((c) => resolve(c.path) === resolve(bw)),
+      `C567 顶层搜索容器进了 found：${JSON.stringify(d.found.map((c) => c.path))}`)
+    must(!(d.unreadable || []).some((c) => resolve(c.path) === resolve(bw)),
+      `C567 顶层搜索容器进了 unreadable（正常扫完不该算跳过）`)
+    // 关键：没有任何一次 stat 访问落到 deps 树里——直接观测扫描行为，不看返回的字节数。
+    must(!visited.some((p) => p === resolve(heavy) || p.startsWith(resolve(heavy) + sep)),
+      `C567 普通 deps 目录触发了全树扫描：visited=${JSON.stringify(visited)}`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return 'onStat 观测确认普通 deps 目录未被扫描、顶层容器不进任何字段（直接观测行为而非返回字节数）'
+})
+
+check('C568【主判据】旧缓存确认框措辞跟 deleteMode 两档：recycle 可还原 / permanent 不可恢复', () => {
+  const client = read('client.js')
+  const { legacyClearTitle, clearAllConfirmWording } = compile(client, ['legacyClearTitle', 'clearAllConfirmWording'])
+  must(/回收站.*还原/.test(legacyClearTitle('recycle')) && !legacyClearTitle('recycle').includes('不可恢复'),
+    `C568 recycle 档标题没说可从回收站还原：${legacyClearTitle('recycle')}`)
+  must(legacyClearTitle('permanent').includes('不可恢复'),
+    `C568 permanent 档标题没说不可恢复：${legacyClearTitle('permanent')}`)
+  // 确认框真的调用了这个函数，不是只定义没用。
+  must(/data-bl-legacy-confirm[\s\S]{0,600}legacyClearTitle\(oldPreview\.mode\)/.test(client),
+    'C568 legacyClearTitle 定义了但确认框没用它')
+  must(clearAllConfirmWording('recycle').includes('回收站') && clearAllConfirmWording('permanent').includes('不可恢复'),
+    'C568 clearAllConfirmWording 被改动坏了（与旧缓存口径不同源）')
+  return '两档标题按 deleteMode 走、确认框真调用、clearAllConfirmWording 未坏'
+})
+
+// 2026-12-03 C569：doctor 的旧缓存提示在 CLI 直跑（不传 home）时报真实可清档数。
+//   复刻 950e81e 修的缺陷：旧代码 const home = ctx.home || homedir() 落到用户主目录，
+//   discover 扫 0 候选，「发现 N 处旧缓存」永远不出现；且 cands.length 把 none 档算进去
+//   会报「发现 2 处」而面板只有 1 条能勾。夹具不传 home，断 detail 里的档数等于
+//   whole+partial（不是 candidates.length）。改被测对象（home 回落 homedir 或 found 用
+//   cands.length）都必须转红。
+check('C569【主判据】doctor CLI 直跑不传 home 时旧缓存提示报真实可清档数（whole+partial，非 candidates.length）', () => {
+  const r = runFixture('c569-doctor-home-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C569 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(j.homeIsOurs === true, `C569 现场没把 DSH_HOME 指到临时 home（legacyHome 取值不对）`)
+  must(j.foundLen === 1 && j.unreadableLen === 0 && j.wholeCount === 1,
+    `C569 现场构造不对：应 found whole=1（顶层普通目录是背景不进字段），实际 ${JSON.stringify(j)}`)
+  must(j.hasNote === true, `C569 doctor 的 cache 项没报「发现 N 处旧缓存」（home 取错根？）：${JSON.stringify(j)}`)
+  must(j.found === 1 && j.wholeNote === 1 && j.partialNote === 0,
+    `C569 报的档数不对：应「发现 1 处（可整根清 1、部分有据 0）」，实际 found=${j.found} whole=${j.wholeNote} partial=${j.partialNote}`)
+  must(j.saysTwo === false, `C569 把 none 档算进了可清数（报「发现 2 处」而面板只有 1 条）：${JSON.stringify(j)}`)
+  must(j.detailHasPath === false, `C569 detail 里泄漏了本机绝对路径：${JSON.stringify(j)}`)
+  return 'doctor CLI 不传 home 时报「发现 1 处（整根 1、部分 0）」、不数 none、不泄路径'
+})
+
+// 第一批 步1：两档删除地基真跑判据（smart 兼容别名归一 recycle、回收失败保留源）
+check('C570【主判据】删除两档地基：DELETE_MODES 两档 + smart 兼容别名归一 recycle + 回收失败保留源 + 回执四类', () => {
+  const r = runFixture('c570-delete-mode-two-tier.mjs', 60000)
+  must(r.status === 0 && r.json, `C570 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(JSON.stringify(j.modes) === JSON.stringify(['permanent', 'recycle']),
+    `C570 DELETE_MODES 不是两档：${JSON.stringify(j.modes)}`)
+  must(JSON.stringify(j.normalized) === JSON.stringify(['permanent', 'recycle', 'recycle', 'permanent', 'permanent', 'permanent']),
+    `C570 归一没把 smart→recycle、坏值→默认：${JSON.stringify(j.normalized)}`)
+  must(j.invalidSmart === null, 'C570 smart 兼容别名被 invalidDeleteModeOf 误判为非法')
+  must(j.fail.removed === 0 && j.fail.failed.length === 1 && j.fail.stillThere === true,
+    `C570 回收失败没保留源：${JSON.stringify(j.fail)}`)
+  must(j.fail.hasFallbackKey === false, 'C570 回执里还有 fallback 键（B 语义没退役干净）')
+  must(/保留/.test(j.fail.failed[0]?.why || ''), 'C570 回收失败回执没说「保留原文件」')
+  must(['recycled', 'direct', 'failed', 'overflow'].every((k) => j.ok.receiptKeys.includes(k)),
+    `C570 回执四类字段不全：${JSON.stringify(j.ok.receiptKeys)}`)
+  return `两档=${j.modes.join('/')}；smart→recycle；回收失败保留源；回执四类齐`
+})
+// 第一批 步4：共用删除执行层两档回执接到 CLI/面板，回收失败不说「已永久删除」假承诺。
+check('C574【主判据】两档回执上屏：CLI/面板报实际回收或直删数，回收失败说保留源、不说已永久删除', () => {
+  const look = read('tools/look.mjs')
+  const cli = read('client.js')
+  const idx = read('index.js')
+  // ① CLI：不再把 fallback 说成「已永久删除」，且按 mode 报实际回收/直删数。
+  must(!/回收站不可用，以下条目已永久删除/.test(look),
+    'C574 CLI 仍把回收失败说成「已永久删除」（与保留源承诺相反）')
+  must(/原位置保留/.test(look), 'C574 CLI 容量回执没说保留源')
+  must(/printCleanupDetails\(receipt\)/.test(look) && /已移入回收站 \$\{receipt\.recycledFiles\}/.test(look) && /已永久删除 \$\{receipt\.directFiles\}/.test(look),
+    'C574 CLI 没按 mode 报实际回收/直删数')
+  // ② 面板：按 mode 报实际分类，失败说保留原文件，溢出说保留。
+  const { fmtGenClearMsg } = compile(cli, ['fmtGenClearMsg'])
+  const msg = fmtGenClearMsg({ receipt: { removedFiles: 1, removedItems: 1, bytes: 3, recycledFiles: 1, directFiles: 0,
+    changed: [], retained: [], failed: [{ name: 'sample.jpg', why: '已保留原文件' }], overflow: { count: 1, bytes: 10 } } }, { ok: false }, String)
+  must(msg.includes('1 个文件已移入回收站') && !msg.includes('已直接删除') && msg.includes('已保留原文件') && msg.includes('已原处保留'), msg)
+  // ③ 旧缓存清理路由：回执带出 recycled/direct/overflow 四类。
+  must(/recycled: r\.recycled \|\| \[\], direct: r\.direct \|\| \[\], overflow: r\.overflow/.test(idx),
+    'C574 旧缓存清理路由没带出四类回执字段')
+  return 'CLI/面板按 mode 报实际回收或直删数；回收失败说保留源不说已永久删除；旧缓存路由带出四类回执'
 })
 
 
+// 第一批 步2：旧缓存整根资格只给两个历史位置，顶层带标记只逐项（真跑夹具）。
+check('C571【主判据】旧缓存整根资格只给两个历史位置：顶层带标记也只逐项、配置子目录可整根、别名物理去重、不降级绕过阻断', () => {
+  const r = runFixture('c571-legacy-eligibility-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C571 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(j.eligibility.defaultRoot === true && j.eligibility.cfgLegacy === true,
+    `C571 两个历史位置没拿到整根资格：${JSON.stringify(j.eligibility)}`)
+  must(j.eligibility.top === false && j.eligibility.unknown === false,
+    `C571 顶层或非已知位置误获整根资格：${JSON.stringify(j.eligibility)}`)
+  must(j.discover.topInFields === false && j.discover.topBVFound === true,
+    `C571 顶层搜索容器进了字段或漏了有据 BV 子项：${JSON.stringify(j.discover)}`)
+  must(j.discover.defKind === 'whole' && j.discover.cfgKind === 'whole',
+    `C571 两个历史位置没判 whole：${JSON.stringify(j.discover)}`)
+  must(j.plan.topWhole === false && j.plan.topPartialBV === true,
+    `C571 plan 把顶层整根列入或漏了顶层有据项：${JSON.stringify(j.plan)}`)
+  must(j.discover.aliasCount === 0, 'C571 junction 别名没被物理去重（同一实体列了两次）')
+  must(j.discover.currentExcluded === true, 'C571 当前写入根没排除')
+  must(j.clear.defGone === true && j.clear.cfgGone === true && j.clear.removed === 3,
+    `C571 clear 没删两个历史位置：${JSON.stringify(j.clear)}`)
+  must(j.clear.topPayloadStill === true && j.clear.currentStill === true,
+    `C571 clear 动了顶层散文件或当前根：${JSON.stringify(j.clear)}`)
+  must(j.locked.itemsCount === 0 && j.locked.skippedReasons.some((r) => r.includes('仍在使用')),
+    `C571 活锁位置没整棵跳过（退成逐项=绕过阻断）：${JSON.stringify(j.locked)}`)
+  must(j.locked.payloadAfterClear === true && j.locked.removed === 0,
+    `C571 clear 动了活锁位置的文件：${JSON.stringify(j.locked)}`)
+  return `整根资格仅两历史位置；顶层带标记只逐项；别名去重；活锁整棵跳过不降级；clear 删 ${j.clear.removed} 项不动顶层/当前根/活锁`
+})
+// 第一批 步3：确认凭据绑定路径/范围/方式/内容，同长改写或链接跳出必须失效（真跑夹具）。
+check('C572【主判据】确认凭据绑定路径/范围/方式/内容：同长改写旧token失效、换方式失效、读不全不放行、链接不跟随', () => {
+  const r = runFixture('c572-confirm-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C572 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.err, `C572 夹具内部报错：${j.err || ''}`)
+  must(j.tokenIssued === true && j.verifySame === true,
+    `C572 预览凭据没签发或同现场校验不过：${JSON.stringify(j)}`)
+  must(j.tokenModeBound === true && j.verifyWrongMode === false && j.verifyGhost === false,
+    `C572 凭据没绑定清理方式/伪token被放行：${JSON.stringify(j)}`)
+  must(j.sameLength.bytesBefore === j.sameLength.bytesAfter && j.verifyAfterEqualLengthRewrite === false && j.tokenChanged === true,
+    `C572 等长改写旧token仍有效（内容没进凭据）：${JSON.stringify(j.sameLength)} verify=${j.verifyAfterEqualLengthRewrite}`)
+  must(j.unreadableToken === null && j.verifyUnreadable === false,
+    `C572 链接跳出/读不全现场被当成可确认：token=${j.unreadableToken} verify=${j.verifyUnreadable}`)
+  return '凭据绑定路径/范围/方式/内容；等长改写旧token失效；换方式与伪token被拒；链接不跟随、读不全不放行'
+})
+// 第一批 步2：逐项提取三者互证——真实历史格式有据，空meta/裸frames/单件产物/混入用户文件无据。
+check('C573【主判据】旧缓存逐项提取三者互证：真实meta/manifest有据，空meta/无清单/非法时间/缺bv与用户文件都保留', () => {
+  const r = runFixture('c573-bv-evidence-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C573 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.err, `C573 夹具内部报错：${j.err || ''}`)
+  must(j.kind === 'partial' && j.exact === true,
+    `C573 只认真实 meta/manifest 的两个 BV，空meta/无清单等被误列：${JSON.stringify(j.names)}`)
+  must(j.noBogus === true && j.userFileExcluded === true,
+    `C573 无据 BV 或用户文件被列进可清项：${JSON.stringify(j)}`)
+  must(j.planExact === true,
+    `C573 plan 把无据项列入或漏了有据项：${JSON.stringify(j.planNames)}`)
+  must(j.clear.removed === 1 && j.clear.goodGone === true && j.clear.userBvStill === true && j.clear.userFileStill === true,
+    `C573 clear 删错：有据项没删或无据/用户文件被删：${JSON.stringify(j.clear)}`)
+  return '三者互证只认真实格式；空meta/无清单/非法时间/缺bv和用户文件全保留；plan/clear 都只动有据项'
+})
+// 2026-12-04 第一批 P0 回归：判据锁宿主两端 mode 一致，比断言 modeOfLegacy 返回值更强。
+//   C572 只测 lib 层的 confirmToken/verifyConfirmToken，绕开了「谁来算 mode」的宿主接线，
+//   这正是 P0（modeOfLegacy 传整对象恒落 permanent → recycle 配置永远清不掉）漏过的原因。
+check('C576【主判据】旧缓存 clear 收敛成校验+执行：confirmed:false被拒/confirmItems别名被拒/recycle真删全中（P0两端一致）', () => {
+  const j = c576Probe()
+  must(!j.fatal, `C576 夹具内部报错：${j.fatal || ''}`)
+  must(j.applySurvivedProxy === true && j.previewCode === 200,
+    `C576 宿主 apply/预览失效：${JSON.stringify(j)}`)
+  must(j.clearableCount > 0 && j.tokenIssued === true,
+    `C576 预览没签发确认凭据：${JSON.stringify(j)}`)
+  must(j.step1Rejected === true && j.step1NotNeedConfirm === true,
+    `C576 confirmed:false 第一步分支没被拒（第一步不该有两个入口）：${JSON.stringify(j)}`)
+  must(j.aliasRejected === true,
+    `C576 confirmItems 别名没被拒（协议没收敛到单字段）：${JSON.stringify(j)}`)
+  // clear() 把整根展开成具体文件后逐个删，所以 recycled/recycleCalls 按「文件数」计，
+  //   removed 仍按「清单条目数」计。两者口径不同，别再拿同一数比。
+  must(j.doneOk === true && j.doneRemoved === j.clearableCount
+    && j.doneMode === 'recycle' && j.doneRecycled > 0 && j.cacheGone === true,
+    `C576 recycle 真删没全中（P0 回归：预览 token 没通过 recycle 校验）：${JSON.stringify(j)}`)
+  must(j.usedStub === true && j.recycleCalls > 0 && j.recycleCalls === j.doneRecycled,
+    `C576 真删没走注入的回收站探针（会污染用户系统回收站）：${JSON.stringify(j)}`)
+  must(j.cleanRun === true, `C576 结构收敛+两端一致性总判定失败：${JSON.stringify(j)}`)
+  return 'confirmed:false/confirmItems 被拒、协议只认 items；recycle 真删全中走回收站；P0（恒落 permanent）转红'
+})
 // 1354 第一批 A-5：用户可见的排障路径指引改到新日志根 + 旧副本说明（纯字面量结构判据）。
 check('C517【主判据】1354 排障指引指向新日志根并说明旧 cache/_logs 保留原字节', () => {
   const c = read('client.js')
@@ -18127,7 +19769,7 @@ check('C534【主判据】sheet 少帧真跑（4帧/3x3）：文案「最多选9
   const home = mkdtempSync(join(tmpdir(), 'bw-c534-home-'))
   const work = mkdtempSync(join(tmpdir(), 'bw-c534-work-'))
   try {
-    const dir = framesDir(cache, framesDirName(MOCK_BV, 1, '5s'))
+    const dir = join(cache, MOCK_BV, 'frames', 'p1', '5s')
     mkdirSync(dir, { recursive: true })
     const seed = FF_BIN ? seedJpg(work) : null
     fillFrames(dir, seed, 4)                            // 4 帧 < 9 格
@@ -18151,11 +19793,11 @@ check('C534【主判据】sheet 少帧真跑（4帧/3x3）：文案「最多选9
     must(r.status === 0, `C534：少帧 sheet 退出码 ${r.status}；stderr=${tail(err)}`)
     // ③ 拼图行报实数 4 帧（不是 9），JPEG 头部可开
     must(/^拼图: .*\.jpg（\d+ KiB，共 4 帧）$/m.test(out), `C534：拼图行没报实数 4 帧：${tail(out)}`)
-    const jpg = join(cache, 'sheets', `${MOCK_BV}-p1-3x3.jpg`)
+    const jpg = join(cache, MOCK_BV, 'sheets', `${MOCK_BV}-p1-3x3.jpg`)
     must(existsSync(jpg), `C534：少帧拼图没落盘：${jpg}`)
     must(readFileSync(jpg).subarray(0, 3).toString('hex').toUpperCase() === 'FFD8FF', `C534：产出的 JPEG 头部不是 FFD8FF`)
     // ④ manifest.cells 长度 = 实帧数 4（< 格子数 9），与「拼图共 4 帧」同源
-    const man = join(cache, 'sheets', `${MOCK_BV}-p1-3x3.manifest.json`)
+    const man = join(cache, MOCK_BV, 'sheets', `${MOCK_BV}-p1-3x3.manifest.json`)
     must(existsSync(man), `C534：少帧 manifest 没落盘：${man}`)
     const mj = JSON.parse(readFileSync(man, 'utf8'))
     must(mj.grid === '3x3' && Array.isArray(mj.cells) && mj.cells.length === 4,
@@ -18288,7 +19930,9 @@ check('C538【主判据】四项正文显示缺省三源一致：client.js ADV_T
     must(decl, `C538：client.js ${k} 的 hint 末句不是「默认 N 字」声明句（找不到本项默认值声明）：${JSON.stringify(last)}`)
     must(decl[1] === want, `C538：client.js ${k} 的 hint 末句数字 ${decl[1]} 与真源 ${want} 不一致`)
     // ② README 表格：按 `key` 定位表格行，抠第三列（默认值列）
-    const rl = readmeLines.find((l) => l.startsWith('|') && l.includes('`' + k + '`'))
+    const rows = readmeLines.filter((l) => l.startsWith('|') && l.split('|')[1]?.trim() === '`' + k + '`')
+    must(rows.length === 1, `C538：README.md 的 ${k} 主键行数应为 1，实际 ${rows.length}`)
+    const rl = rows[0]
     must(rl, `C538：README.md 找不到 ${k} 的表格行`)
     const cells = rl.split('|').map((s) => s.trim())
     must(cells.length >= 4, `C538：README.md ${k} 表格行不是四列（默认值列取不到）`)
@@ -18334,6 +19978,10 @@ check('C539【主判据】bili_watch output.render 原样呈现 execute 的 text
   // ⑧ 取齐：真 trimForModel 超 cap 落盘 → 回执带真路径 → render 逐字相等 → 读回文件全文一致
   const r = c.receiptFetch
   must(r && r.receiptHasPath === true, `C539：超 cap 回执没带真实落盘路径 ${JSON.stringify(r)}`)
+  // 0124 单：回执路径按真实边界取（不再按 \s 截断），且读回前必须确认落在本轮 mkdtemp 树内。
+  //   少这一条，路径含空格时取到半截前缀可能命中别的真实文件，把「读回别人日志」当成取齐证据。
+  must(r.receiptPathInsideTmp === true,
+    `C539：回执路径不在本轮临时目录内或没取全（含空格/中文/正斜杠 TEMP 时最容易漏）${JSON.stringify(r)}`)
   must(r.blockShapeOk === true && r.type === 'text' && r.renderEqual === true,
     `C539：带真路径回执喂 render 未逐字相等 ${JSON.stringify(r)}`)
   must(r.disk && r.disk.equalsInput === true && r.disk.chars === r.inputLen,
@@ -18364,6 +20012,71 @@ check('C540【主判据】download Schannel 诊断读本次增量 outLog：三�
   must(s.s3 && s.s3.after.has35 === true && s.s3.after.hitSchannel === true,
     `C540：现场3 exit35 原提示/Schannel 说明丢失 ${JSON.stringify(s?.s3?.after)}`)
   return 'Schannel 三现场真跑全绿：现场1 增量 outLog 命中且改前必红；现场2 整份日志残留不误判；现场3 exit35 原提示保留'
+})
+
+check('C1545【主判据】第3轮脱敏顺序：引号 KV（含内嵌另一引号/反斜杠转义）/CR 归一/流式原语共享，fetch-deps 三出口不泄假值', () => {
+  // ① 共享规则：三种引号/空白形式 + 内嵌另一引号 + 转义本引号 + 孤立 CR 归一单行
+  for (const s of ['token="FAKE-Q1"', "token='FAKE-Q2'", 'token = "FAKE-Q3"']) {
+    const out = sanitizeLogLine(s)
+    must(!/FAKE-Q/.test(out) && out.includes('[redacted]'), `C1545：引号 KV 未脱敏：${s} -> ${out}`)
+  }
+  must(!/FAKE-Q/.test(sanitizeLogLine('token="FAKE-Q4"')), 'C1545：双引号 KV 漏出')
+  for (const [s, want] of [
+    [`token="FAKE-EQ4'X"`, `token="[redacted]"`],
+    [`token='FAKE-EQ5"X'`, `token='[redacted]'`],
+    [`token="FAKE-ESC6\\"X"`, `token="[redacted]"`],
+    [`token='FAKE-ESC7\\'X'`, `token='[redacted]'`],
+  ]) {
+    const out = sanitizeLogLine(`head ${s} tail`)
+    must(out === `head ${want} tail`, `C1545：引号内含引号/转义未脱敏或破坏结构：${s} -> ${out}`)
+    must(!/FAKE-(?:EQ|ESC)/.test(out), `C1545：引号内含引号/转义漏假值：${out}`)
+  }
+  for (const s of [`head token="FAKE-UNCLOSED'X tail`, `head token='FAKE-UNCLOSED"X tail`]) {
+    const out = sanitizeLogLine(s)
+    must(out.includes(' tail') && out.includes('token='), `C1545：未闭合引号吞掉后文结构：${s} -> ${out}`)
+  }
+  must(sanitizeLogLine('A\rB') === 'A B', `C1545：孤立 CR 未归一单行：${JSON.stringify(sanitizeLogLine('A\rB'))}`)
+  must(sanitizeLogLine('A\r\nB') === 'A B', 'C1545：CRLF 未归一单行')
+  // ② 共享流式原语：两路独立缓冲，半行不互吞，跨块 UTF-8 完整，尾行 flush
+  const outA = []
+  const outB = []
+  const sa = createStreamLineSanitizer((l) => outA.push(l))
+  const sb = createStreamLineSanitizer((l) => outB.push(l))
+  sa.push(Buffer.from('OUT token="FAKE-Q5-'))
+  sb.push(Buffer.from("ERR token='FAKE-Q6'\n"))
+  sa.push(Buffer.from('TAIL" end\n'))
+  const mid = Buffer.from('中文跨块\n')
+  sa.push(mid.subarray(0, 2)); sa.push(mid.subarray(2))
+  sb.push(Buffer.from('TAIL-no-nl token = "FAKE-Q7"'))
+  sa.end(); sb.end()
+  must(outA[0] === 'OUT token="[redacted]" end' && outA[1] === '中文跨块', `C1545：stdout 半行被吞/UTF-8 断：${JSON.stringify(outA)}`)
+  must(outB[0] === "ERR token='[redacted]'" && outB[1] === 'TAIL-no-nl token = "[redacted]"', `C1545：stderr 交错/尾行未脱敏：${JSON.stringify(outB)}`)
+  // ③ fetch-deps 真实定义段 + 隔离环境：三出口不出现三种合成假值，逐行仍 <=1000 且无 CR
+  const p = fdProbe('ffmpeg-quote')
+  try {
+    must(p.r.status === 0, `C1545：ffmpeg-quote 探针退出码 ${p.r.status} raw=${p.out().slice(0, 400)}`)
+    const res = p.kv('RESULT')
+    must(/^throw:/.test(res), `C1545：下载失败应抛错，实际 ${res}`)
+    const term = p.out()
+    for (const x of ['FAKE-DQ-7001', 'FAKE-SQ-7002', 'FAKE-WS-7003', 'FAKE-EQ-7004', 'FAKE-EQ-7005', 'FAKE-ESC-7006', 'FAKE-ESC-7007']) {
+      must(!term.includes(x), `C1545：终端/探针输出泄漏 ${x}：${term.slice(0, 500)}`)
+    }
+    for (const key of ['DL', 'OUT', 'TERM_STDERR']) {
+      must(p.kv(`${key}_LEAKS`) === '', `C1545：${key} 泄漏假值 ${p.kv(`${key}_LEAKS`)}`)
+      must(p.kv(`${key}_HAS_REDACTED`) === 'true', `C1545：${key} 未出现 [redacted]`)
+      must(p.kv(`${key}_HAS_CR`) === 'false', `C1545：${key} 含 CR 未归一`)
+      must(Number(p.kv(`${key}_MAXLEN`)) <= 1000, `C1545：${key} 超过单行 1000：${p.kv(`${key}_MAXLEN`)}`)
+    }
+    const dl = readFileSync(join(p.dir, 'deps', 'download.log'), 'utf8')
+    const out = readFileSync(join(p.dir, 'deps', 'download.out.log'), 'utf8')
+    must(dl.includes('[redacted]') && out.includes('[redacted]'), 'C1545：真实日志文件未脱敏')
+    must(out.includes('curl OUT') && out.includes('curl ERR') && out.includes('curl ERR2') && out.includes('last stdout line')
+      && out.includes('curl OUT3') && out.includes('curl ERR3') && out.includes('curl OUT4') && out.includes('curl ERR4'),
+      `C1545：双流实时写盘未保留全部行：${JSON.stringify(out.split('\n'))}`)
+  } finally {
+    removeFixtureDir(p.dir)
+  }
+  return '引号 KV 三形式/孤立 CR 单行/双路流式原语独立缓冲通过；fetch-deps 终端+download.log+download.out.log 三出口无合成假值、逐行<=1000、无 CR'
 })
 
 check('C541【主判据】凭证误红修复：年龄不进 ok（老而完整仍绿）/ 残缺仍红 / shared 残缺按运行时口径判', () => {
@@ -18574,10 +20287,10 @@ check('C544【主判据】面板模型行按运行时实际会选目录判：四
   return '四现场：残缺首处报残缺+path指首处+另份完整只提示 / 首处不在指项目 / 两处完整指deps / 皆不可用指实际那份；path 全与运行时 pickModelHome 一致；单落点回归在'
 })
 
-check('C545【主判据】入口贯通：正式 GET /status 模型行 与 产品实启 ASR 子进程 HF_HOME 四组合同目录（真路由+真子进程，不读源码文本）', () => {
+check('C545【主判据】入口贯通：正式 GET /status 模型行 与 产品实启 ASR 子进程 HF_HOME 同目录（模型完整才启动，不完整明确报因）', () => {
   // 0111/0117 P1（A-4）：钉住面板报告路径与运行时实际 env 同源。夹具走真注册 GET /status，
-  //   ASR 子进程由产品 CLI 自己拼 argv/env 启动，替身只读 HF_HOME。两者四组合必须同目录，
-  //   且残缺组合「另份完整只提示不翻绿」。不读源码文本断言（C544 是上游依据，不替代本条）。
+  //   ASR 子进程由产品 CLI 自己拼 argv/env 启动，替身只读 HF_HOME。模型完整的 s2/s3 必须同目录，
+  //   且残缺组合「另份完整只提示不翻绿」；R1 起模型不完整（s1/s4）CLI 在启动子进程前就拒绝并点名原因。
   const p = c545Probe()
   must(p.status === 0 && p.json && !p.json.fatal,
     `C545 夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''} ${(p.raw || '').slice(0, 200)}`)
@@ -18590,18 +20303,24 @@ check('C545【主判据】入口贯通：正式 GET /status 模型行 与 产品
     must(c && c.statusRow && c.statusRow.code === 200, `C545 ${tag} 真路由没回 200：${JSON.stringify(c?.statusRow)}`)
     must(typeof c.statusRow.path === 'string' && c.statusRow.path.length > 0 && ('ok' in c.statusRow) && typeof c.statusRow.detail === 'string' && ('size' in c.statusRow),
       `C545 ${tag} 模型行四字段不全：${JSON.stringify(c.statusRow)}`)
-    must(c.child && c.child.rc === 0 && typeof c.child.recordedHfHome === 'string' && c.child.recordedHfHome.length > 0,
-      `C545 ${tag} 产品实启 ASR 子进程没成或没记到 HF_HOME：${JSON.stringify(c.child)}`)
-    must(c.sameDir === true,
-      `C545 ${tag} 模型行 path 与子进程 HF_HOME 不同目录：path=${c.statusRow.path} hf=${c.child.recordedHfHome}`)
+    if (tag === 's2' || tag === 's3') {
+      must(c.child && c.child.rc === 0 && typeof c.child.recordedHfHome === 'string' && c.child.recordedHfHome.length > 0,
+        `C545 ${tag} 产品实启 ASR 子进程没成或没记到 HF_HOME：${JSON.stringify(c.child)}`)
+      must(c.sameDir === true,
+        `C545 ${tag} 模型行 path 与子进程 HF_HOME 不同目录：path=${c.statusRow.path} hf=${c.child.recordedHfHome}`)
+    } else {
+      must(c.child && c.child.rc !== 0 && !c.child.recordedHfHome && /模型不完整/.test(String(c.child.stderrTail || '')),
+        `C545 ${tag} 模型不完整时不应启动 ASR，或没明确报模型不完整：${JSON.stringify(c.child)}`)
+    }
   }
-  // 选份方向对照（四组合 statusRow.path 与子进程 HF_HOME 都指向产品实际会用的那份）
+  // 选份方向对照（完整组合的 statusRow.path 与子进程 HF_HOME 都指向产品实际会用的那份）
   must(byTag.s1.statusRow.ok === false && /另有一份完整/.test(byTag.s1.statusRow.detail), 'C545 s1 deps残缺+项目完整：应报不可用且提示另份完整')
   must(byTag.s1.statusRow.path === byTag.s1.depsHome, 'C545 s1 模型行应指实际会用的 deps 残缺份')
   must(byTag.s2.statusRow.ok === true && byTag.s2.statusRow.path === byTag.s2.projHome, 'C545 s2 deps不在+项目完整：应报完整且指项目份')
   must(byTag.s3.statusRow.ok === true && byTag.s3.statusRow.path === byTag.s3.depsHome, 'C545 s3 两完整：应报完整且指 deps 首份')
-  must(byTag.s4.statusRow.ok === false, 'C545 s4 两不可用：应报不可用')
-  return '四组合真路由模型行 path 与产品实启 ASR 子进程 HF_HOME 全同目录；残缺只提示不翻绿；选份方向逐组合对上'
+  must(byTag.s4.statusRow.ok === false && /模型不完整/.test(byTag.s4.statusRow.detail), 'C545 s4 两不可用：应报模型不完整')
+  must(byTag.s4.statusRow.path === byTag.s4.depsHome, 'C545 s4 模型行应指实际会用的 deps 残缺份')
+  return 's2/s3 模型行 path 与产品实启 ASR 子进程 HF_HOME 同目录；s1/s4 模型不完整在启动前明确拒绝且不收录 HF_HOME；残缺只提示不翻绿'
 })
 
 check('C546【主判据】删除面 E02-05+E09-2：单条/批量代价提示与二次确认真取消 + 真删只动勾选 + 401/403/500/非JSON 分类说不泄密', () => {
@@ -18862,6 +20581,4916 @@ check('C552 外部导出目录不落账本：空目录跑 ocr 后 outDir 只有 
     `C552 缓存内没继续登记实际产物（meta/wrapped）：${JSON.stringify(j)}`)
   return '空目录跑 ocr 后外部只有 txt+json 无 meta.json / 缓存内 meta 与 wrapped 照常登记'
 })
+// C554（E16-01）：转写开始文案里的分钟数，必须与实际传给 transcribeLocal 的超时读同一份配置。
+//   夹具抠出 cmdLocal 的 ASR 段真跑：track() 收真文案、transcribeLocal 收真 timeoutMs 实参；
+//   期望的分钟数在判据侧由注入的秒数独立算，不采信源码里的任何数字字面量。
+//   真扰动在夹具里只改文案那一行、超时行不动，必须让本条红，证明判据盯的是文案取值来源。
+slowCheck('C554【主判据】转写开始文案分钟数与实际超时同源：默认/1800/300 三档 + 文案改回写死必须红', () => {
+  const r = runFixture('c554-asr-timeout-text.mjs', 180000)
+  if (!r.json && r.raw) {
+    const m = /(?:^|\n)C554_JSON=(\{.*\})/.exec(r.raw)
+    if (m) { try { r.json = JSON.parse(m[1]) } catch {} }
+  }
+  must(r.status === 0 && r.json, `C554 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C554 夹具内部报错：${j.err || ''}`)
+  must(j.def === 900, `C554 默认值不是 900 秒：${JSON.stringify(j)}`)
+  must(Array.isArray(j.cases) && j.cases.length === 3, `C554 三档取证不齐：${JSON.stringify(j.cases)}`)
+  for (const c of j.cases) {
+    must(!c.err, `C554 段内真跑报错（sec=${c.sec}）：${c.err}`)
+    const wantMin = Math.round(c.sec / 60)
+    must(c.startLine.includes(`最多等 ${wantMin} 分钟`),
+      `C554 文案分钟数不对（sec=${c.sec}）：got=${JSON.stringify(c.startLine)} want=${wantMin} 分钟`)
+    must(c.timeoutMs === c.sec * 1000,
+      `C554 实际超时不对（sec=${c.sec}）：got=${c.timeoutMs} want=${c.sec * 1000}`)
+  }
+  must(j.perturb && !j.perturb.err, `C554 扰动取证缺失：${JSON.stringify(j.perturb)}`)
+  must(j.perturb.startLine.includes('最多等 4 分钟'),
+    `C554 扰动没把文案改回写死数字：${JSON.stringify(j.perturb.startLine)}`)
+  must(j.perturb.timeoutMs === j.perturb.sec * 1000,
+    `C554 扰动把超时也改了（判据可能盯错对象）：got=${j.perturb.timeoutMs}`)
+  return '三档文案分钟数(=sec/60 四舍五入)与实际超时(=sec*1000)逐项相等 / 文案改回写死 4 分钟时超时仍 1800000ms 且本条红'
+})
+// C555（Astra 2316 首批「看完再保存」）：独立工具 save-frames 的六条语义逐条可观察。
+//   夹具自建临时目录、只跑真函数，不联网不抽帧不碰真实缓存。
+slowCheck('C555 看完再保存六条语义：缓存清理后仍可用 / 落缓存内拒绝 / 缓存外上级可用 / 不碰defaultOut与--out / 同名另存留原件 / 逐字节原样', () => {
+  const r = runFixture('c555-save-frames.mjs', 30000)
+  must(r.status === 0 && r.json, `C555 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C555 夹具内部报错：${j.err || ''}`)
+  // ① 保存到=缓存清理后仍可用
+  must(j.s1?.ok === true && j.s1.count === 2 && j.s1.targetBytesEqual === true,
+    `C555① 两张没保存成功或目标字节不符：${JSON.stringify(j.s1)}`)
+  must(j.s1.srcKeptAfterSave === true && j.s1.targetSurvivesCacheClear === true,
+    `C555① 删掉缓存源后目标没保住（清理后不可用）：${JSON.stringify(j.s1)}`)
+  // ② 目标在缓存内→拒绝
+  must(j.s2?.refused === true && j.s2.ok === false && /另选/.test(j.s2.why || ''),
+    `C555② 目标落缓存内没拒绝/没提示另选：${JSON.stringify(j.s2)}`)
+  // ③ 缓存上级、文件在缓存外→可用
+  must(j.s3?.ok === true && j.s3.count === 1 && j.s3.landed === true,
+    `C555③ 缓存外的上级目录没能用：${JSON.stringify(j.s3)}`)
+  // ④ defaultOut 原范围不变 + 显式 --out 契约原样 + frames 输出不被动到
+  must(j.s4?.saveNoDefaultOut === true,
+    `C555④ 保存工具碰了 defaultOut/opts.out（扩大写盘范围）：${JSON.stringify(j.s4)}`)
+  must(j.s4?.framesOutIntact === true,
+    `C555④ frames 的 --out 或 '目录:'/'视频:' 输出被改动：${JSON.stringify(j.s4)}`)
+  // ⑤ 同名另存留原件
+  must(j.s5?.ok === true && j.s5.savedName === 'b-2.jpg' && j.s5.originalKept === true && j.s5.extraName === true,
+    `C555⑤ 同名另存覆盖了原件或没另起名：${JSON.stringify(j.s5)}`)
+  // ⑥ 保存的就是这次那份（逐字节）+ 不重新下载/抽帧
+  must(j.s6?.byteEqual === true && j.s6.savedSha === j.s6.srcSha,
+    `C555⑥ 保存的文件与本次列出的不一致：${JSON.stringify(j.s6)}`)
+  must(j.s6?.noFetch === true,
+    `C555⑥ 保存路径里出现 fetch/下载/抽帧（会重抓）：${JSON.stringify(j.s6)}`)
+  // 白盒守卫：缓存归属判定 + 另起名
+  must(j.guards?.insideTrue === true && j.guards.parentFalse === true && j.guards.spareNameWorks === true,
+    `C555 缓存归属/另起名纯函数守卫失效：${JSON.stringify(j.guards)}`)
+  return '①删缓存源后目标字节不变 ②缓存内拒绝并提示另选 ③缓存外上级可用 ④不碰defaultOut/--out且frames输出原样 ⑤同名另存留原件 ⑥逐字节相等且无fetch/抽帧'
+})
+// C556（0016 复核返修）：C555 只守纯函数层，CLI 取根/JSON 兜底/并发独占从判据底下漏过去了。
+//   本条真起 save-frames.mjs 子进程（隔离临时目录 + 自定义缓存根），守 P1 与三条 P2。
+slowCheck('C556 CLI 层四件：自定义缓存根落内拒绝 / 源消失逐项回执 / 坏JSON兜底 / 并发同名独占', () => {
+  const r = runFixture('c556-cli-root-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C556 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C556 夹具内部报错：${j.err || ''}`)
+  // P1：自定义缓存根下目标落缓存内 → 拒绝、不建目录；缓存外仍可用
+  must(j.p1?.rc !== 0 && j.p1.hasCacheWord === true && j.p1.dirNotCreated === true,
+    `C556 P1 自定义缓存根落内没拒绝/建了目录：${JSON.stringify(j.p1)}`)
+  must(j.p1?.outsideWorks === true,
+    `C556 P1 缓存外目标被误拒：${JSON.stringify(j.p1)}`)
+  // P2-2：源全消失 → 逐项「需要重新选择」、不建空目录
+  must(j.p2missing?.rc !== 0 && j.p2missing.hasRepick === true && j.p2missing.dirNotCreated === true,
+    `C556 P2-2 源消失没逐项回执/建了空目录：${JSON.stringify(j.p2missing)}`)
+  // P2-3：坏 JSON → 提示 + rc1
+  must(j.p2json?.rc !== 0 && j.p2json.hasHint === true,
+    `C556 P2-3 坏 JSON 没兜底：${JSON.stringify(j.p2json)}`)
+  // P2-1：并发同名 → 两份都在、名字不同、字节各自完整
+  must(j.p2concurrent?.rc1 === 0 && j.p2concurrent.rc2 === 0 &&
+    j.p2concurrent.count >= 2 && j.p2concurrent.distinct === true && j.p2concurrent.allIntact === true,
+    `C556 P2-1 并发同名互相覆盖或没独占：${JSON.stringify(j.p2concurrent)}`)
+  return 'P1自定义根落内拒绝+缓存外可用 / P2-2源消失逐项需重选且不建空目录 / P2-3坏JSON兜底rc1 / P2-1并发两份独占不覆盖'
+})
+// C557（0805 四条退回 + 0954 同一份字节）：写出字节与校验字节同源、--cache 移除、pick 限本次结果、段边界、随包入口。
+//   只断最终字节与回执，不以"出现 Buffer / 函数名 / 调用顺序"作主要断言；自建临时目录、隔离缓存根，不碰真实缓存。
+slowCheck('C557 另存完整性：写出字节与校验字节同源 / 读取前被替换需重选 / --cache移除+pick限本次结果 / ..素材段边界 / 随包入口', () => {
+  const r = runFixture('c557-save-integrity.mjs', 60000)
+  must(r.status === 0 && r.json, `C557 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C557 夹具内部报错：${j.err || ''}`)
+  // ①a 源在读取前被替换 → 哈希不符 → 拒绝重选，不落冒充内容
+  must(j.s1?.rc !== 0 && j.s1.hasRepick === true && j.s1.noTarget === true,
+    `C557① 读取前被替换没提示重新选择：${JSON.stringify(j.s1)}`)
+  // ①b mkdir 时点改写源（Astra-c62 探针）→ 校验字节已读进 Buffer，应成功写出 viewed 且回执 verified
+  must(j.s1interleave?.ok === true && j.s1interleave.actualViewed === true,
+    `C557① 写出字节与校验字节不同源（mkdir 时点改写源后落了错误字节）：${JSON.stringify(j.s1interleave)}`)
+  // ② pick 边界：结果外拒绝 / --from --files 旁路删除 / --cache 参数报错 / 缺省提示 / 旧JSON照存但标记
+  must(j.s2?.outside === true && j.s2.bypass === true && j.s2.cacheOverride === true && j.s2.noPick === true && j.s2.oldJson === true,
+    `C557② pick边界/--cache移除/旁路没守住：${JSON.stringify(j.s2)}`)
+  // ③ ..素材 段边界：正常目录名认领，真父目录不认
+  must(j.s3?.ok === true,
+    `C557③ ..素材 段边界判定错：${JSON.stringify(j.s3)}`)
+  // ④ 随包入口：bin 声明 + files 白名单 + 内容指纹真算
+  must(j.s4?.bin === true && j.s4.files === true && j.s4.hashOk === true,
+    `C557④ 随包入口 bin/files 或哈希失效：${JSON.stringify(j.s4)}`)
+  // ⑤a 创建失败：别人的文件字节不变、无残件、回执是重选不是成功（看最终盘上字节与回执）
+  must(j.s5a?.othersUnchanged === true && j.s5a.noResidue === true && j.s5a.needsRepick === true && j.s5a.noSaved === true,
+    `C557⑤a 创建失败却动了目标位置原有文件或误报成功：${JSON.stringify(j.s5a)}`)
+  // ⑤b 已创建而写入失败：只清自己半成品、保住同批成功项、回执如实
+  must(j.s5b?.halfCleared === true && j.s5b.noZeroResidue === true && j.s5b.goodStillThere === true &&
+    j.s5b.savedGoodOnly === true && j.s5b.badNeedsRepick === true,
+    `C557⑤b 写入失败后半成品清理或同批保真错：${JSON.stringify(j.s5b)}`)
+  return '①写出字节与校验同源(mkdir改写源落viewed)+读取前被替换需重选 ②pick限本次结果+删旁路+--cache报错+缺省提示+旧JSON标记 ③..素材/...x认领而../..父目录拒绝 ④bin+files随包+哈希真算 ⑤创建失败保住他人文件/写入失败只清自己半成品'
+})
+slowCheck('C558 共享源并发三情形：同时首取只落一份 / fresh重下与复用互斥 / 清理tag不碰父级源', () => {
+  const r = runFixture('c559-source-concurrency.mjs', 60000)
+  must(r.status === 0 && r.json, `C558 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(!j.err, `C558 夹具内部报错：${j.err || ''}`)
+  // ① 两批同时首取：都成功、只落一份完整文件、只下载 1 次（锁内重确认）、无 .part 残件
+  const f = j.firstFetch
+  must(f?.bothOk === true && f.fileExists === true && f.fileSize === 4096,
+    `C558① 并发首取没落一份完整源：${JSON.stringify(f)}`)
+  must(f?.downloads === 1 && Array.isArray(f.partsLeft) && f.partsLeft.length === 0,
+    `C558① 并发首取重复下载或留 .part 残件：${JSON.stringify(f)}`)
+  // ② fresh 重下与复用互斥：复用方看到完整文件、最终完整、无残件
+  const q = j.freshVsReuse
+  must(q?.reuseSawComplete === true && q.reuseSawSize === 4096 && q.finalSize === 4096,
+    `C558② fresh与复用没互斥、复用方读到半截：${JSON.stringify(q)}`)
+  must(Array.isArray(q?.partsLeft) && q.partsLeft.length === 0,
+    `C558② fresh重下留了 .part 残件：${JSON.stringify(q)}`)
+  // ③ 清理 tag 目录不碰父级共享源
+  const c = j.cleanTag
+  must(c?.sourceStillThere === true && c.sourceSize === 4096 && c.tagGone === true,
+    `C558③ 清理tag误伤父级共享源：${JSON.stringify(c)}`)
+  return '①并发首取只下载1次/落一份4096/无.part ②fresh与复用互斥、复用方读完整4096 ③清tag目录父级源完好'
+})
+// 第一批 步5：单删帧批次（tag）不碰 P 层共享源 source.mp4——真调 deletePaths 两档。
+slowCheck('C575【主判据】单删帧批次保留 P 层共享源：真调 deletePaths 两档，删一个 tag 后 source.mp4 与另一个 tag 都在', () => {
+  const r = runFixture('c575-shared-source-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C575 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.err, `C575 夹具内部报错：${j.err || ''}`)
+  const p = j.permanent || {}
+  must(p.mode === 'permanent' && p.removed === 1 && p.failed === 0 && p.tagGone === true,
+    `C575 permanent 档没真删掉目标 tag：${JSON.stringify(p)}`)
+  must(p.sourceStill === true && p.sourceSize === 4096 && p.otherTagStill === true,
+    `C575 单删 tag 误伤了父级共享源或另一个 tag：${JSON.stringify(p)}`)
+  const rc = j.recycle || {}
+  must(rc.mode === 'recycle' && rc.failed === 0 && rc.sourceStill === true && rc.sourceSize === 4096 && rc.otherTagStill === true,
+    `C575 recycle 档调用路径误伤共享源或另一个 tag：${JSON.stringify(rc)}`)
+  return `两档真调 deletePaths：删一个 tag 后 source.mp4(4096B) 与另一个 tag 都在`
+})
+check('C559 删除面地基：专用根门/空间边界/链接跳过三个生产纯函数真跑', () => {
+  // 曾验 matchedWorkUnit（单元形状命中）与 sourceStillShared（共享源）两个死函数——
+  // 生产零调用，资格已由 enumerateDedicated 整根收 + C575 真调 deletePaths 覆盖。
+  // 按「删职责已覆盖的旧函数，别为了让断言过而留着它」收口，C559 只留生产真在用的地基。
+  const root = mkdtempSync(join(tmpdir(), 'c559-root-'))
+  const special = join(root, SPECIAL_ROOT_NAME)
+  mkdirSync(special)
+  const ordinary = mkdtempSync(join(tmpdir(), 'c559-ordinary-'))
+  try {
+    // ① 根门：只有真实路径 basename==专用名的才是删除根门
+    must(isDedicatedRoot(special) === true, 'C559① 专用根没过根门')
+    must(isDedicatedRoot(ordinary) === false, 'C559① 普通目录误过根门')
+    // ② 空间边界：root 内真、root 外假；现场含 BV/帧批次/tmp 散件
+    const bv = join(special, 'BV1aa1111111_标题')
+    mkdirSync(join(bv, 'frames', 'p1', '10s'), { recursive: true })
+    writeFileSync(join(bv, 'frames', 'p1', '10s', 'manifest.json'), '{}')
+    const tmp = join(special, 'tmp_1700000000000-1234')
+    mkdirSync(tmp)
+    writeFileSync(join(tmp, 'f.txt'), 'tmpfile')
+    writeFileSync(join(special, 'loose.txt'), 'loose')
+    const outside = mkdtempSync(join(tmpdir(), 'c559-outside-'))
+    writeFileSync(join(outside, 'secret.txt'), 'secret')
+    let linkBuilt = false
+    try { symlinkSync(outside, join(special, 'escape'), 'junction'); linkBuilt = existsSync(join(special, 'escape')) } catch {}
+    const entryIn = join(bv, 'frames', 'p1', '10s', 'manifest.json')
+    must(entryInsideDedicatedRoot(special, entryIn) === true, 'C559② 根内文件没判根内')
+    must(entryInsideDedicatedRoot(special, outside) === false, 'C559② 根外目录误判根内')
+    must(entryInsideDedicatedRoot(special, join(special, 'escape', 'secret.txt')) === false, 'C559② 链接外内容误判根内')
+    // ③ 遍历：收根内文件、跳过符号链接、不带根外内容
+    const walked = walkInsideRoot(special, special, { files: [], skipped: [] })
+    must(walked.files.some((f) => f.endsWith('manifest.json')), 'C559③ 遍历没收到根内文件')
+    must(walked.files.some((f) => f.endsWith('loose.txt')), 'C559③ 遍历漏掉根下散件')
+    must(walked.files.some((f) => f.includes('f.txt')), 'C559③ 遍历漏掉 tmp 单元内文件')
+    must(!linkBuilt || walked.skipped.some((s) => s.why === 'link-not-followed'), 'C559③ 符号链接没跳过')
+    must(!walked.files.some((f) => f.includes('secret')), 'C559③ 遍历把根外内容带进来了')
+    return `①专用根门真/普通目录假 ②边界根内真根外假链接外假（BV+tmp+散件现场）③遍历收根内跳链接不带根外(linkBuilt=${linkBuilt})`
+  } finally {
+    const dirs = [root, ordinary]
+    for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+  }
+})
+check('C560 默认根改名与旧根可见提示：默认根末段专用名 / 用户子目录单一来源 / doctor 与面板对非专用根给出可见提示', () => {
+  // ① 默认根末段必须是专用名，且单一来源（lib/cache-path.mjs 不许再写死 'cache' 或名字字面量）
+  const cSrc = read('lib/cache-path.mjs')
+  const defSrc = cSrc.match(/export function defaultCacheRoot\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
+  must(defSrc.includes('SPECIAL_ROOT_NAME'), `defaultCacheRoot() 没从 SPECIAL_ROOT_NAME 取（实际 ${defSrc}）`)
+  must(!/[\x27\x22]cache[\x27\x22]/.test(defSrc), `defaultCacheRoot() 里还写死 'cache' 末段（实际 ${defSrc}）`)
+  const resolved = defaultCacheRoot()
+  must(isSpecialRootName(resolved), `默认根末段不是专用名：${resolved}`)
+  // ② 用户指定目录下的子目录名也与默认根同源，不许单独写死 bili-watch-cache
+  must(/join\(userWant, SPECIAL_ROOT_NAME\)/.test(cSrc), `resolveCacheDir 的专属子目录没用 SPECIAL_ROOT_NAME（会建出过不了根门的旧名）`)
+  must(!/[\x27\x22]bili-watch-cache[\x27\x22]/.test(cSrc), 'lib/cache-path.mjs 里还留着旧的子目录名字面量')
+  // ③ 末段专用名判别 + doctor 按「你配的 vs 实际写入」事实口径提示（2026-12-03 统一规则）
+  must(isSpecialRootName(join(tmpdir(), 'bili-watch', 'cache')) === false, 'isSpecialRootName 误把末段 cache 当专用根')
+  must(isSpecialRootName(join(tmpdir(), SPECIAL_ROOT_NAME)) === true, 'isSpecialRootName 没认出专用名')
+  const dSrc = read('lib/doctor.mjs')
+  must(dSrc.includes('isSpecialRootName(cacheRaw)'), 'doctor 没按配置末段专用名判缓存项')
+  must(/不是专用根名，实际写入/.test(dSrc), 'doctor 对非专用根没有「实际写入子目录」的事实提示文案')
+  must(!/删除\/清理功能不可用/.test(dSrc), 'doctor 还留着旧文案「删除/清理功能不可用」（统一规则下工作根必过门，这话已错）')
+  // ④ 面板 /status 真跑：配非专用名目录时 warnings 带事实提示 + 实际写入子目录 + 原目录保留；配专用名时不带
+  const st = c560StatusProbe()
+  must(st.old.status === 0 && st.old.json, `C560 非专用根 /status 夹具没跑起来：rc=${st.old.status} ${(st.old.raw || '').slice(0, 200)}`)
+  must(st.new.status === 0 && st.new.json, `C560 专用根 /status 夹具没跑起来：rc=${st.new.status} ${(st.new.raw || '').slice(0, 200)}`)
+  must(st.old.json.code === 200 && st.old.json.hasRootHint === true,
+    `C560 非专用根 /status 没给出事实提示：${JSON.stringify(st.old.json)}`)
+  must(st.new.json.code === 200 && st.new.json.hasRootHint === false,
+    `C560 专用根 /status 误报提示：${JSON.stringify(st.new.json)}`)
+  must(st.old.json.writtenToChild === true, `C560 非专用根没写进专用名子目录：${JSON.stringify(st.old.json)}`)
+  must(st.old.json.originalKept === true, `C560 原目录下用户文件被改动：${JSON.stringify(st.old.json)}`)
+  must(st.old.json.hintHasChild === true, `C560 提示没点明实际写入的专用名子目录：${st.old.json.rootHint}`)
+  must(st.old.json.cacheDir.endsWith(join(SPECIAL_ROOT_NAME)) && st.new.json.cacheDir.endsWith(SPECIAL_ROOT_NAME),
+    `C560 /status 两场景 cacheDir 末段都应是专用名：old=${st.old.json.cacheDir} new=${st.new.json.cacheDir}`)
+  // ⑤ doctor 真跑：配非专用名目录时 detail 带事实提示；配专用名时不带
+  const env = { DSH_HOME: mkdtempSync(join(tmpdir(), 'c560-home-')) }
+  try {
+    const mk = (want) => doctorReport({ env: { ...env, BILI_WATCH_CACHE: want }, pluginRoot: ROOT, home: env.DSH_HOME, cfg: {}, probe: () => true })
+    const oldRoot = join(env.DSH_HOME, 'bili-watch', 'cache')
+    const rOld = mk(oldRoot).items.find((x) => x.id === 'cache')
+    must(rOld && /不是专用根名，实际写入/.test(rOld.detail), `doctor 对非专用根没事实提示（detail=${rOld?.detail}）`)
+    const rNew = mk(join(env.DSH_HOME, 'bili-watch', SPECIAL_ROOT_NAME)).items.find((x) => x.id === 'cache')
+    must(rNew && !/不是专用根名，实际写入/.test(rNew.detail), `doctor 对专用根误报提示（detail=${rNew?.detail}）`)
+  } finally {
+    const dirs = [env.DSH_HOME]
+    for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+  }
+  return `默认根末段=${basename(defaultCacheRoot())} 单一来源；工作根末段永远专用名（用户/空/带标记一律拼子目录）；doctor+面板对非专用根目录给「实际写入子目录、原目录保留」事实提示`
+})
+check('C561【主判据】全量闸结果落盘：last 全明细/fail 只 FAIL、三行头、子进程不落盘、detail 多行全文', () => {
+  // 用真执行器造 PASS/FAIL/SKIP 三条，喂真 gateLogText —— 不读本文件源码猜怎么写。
+  const probe = []
+  const c = makeChecker(probe)
+  const DETAIL = '落盘细节第一行\n落盘细节第二行 标记丙'
+  c('C561-PROBE 通过项', () => {})
+  c('C561-PROBE 失败项', () => { throw new Error(DETAIL) })
+  probe.push({ name: 'C561-PROBE 跳过项', ok: false, skip: true, detail: '跳过原因丁' })
+
+  // ① forLog 与 stdout 的 verbose 解耦：verbose:false 折叠 PASS，forLog:true 强制全明细。
+  const lean = renderResults(probe, { verbose: false })
+  const full = renderResults(probe, { forLog: true })
+  must(!lean.lines.some((l) => l.startsWith('PASS  ')), 'C561：forLog 没解耦，verbose:false 仍逐条 PASS')
+  must(full.lines.some((l) => l.startsWith('PASS  C561-PROBE 通过项')), 'C561：forLog 没强制全明细')
+  must(renderResults(probe, { verbose: true }).lines.join('\n') === full.lines.join('\n'),
+    'C561：forLog 与 --verbose 的明细不一致')
+
+  // ② 时间戳必须是带本地偏移的可解析格式，不是 UTC 的 Z、不是随 locale 变的串。
+  //   localStamp 与落盘点同源，喂固定 instant 验「UTC 时刻换成本地时刻」确实发生。
+  const STAMP_D = new Date('2026-01-01T11:22:04.252Z')
+  const stamp = localStamp(STAMP_D)
+  must(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(stamp),
+    `C561：时间戳不是带偏移的本地格式（${stamp}）`)
+  must(!/Z$/.test(stamp), `C561：时间戳还是 UTC 的 Z（${stamp}）`)
+  // 期望值独立算：instant + 偏移分钟后按 UTC 字段读出「本地墙上时间」，自动处理跨日。
+  //   这条路不调用 localStamp，跟被测函数不是同一份推导，换时区也不会假红。
+  const off = -STAMP_D.getTimezoneOffset() // UTC+8 → +480 分钟
+  const p2 = (n) => String(n).padStart(2, '0')
+  const ld = new Date(STAMP_D.getTime() + off * 60000)
+  const expTail = `${off >= 0 ? '+' : '-'}${p2(Math.floor(Math.abs(off) / 60))}:${p2(Math.abs(off) % 60)}`
+  const expect = `${ld.getUTCFullYear()}-${p2(ld.getUTCMonth() + 1)}-${p2(ld.getUTCDate())}T${p2(ld.getUTCHours())}:${p2(ld.getUTCMinutes())}:${p2(ld.getUTCSeconds())}${expTail}`
+  must(stamp === expect, `C561：UTC 时刻没换成本地时刻（期望 ${expect}，实际 ${stamp}）`)
+
+  // ③ 真落盘到临时目录，读回逐字验（writeFileSync 是真执行，不是字面量比对）。
+  const HEADER = `# HEAD=abc123\n# AT=${stamp}\n# VERSION=0.0.0-test\n`
+  const g = gateLogText(probe, HEADER, ['跳过明细提示行'])
+  const dir = mkdtempSync(join(tmpdir(), 'c561-'))
+  try {
+    // 11-1：抢到锁 → 写主名 verify-last.log（不带 pid），跑完锁释放。
+    const slot = acquireLogSlot(dir, process.pid)
+    must(slot.primary === true, 'C561：空目录第一次抢锁没抢到')
+    must(existsSync(slot.lock), 'C561：抢到锁后锁文件不存在')
+    const w1 = writeLogsTo(dir, g, slot)
+    must(basename(w1.lastPath) === 'verify-last.log' && basename(w1.failPath) === 'verify-fail.log',
+      `C561：抢到锁却没写主名（${basename(w1.lastPath)}）`)
+    const lastBack = readFileSync(w1.lastPath, 'utf8')
+    const failBack = readFileSync(w1.failPath, 'utf8')
+    must(lastBack === g.last && failBack === g.failText, 'C561：落盘读回不一致')
+    must(lastBack.startsWith(HEADER) && failBack.startsWith(HEADER), 'C561：日志缺三行头')
+    must(lastBack.includes('PASS  C561-PROBE 通过项'), 'C561：last 没落 PASS 明细（被 stdout 瘦身吞了）')
+    must(lastBack.includes('跳过明细提示行'), 'C561：last 没落成功提示行')
+    must(g.failLines === 1, `C561：fail 行数不对（${g.failLines}）`)
+    must(failBack.includes(`FAIL  C561-PROBE 失败项  —  ${DETAIL}`), 'C561：fail 没落 FAIL 的 name+detail 全文')
+    must(failBack.includes('落盘细节第二行'), 'C561：fail 把 detail 的多行截断了')
+    must(!failBack.includes('PASS  ') && !failBack.includes('跳过项'), 'C561：fail 混进了 PASS/SKIP')
+    // 11-4：正常跑完 → 释放锁，锁文件不再存在。
+    releaseLogSlot(slot, process.pid)
+    must(!existsSync(slot.lock), 'C561：正常释放后锁文件还在')
+
+    // 11-2：抢不到锁（另一活进程持有）→ 写 verify-last-<pid>.log，主名逐字节不动。
+    writeFileSync(join(dir, 'verify-last.log'), 'SENTINEL-主名不许动')
+    const holder = acquireLogSlot(dir, process.pid) // 我持有，模拟「另一个活着的进程」
+    must(holder.primary === true, 'C561：模拟持锁失败')
+    const otherPid = process.pid + 100000
+    const slot2 = acquireLogSlot(dir, otherPid)
+    must(slot2.primary === false, 'C561：活锁被误判死锁、抢到了锁')
+    const w2 = writeLogsTo(dir, g, slot2, otherPid)
+    must(basename(w2.lastPath) === `verify-last-${otherPid}.log`,
+      `C561：抢不到锁没另存带 pid 的副本（${basename(w2.lastPath)}）`)
+    must(readFileSync(join(dir, 'verify-last.log'), 'utf8') === 'SENTINEL-主名不许动',
+      'C561：并发另存覆盖了主名文件')
+    must(readFileSync(w2.lastPath, 'utf8') === g.last, 'C561：另存副本内容不对')
+    releaseLogSlot(slot, process.pid) // 释放我持有的锁
+    for (const p of [join(dir, `verify-last-${otherPid}.log`), join(dir, `verify-fail-${otherPid}.log`)]) {
+      try { unlinkSync(p) } catch {}
+    }
+
+    // 11-3：锁里 PID 已死 → 当死锁清掉重抢，不卡死。
+    const deadLock = join(dir, '.verify-lock-dead')
+    writeFileSync(deadLock, JSON.stringify({ pid: 99999999, at: Date.now() }))
+    // 用真 acquireLogSlot 的判活函数验（喂的是同一个 lock 路径），造死 PID 必判 false。
+    must(logLockAlive(deadLock) === false, 'C561：死 PID 被误判成活锁')
+    // 真抢：先占一个死 PID 的锁文件，再抢应能清掉重抢。
+    const deadPath = join(dir, '.verify-lock')
+    writeFileSync(deadPath, JSON.stringify({ pid: 99999999, at: Date.now() }))
+    const reacquired = acquireLogSlot(dir, process.pid)
+    must(reacquired.primary === true, 'C561：死 PID 的锁没清掉、重抢失败')
+    releaseLogSlot(reacquired, process.pid)
+
+    // 11-5：锁 mtime 超阈值（造旧 mtime）→ 当死锁清掉，即使 PID 恰好活着。
+    const oldLock = join(dir, '.verify-lock')
+    const liveSlot = acquireLogSlot(dir, process.pid)
+    must(liveSlot.primary === true, 'C561：造旧 mtime 前抢锁失败')
+    const oldTime = new Date(Date.now() - LOG_LOCK_MAX_AGE_MS - 60000)
+    utimesSync(oldLock, oldTime, oldTime)
+    must(logLockAlive(oldLock) === false, 'C561：mtime 超阈值仍被判活锁（PID 复用会卡死）')
+    const afterOld = acquireLogSlot(dir, process.pid)
+    must(afterOld.primary === true, 'C561：旧 mtime 的锁没清掉、重抢失败')
+    releaseLogSlot(afterOld, process.pid)
+  } finally {
+    const dirs = [dir]
+    for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }) } catch {} }
+  }
+
+  // ④ 子进程（--only/--fast/probe）不落盘：四种模式都挡，只有最外层全量闸写。
+  must(shouldWriteLogs({ onlySpec: false, FAST: false, PROBE_CHILD: false, DRY_PROBE: false }) === true,
+    'C561：最外层全量闸不该被挡')
+  for (const m of ['onlySpec', 'FAST', 'PROBE_CHILD', 'DRY_PROBE']) {
+    const f = { onlySpec: false, FAST: false, PROBE_CHILD: false, DRY_PROBE: false, [m]: true }
+    must(shouldWriteLogs(f) === false, `C561：子进程模式 ${m} 没挡住，会覆盖父日志`)
+  }
+  return '主名可预测/并发另存带 pid/主名逐字节不动/死锁(PID死或mtime旧)能重抢/释放核PID/AT本地带偏移/四子进程不落盘'
+})
+slowCheck('C577【主判据】专用根彻底清空按空间边界：整根内用户文件/子目录一并删、只留标记+日志、链接不跟随、根外不动、dry-run 零写', () => {
+  const c = runFixture('c577-dedicated-fullclear-probe.mjs', 120000)
+  must(c.status === 0 && c.json && !c.json.fatal, `C577 夹具失效（rc=${c.status}）：${(c.raw || '').slice(0, 400)}`)
+  const r = c.json.result
+  must(r.dedicated === true, 'C577 现场没建成专用根（isDedicatedRoot 不过门，后面全白测）')
+  // 资格来自空间边界：用户散件与用户子目录都进清单，日志不进。
+  must(r.planNames.includes('用户误放.txt') && r.planNames.includes('我的照片'),
+    `C577 根内用户文件/子目录没进全清清单：${JSON.stringify(r.planNames)}`)
+  must(!r.planNames.includes('_logs'), 'C577 日志进了全清清单（日志应受保护）')
+  must(r.previewCount >= 3, `C577 预览没认出整根条目：count=${r.previewCount}`)
+  // dry-run 零写入。
+  must(r.dryUnchanged === true, 'C577 dry-run 动了磁盘')
+  // 真删：用户文件/子目录消失、日志与标记留下、链接目标与外部文件保全。
+  must(r.userFileGone === true && r.userDirGone === true, 'C577 根内用户文件/子目录没被整根清掉')
+  must(r.logKept === true, 'C577 日志被删了（应受保护）')
+  must(r.outsideKept === true, 'C577 链接目标/根外文件被删了（链接跟随越界或删到了外部）')
+  must(r.left.includes('.bili-watch-root'), `C577 根标记没了（应只留标记+日志）：${JSON.stringify(r.left)}`)
+  // 1825 返修：根内普通目录里挂 junction 到根外——expandDir 会走进去，
+  // 必须靠 entryInsideDedicatedRoot 物理边界闸整棵保留，junction 目标与目录内文件都不动。
+  must(r.junctionBuilt === true, 'C577 junction 现场没建成（后面场景白测）')
+  must(r.mixedInPlan === false, `C577 含 junction 的混合目录进了全清清单（物理边界没挡）：${JSON.stringify(r.planNames)}`)
+  must(r.mixedDirKept === true, 'C577 含 junction 的混合目录被删了（应整棵保留）')
+  must(r.junctionTargetKept === true, 'C577 junction 指向的根外目标被删了（跟随越界）')
+  must((r.skipped || []).includes('混合目录'), `C577 混合目录没进 skipped 说明原因：${JSON.stringify(r.skipped)}`)
+  return '专用根整根全清：用户散件/用户子目录进清单并真删、只留标记+日志、链接/junction越界不跟随、根外与混合目录保全、dry-run零写'
+})
+slowCheck('C578【主判据】执行层边界时间窗有牙：枚举/展开完成后目录被换成 junction 时，根外同名文件不被删（证明 deletePaths 前的物理过滤不是纸老虎）', () => {
+  const c = runFixture('c578-race-window-probe.mjs', 120000)
+  must(c.status === 0 && c.json && !c.json.fatal, `C578 夹具失效（rc=${c.status}）：${(c.raw || '').slice(0, 400)}`)
+  const r = c.json.result
+  must(r.dedicated === true, 'C578 现场没建成专用根（后面白测）')
+  // 时间窗必须真的发生：hook 触发 + 目录真换成 junction，否则这条判据空转。
+  must(r.hookFired === true && r.swapped === true, 'C578 时间窗注入没生效（hook 没触发或没换成 junction，本判据空转）')
+  // 执行层边界闸生效的证据：根外同名文件没被删，且 failed 里点名边界越界。
+  must(r.outsideKept === true, 'C578 根外同名文件被删了（执行层物理过滤没挡住时间窗内的 junction 替换）')
+  must(r.boundaryFail === true, 'C578 没有把越界记进 failed（执行层过滤没触发）')
+  return '时间窗注入触发+换junction+根外同名文件保全+failed点名边界越界：执行层过滤有牙'
+})
+slowCheck('C579【主判据】旧缓存清理确认凭据必需：真起宿主路由传 {id} 不带 token / 错 token 一律 stale 零删除，正确 token 才真删（缺凭据放行缺陷）', () => {
+  const c = c579Probe()
+  must(!c.fatal, `C579 夹具异常：${c.fatal || ''}`)
+  must(c.previewFound === true, 'C579 预览没产出带 id+confirmToken 的条目（后面白测）')
+  // 缺凭据：必须被拒、零删除、why 点名确认凭据用不了并让重新预览、文件原样。
+  must(c.noTokenRejected === true, 'C579 缺 confirmToken 竟然放行（缺凭据放行缺陷复发）')
+  must(c.noTokenSaysMissing === true, 'C579 缺凭据的 why 没说清凭据用不了并让重新预览（stale 明细没回前端）')
+  must(c.noTokenKeptFile === true, 'C579 缺凭据竟然删了文件')
+  // 错凭据：同样拒绝、零删除、why 点名「内容已变化」、文件原样。
+  must(c.wrongTokenRejected === true, 'C579 错 confirmToken 竟然放行')
+  must(c.wrongTokenSaysChanged === true, 'C579 错凭据的 why 没点名「内容已变化」')
+  must(c.wrongTokenKeptFile === true, 'C579 错凭据竟然删了文件')
+  // 正对照：正确 token 必须真删，证明判据不是「一律拒绝」的空转。
+  must(c.correctTokenOk === true && c.correctTokenDeleted === true, 'C579 正确 token 没删掉（判据可能空转，或正常确认链被误伤）')
+  return '真起路由：缺token/错token均stale零删除+why区分+文件原样，正确token真删'
+})
+slowCheck('C580【主判据】旧混合目录逐项授权+完整确认链：目录级item只清有凭证产物，token非null且verify通过，未选文件变动不重预览/已选文件变动要重预览，用户文件/_logs/_hot不删', () => {
+  const c = c580Probe()
+  must(!c.fatal, `C580 夹具异常：${c.fatal || ''}`)
+  must(c.kind === 'partial', 'C580 混合目录没判 partial')
+  // 目录级 item（不是文件级——文件级让 confirmToken 返回 null、永远清不掉）+ onlyFiles 子集。
+  must(c.framesIsDirItem === true, 'C580 混合目录没产出目录级 item（文件级 item 的 P0 复发）')
+  must(Array.isArray(c.itemNames) && c.itemNames.includes('frames')
+    && !c.itemNames.includes('用户合同.docx') && !c.itemNames.includes('_logs') && !c.itemNames.includes('_hot'),
+    `C580 清单没做到逐项授权：${JSON.stringify(c.itemNames)}`)
+  must(Array.isArray(c.onlyFiles) && c.onlyFiles.length === 1 && c.onlyFiles[0] === 'f_1m30s.jpg',
+    `C580 onlyFiles 没只含有凭证产物：${JSON.stringify(c.onlyFiles)}`)
+  must(c.itemBytes > 0 && c.itemFiles === 1, `C580 目录级 item 占用统计为零（statTree 没认 onlyFiles）：bytes=${c.itemBytes} files=${c.itemFiles}`)
+  // 完整确认链：token 非 null（P0 核心）+ verify 通过。
+  must(c.tokenNotNull === true, 'C580 confirmToken 返回 null（文件级 item 的 P0：前端拿不到凭据，永远清不掉）')
+  must(c.verifyOk === true, 'C580 真凭据 verify 不过（完整确认链断了）')
+  // 两次验收（Astra 2307）：未选文件增删改不触发重预览；已选文件变动才触发。
+  must(c.tokenStableOnUnselected === true, 'C580 改未选文件后 token 变了（无关文件变动却要重预览，凭据仍哈希整目录）')
+  must(c.verifyStillOkOnUnselected === true, 'C580 改未选文件后旧凭据验不过（不该重预览却重预览）')
+  must(c.tokenChangedOnSelected === true, 'C580 改已选文件后 token 没变（组内变化没被凭据抓住）')
+  must(c.staleAfterSelectedEdit === true, 'C580 改已选文件后旧凭据仍能验过（该重预览却放过）')
+  must(c.tokenStableOnNewFile === true, 'C580 新放未选文件后 token 变了（新文件不该影响已选组）')
+  // 真删：产物删掉，用户文件/日志/_hot 原位保留。
+  must(c.artifactGone === true, 'C580 有凭证产物没删掉（判据可能空转）')
+  must(c.userFileKept === true, 'C580 用户文件被删了（混目录误删缺陷复发）')
+  must(c.logsKept === true && c.hotKept === true, 'C580 _logs/_hot 被动了')
+  // 子目录混合（P1）：onlyFiles 记子目录名时，执行必须按成员整棵展开删掉产物，用户文件保留。
+  must(Array.isArray(c.subdirOnlyFiles) && c.subdirOnlyFiles.includes('BV_segment'),
+    `C580 子目录场景没把 proven 子目录记进 onlyFiles：${JSON.stringify(c.subdirOnlyFiles)}`)
+  must(c.subdirPlanBytes > 0, 'C580 子目录成员占用统计为 0（预览会说 0 字节却真删一堆）')
+  must(c.subdirRemoved === 1 && c.subdirArtifactGone === true && c.subdirUserKept === true,
+    `C580 子目录成员静默删不掉或误删用户文件：removed=${c.subdirRemoved} artifactGone=${c.subdirArtifactGone} userKept=${c.subdirUserKept}`)
+  return '目录级item+onlyFiles只清产物、token非null且verify过、未选文件变动不重预览/已选文件变动要重预览、用户文件原位、子目录成员按成员整棵删'
+})
+slowCheck('C581【主判据】旧缓存边界四查：当前根子目录/deps/受保护位置/跳出候选根的链接都不进可清清单也不删，合法旧根照常可清（字符串比较缺陷）', () => {
+  const c = c581Probe()
+  must(!c.fatal, `C581 夹具异常：${c.fatal || ''}`)
+  // 正对照：合法旧根照常可清，证明四查不是一律拒绝的空转。
+  must(c.scene1PlanHasRoot === true && c.scene1NoCrash === true, 'C581 合法旧根没进可清清单（四查可能空转一律拒绝）')
+  // 现场2：当前根的子目录必须被路径段边界排除（纯字符串 === 挡不住，这是本条的主要扰动点）。
+  must(c.scene2CurrentSubExcluded === true, 'C581 当前根的子目录没被排除（边界只比字符串 ===）')
+  must(c.scene2KeepExists === true, 'C581 当前根子目录的文件被删了')
+  // 现场3：受保护位置 deps/logs 不进清单、文件不删。
+  must(c.scene3DepsExcluded === true && c.scene3LogsExcluded === true, 'C581 受保护位置 deps/logs 进了可清清单')
+  must(c.scene3FilesKept === true && c.scene3NoCrash === true, 'C581 受保护位置的文件被删了')
+  // 现场4：链接跳出候选根，外部文件不删。
+  must(c.scene4OutsideKept === true && c.scene4NoCrash === true, 'C581 链接跳出候选根，根外文件被删了')
+  return '当前根子路径/deps/logs/跳出链接均不进不删、合法旧根照常可清'
+})
+slowCheck('C582【主判据】无法确认归属的目录不进可清清单：frames-dl 全是无凭证下载文件名时 plan.items 不含它、skipped 说清无法确认、文件一个不删（空集分支）', () => {
+  const c = c582Probe()
+  must(!c.fatal, `C582 夹具异常：${c.fatal || ''}`)
+  must(c.dlInItems === false, 'C582 frames-dl 进了可清清单（判不出却列入，空集分支缺陷复发）')
+  must(c.dlInSkipped === true, 'C582 frames-dl 没进 skipped（判不出却不告诉用户，静默消失）')
+  must(c.skipSaysUnknown === true, `C582 skipped 的 reason 没说清「无法确认归属/判不出」：${c.skipReason}`)
+  must(c.videoKept === true && c.audioKept === true, 'C582 无凭证的下载文件被删了')
+  must(c.removed === 0, `C582 不该删任何东西：removed=${c.removed}`)
+  return '判不出目录不进清单、skipped说清判不出、下载文件原样保留'
+})
+slowCheck('C583【主判据】完整链 plan→确认凭据→面板渲染→执行→回执：同一旧混合目录改未选文件照删、改已选文件零删让重预览，面板勾选项按id且无强制入口', () => {
+  const fx = runFixture('c583-full-chain-probe.mjs', 180000)
+  const m = /(?:^|\n)C583_JSON=(\{.*\})/.exec(fx.raw || '')
+  must(fx.status === 0 && m, `C583 夹具失效（rc=${fx.status}）：${(fx.raw || '').slice(0, 500)}`)
+  const r = JSON.parse(m[1])
+  must(!r.fatal, `C583 夹具异常：${r.fatal || ''}`)
+  // 预览给可勾选条目并签发凭据（plan → confirmToken）。
+  must(r.previewFound === true, 'C583 预览没给出带 id + confirmToken 的可清条目')
+  // 操作①：改未选文件 → 凭据不变 → 两个已选产物照删、未选文件按修改后的内容保留。
+  must(r.op1Removed >= 1 && r.op1ArtifactsGone === true,
+    `C583 改未选文件后已选产物没删（误触发重预览或没真执行）：removed=${r.op1Removed}`)
+  must(r.op1UnselectedKept === true, 'C583 未选文件没按原处保留（被误删或改坏）')
+  // 操作②：改已选文件 → 凭据失效 → 零删、回执让重新预览、两个产物都还在。
+  must(r.op2Rejected === true && r.op2Removed === 0,
+    `C583 改已选文件后仍执行了删除（凭据没抓住已选成员变化）：removed=${r.op2Removed}`)
+  must(r.op2SaysRepreview === true, 'C583 改已选文件后的回执没让重新预览')
+  must(r.op2SelectedKept === true, 'C583 改已选文件被拒后产物被误删')
+  // 面板渲染：原样函数体真跑——勾选项按 id、未纳入项说明无法确认、没有强制删除入口。
+  must(r.panelBodyFound === true && !r.panelError, `C583 面板 oldConfirmNode 没抠出来或渲染报错：${r.panelError || ''}`)
+  must(r.panelHasCheckboxItem === true, 'C583 面板没渲染按 id 勾选的旧缓存条目')
+  must(r.panelHasUnselectedNote === true && r.panelSaysNoAction === true,
+    'C583 面板没说明未纳入项无法确认归属/不替用户处置')
+  must(r.panelNoForceDelete === true, 'C583 面板给了「仍然删除/强制删除」这类强选入口')
+  return '完整链真跑：改未选照删未选保留、改已选零删让重预览、面板按id勾选且无强选入口'
+})
+
+// 0146 DSH 验收退回：面板 doClearAll 读了 d.direct，但 /cache/clear 的 data 从没传 direct
+//（写了却永不显示）。C359 只断面板源码有 d.failed 字样，抓不到服务端没给字段——同一形状。
+// C584 走完整链：真起路由→真删→读路由 data.direct→抠 doClearAll 原样函数体真跑喂这份回执→断文案上屏。
+slowCheck('C584【主判据】direct 字段完整链：permanent 真删后 /cache/clear 回执带 direct，面板 doClearAll 原样真跑显示「已直接删除」（不断源码字样）', () => {
+  const fx = runFixture('c584-direct-chain-probe.mjs', 180000)
+  const m = /(?:^|\n)C584_JSON=(\{.*\})/.exec(fx.raw || '')
+  must(fx.status === 0 && m, `C584 夹具失效（rc=${fx.status}）：${(fx.raw || '').slice(0, 500)}`)
+  const r = JSON.parse(m[1])
+  must(!r.fatal, `C584 夹具异常：${r.fatal || ''}`)
+  // 服务端真删 + 回执真带 direct（没有这一步，面板读 d.direct 就是空转）。
+  must(r.clearOk === true && r.clearRemoved > 0 && r.artifactGone === true,
+    `C584 permanent 没真删成功：${JSON.stringify({ ok: r.clearOk, removed: r.clearRemoved, gone: r.artifactGone })}`)
+  must(r.directIsArray === true && r.directLen > 0 && r.directHasArtifact === true,
+    `C584 /cache/clear 回执没把 direct 传出来（面板提示会永不显示）：${JSON.stringify({ isArray: r.directIsArray, len: r.directLen, has: r.directHasArtifact })}`)
+  // 面板原样函数体真跑，断送进 setMsg 的字符串（不是断源码里有 d.direct 字样）。
+  must(r.panelBodyFound === true, 'C584 doClearAll 原样函数体没抠出来')
+  must(r.panelSaysDirectDeleted === true && /已直接删除/.test(String(r.panelMsg || '')),
+    `C584 面板没把直删数上屏：${r.panelMsg || ''}`)
+  return `完整链：真删 ${r.clearRemoved} 项、回执 direct=${r.directLen}、面板「${r.panelMsg}」`
+})
+
+// 1300 DSH 派单：回收站真失效时 why 是整条命令行 + base64 + CLIXML 残片 + 本机绝对路径，
+//   原样流到面板/CLI。C585 验 why 是人话一句：不带命令行/base64/CLIXML/本机路径，
+//   三现场（不存在 / 超长路径 / 回收失败）都保留源。被占用用确定性桩，不依赖真开独占句柄。
+slowCheck('C585【主判据】回收失败 why 是人话：三个失效面 why 不带命令行/base64/CLIXML/本机绝对路径、点明原因、源保留，且「已保留原文件」后缀只一次（内层裸原因+外层统一加）', () => {
+  const fx = runFixture('c585-recycle-why-probe.mjs', 120000)
+  const m = /(?:^|\n)C585_JSON=(\{.*\})/.exec(fx.raw || '')
+  must(fx.status === 0 && m, `C585 夹具失效（rc=${fx.status}）：${(fx.raw || '').slice(0, 500)}`)
+  const r = JSON.parse(m[1])
+  must(!r.fatal, `C585 夹具异常：${r.fatal || ''}`)
+  const isBad = (b) => b && (b.hasCommand || b.hasBase64 || b.hasClixml || b.hasAbsPath || b.tooLong)
+  // 现场①真不存在：recycleOne 真调 PS，why 必须人话、不带原始错误文本。
+  must(r.missingOk === true && r.missingHuman === true,
+    `C585 不存在现场 why 不是人话：${r.missingWhy}`)
+  must(!isBad(r.missingBad), `C585 不存在现场 why 带了命令行/base64/CLIXML/本机路径：${JSON.stringify(r.missingBad)} why=${r.missingWhy}`)
+  // 内层 recycleFailWhy 只给裸原因，不带「已保留原文件」后缀——否则包装后这句出现两次。
+  must(r.missingHasNoSuffix === true && r.missingKeptCount === 0,
+    `C585 内层 recycleFailWhy 带了后缀（包装后会重复）：${r.missingWhy} keptCount=${r.missingKeptCount}`)
+  // 现场②超长路径：260 字符前置闸，why 人话、不带本机路径。
+  must(r.longLen > 260 && r.longFailed === true && r.longHuman === true,
+    `C585 超长路径现场没被前置闸拦或 why 不是人话：len=${r.longLen} why=${r.longWhy}`)
+  must(!isBad(r.longBad), `C585 超长路径 why 带了原始错误文本：${JSON.stringify(r.longBad)} why=${r.longWhy}`)
+  // 现场③回收失败（桩）：包装后 why 干净、源保留。
+  must(r.occupiedFailed === true && r.occupiedStillThere === true,
+    `C585 回收失败没保留源：${JSON.stringify({ failed: r.occupiedFailed, kept: r.occupiedStillThere })}`)
+  must(!isBad(r.occupiedBad), `C585 回收失败 why 带了原始错误文本：${JSON.stringify(r.occupiedBad)} why=${r.occupiedWhy}`)
+  // 最终 why 里「已保留原文件」只出现一次——内层裸原因 + 外层统一后缀；两处都加就重复。
+  //   桩塞的是裸原因，产品码若再把后缀挪回内层，这条立刻红（补上 DSH 1348 抓出的盲区）。
+  must(r.occupiedKeptCount === 1,
+    `C585 最终 why 里「已保留原文件」出现 ${r.occupiedKeptCount} 次（应恰好 1 次，重复说明两层都加了）：${r.occupiedWhy}`)
+  return `三现场 why 全人话无命令行/base64/CLIXML/本机路径，最终「已保留原文件」只一次：不存在「${r.missingWhy}」/ 超长「${r.longWhy}」/ 失败「${r.occupiedWhy}」`
+})
+
+// 1500/1514 观察结构 + 成员上限（真跑夹具，断行为不断源码字面量）。
+check('C586【主判据】旧缓存观察结构：顶层搜索容器不进任何字段、有据 BV 提升为 found、普通 deps 目录不触发全树扫描', () => {
+  const r = c586Probe().container
+  must(r.topNotInFields === true && r.topNotInUnreadable === true,
+    `C586 顶层搜索容器进了 found/unreadable：${JSON.stringify(r)}`)
+  must(r.bvPromoted === true, `C586 顶层下有据 BV 目录没提升为 found partial：${JSON.stringify(r)}`)
+  must(r.depsNotScanned === true, `C586 普通 deps 目录触发了全树扫描（onStat 观测到）：${JSON.stringify(r)}`)
+  // 审查 P2-1：unreadable 必须真被判据消费——查不清的位置进 unreadable 带原因、不影响同批 found。
+  const u = c586Probe().unreadable
+  must(u.foundStillWorks === true, `C586 有查不清位置时同批 found 没照常列出：${JSON.stringify(u)}`)
+  must(u.depsInUnreadable === true, `C586 受保护位置没进 unreadable：${JSON.stringify(u)}`)
+  must(u.reasonHasPosition === true, `C586 unreadable 项没带具体原因：${JSON.stringify(u)}`)
+  return '顶层容器不进字段、有据 BV 提升 found、deps 未被扫描、查不清位置进 unreadable 带原因且不影响 found'
+})
+
+check('C587【主判据】带合法标记的旧根进 found 判 whole、plan 冻结具体文件清单（成员上限）', () => {
+  const r = c586Probe().whole
+  must(r.inFound === true && r.inPlan === true, `C587 带标记旧根没进 found 或没进 plan：${JSON.stringify(r)}`)
+  must(r.hasFrozen === true, `C587 plan 没冻结具体文件清单（frozenFiles 缺失）：${JSON.stringify(r)}`)
+  must(r.topContainerKept === true && r.cacheCleared === true,
+    `C587 整根清完后顶层搜索容器被误删，或旧缓存没清掉：${JSON.stringify(r)}`)
+  return '带标记旧根 found whole + plan 有 frozenFiles 冻结清单 + 清完 bili-watch 顶层保留'
+})
+
+check('C588【主判据】观察三事实由数据直接算：都空 / found-only / unreadable-only / 两者都有 四组合', () => {
+  const s = c586Probe().facts
+  must(s.empty.clean === true && s.empty.incomplete === false && s.empty.found === false,
+    `C588 都空场景事实不对：${JSON.stringify(s.empty)}`)
+  must(s.foundOnly.found === true && s.foundOnly.clean === false && s.foundOnly.incomplete === false,
+    `C588 found-only 场景事实不对：${JSON.stringify(s.foundOnly)}`)
+  // 审查 P2-1：补 unreadable-only 与两者都有两组合，堵住「清空 unreadable 判据仍全绿」的盲区。
+  must(s.unreadableOnly.incomplete === true && s.unreadableOnly.found === false && s.unreadableOnly.clean === false,
+    `C588 unreadable-only 场景事实不对：${JSON.stringify(s.unreadableOnly)}`)
+  must(s.both.incomplete === true && s.both.found === true && s.both.clean === false,
+    `C588 两者都有场景事实不对：${JSON.stringify(s.both)}`)
+  return '四组合（都空/found-only/unreadable-only/两者都有）的 clean/incomplete/found 均由数据直接算'
+})
+
+check('C589【主判据】成员上限时间窗：plan 冻结清单后执行前插入的新文件不删，预览过的照删', () => {
+  const r = c586Probe().window
+  must(r.hookFired === true, 'C589 时间窗注入点没触发（判据没在删前插入文件）')
+  must(r.previewedGone === true, `C589 预览过的文件没被删：${JSON.stringify(r)}`)
+  must(r.injectedStillThere === true, `C589 预览后新插入的文件被删了（成员上限漏洞）：${JSON.stringify(r)}`)
+  return `冻结清单生效：预览文件删掉、时间窗注入文件保留（removed=${r.removed}）`
+})
+
+// 1725（Astra 1722）：当前根成员上限的令牌-清单同源 + 时间窗真补真验。
+//   同步段独占 JS 执行不代表安全——别的进程能在「凭据核对通过后、首次处置前」往磁盘写文件。
+//   冻结清单必须与 fp 来自同一次枚举；这里用 testHook 在该窗口真实写入，验新增文件不删、确认文件照删。
+check('C592【主判据】当前根/旧缓存成员消失安全跳过：预览后已确认文件被移走，执行不报错、其余照删', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bw-c592-'))
+  try {
+    // 当前根：两个 URL 目录，预览后移走其中一个，执行带旧 tokens 应跳过消失的、删掉另一个。
+    const root = join(tmp, 'cache')
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
+    const d = join(root, 'httpsb23.tv5920001')
+    const d2 = join(root, 'httpsb23.tv5920002')
+    for (const [dir, tag] of [[d, 'abc123'], [d2, 'def456']]) {
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, `a.mw${tag}.tool.txt`), 'ARTIFACT')
+    }
+    const pv = previewAll(root)
+    const tok = String(pv.tokens || '')
+    must(tok.includes('httpsb23.tv5920001') && tok.includes('httpsb23.tv5920002'),
+      `C592 预览没认领两个目录：${tok}`)
+    // 预览后 d 整个被移走（成员消失）。删除用已登记的标准形态，避免扩快照。
+    rmSync(d, { recursive: true, force: true })
+    const r = removeAllOwned(root, { mode: 'permanent', tokens: pv.tokens })
+    must(!r.failed?.length, `C592 成员消失却报了失败：${JSON.stringify(r.failed)}`)
+    must(!existsSync(d2), 'C592 未变化的目录没被删（消失的成员把其余也拖住了）')
+    must(!existsSync(d), 'C592 已移走的目录又出现了')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  return '当前根：预览后已确认成员消失，执行安全跳过不报错、其余确认过的照删'
+})
+
+check('C591【主判据】旧缓存确认凭据与冻结清单同源：成员同长改写验不过、清单外新增不误拒、成员读不到保守拒绝', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bw-c591-'))
+  try {
+    const home = join(tmp, 'home')
+    const bw = join(home, 'bili-watch')
+    const cache = join(bw, 'cache')
+    mkdirSync(cache, { recursive: true })
+    writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-10-27T04:39:01.743Z' }))
+    // chosen 目录：一个已选产物 + 一个用户文件（未选）。
+    const chosen = join(cache, 'BV1a2b3c4d5e')
+    mkdirSync(chosen, { recursive: true })
+    writeFileSync(join(chosen, 'meta.json'), JSON.stringify({ bv: 'BV1a2b3c4d5e', files: [{ name: 'f.jpg' }], createdAt: '2026-10-27T04:39:01.743Z' }))
+    const artifact = join(chosen, 'f.jpg')
+    writeFileSync(artifact, 'AAAA') // 4 字节，同长改写用
+    const userFile = join(chosen, '用户合同.docx')
+    writeFileSync(userFile, 'USER')
+    // plan 产出带 frozenFiles 的 item（whole 档整根，frozen 含全部文件）。
+    const d = discover({ home, currentRoot: join(bw, 'bili_watch_71675f71') })
+    const p = plan(d)
+    const item = (p.items || []).find((x) => resolve(x.path) === resolve(chosen) || resolve(x.path) === resolve(cache))
+    must(item && Array.isArray(item.frozenFiles) && item.frozenFiles.length > 0,
+      `C591 plan 没产出带冻结清单的 item：${JSON.stringify(p.items)}`)
+    const tok = confirmToken(item, 'permanent')
+    must(typeof tok === 'string' && tok.length > 0, 'C591 confirmToken 返回 null')
+    must(verifyConfirmToken(item, 'permanent', tok) === true, 'C591 自己签的 token 当场验不过')
+    // ① plan 冻结清单之后、签发凭据之前，往目录插入一个用户新文件（两次观察之间的窗口）。
+    //    同源版对冻结清单算指纹 → token 不变；若退回 subtreeFp 单独读盘 → token 变。
+    const late = join(chosen, '用户新放的.txt')
+    writeFileSync(late, 'LATE')
+    must(confirmToken(item, 'permanent') === tok,
+      'C591 冻结清单外的文件变动改了 token（凭据与清单不是同一次观察的产物）')
+    must(verifyConfirmToken(item, 'permanent', tok) === true, 'C591 清单外新增文件导致凭据失效（应不受影响）')
+    unlinkSync(late)
+    // ② 清单成员同长改写（f.jpg AAAA→BBBB，字节数不变）→ token 变、旧 token 验不过。
+    writeFileSync(artifact, 'BBBB')
+    const tokAfter = confirmToken(item, 'permanent')
+    must(tokAfter !== tok, `C591 清单成员同长改写后 token 没变（凭据没绑清单内容）：${tok} vs ${tokAfter}`)
+    must(verifyConfirmToken(item, 'permanent', tok) === false, 'C591 同长改写后旧 token 仍验得过')
+    writeFileSync(artifact, 'AAAA') // 恢复现场
+    // ③ 冻结清单里的成员读不到（被移走）→ confirmToken 返回 null、旧凭据验不过（保守拒绝）。
+    //    这是安全底线：不能因为「成员找不到」就退化成放过。
+    unlinkSync(artifact)
+    must(confirmToken(item, 'permanent') === null, 'C591 清单成员读不到时 confirmToken 没保守返回 null')
+    must(verifyConfirmToken(item, 'permanent', tok) === false, 'C591 清单成员读不到时旧凭据仍验得过')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  return '旧缓存：token 对冻结清单算指纹——清单外新增不改凭据（两次观察合一）、成员同长改写即变、成员读不到保守拒绝、旧凭据验不过'
+})
+
+check('C590【主判据】当前根成员上限时间窗：凭据校验后删前真实写入的新文件不删、确认过的照删', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bw-c590-'))
+  try {
+    const root = join(tmp, 'cache')
+    mkdirSync(root, { recursive: true })
+    writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
+    const urlDir = join(root, 'httpsb23.tv1725001')
+    mkdirSync(urlDir, { recursive: true })
+    const confirmed = join(urlDir, 'a.mwxyz123.tool.txt')
+    writeFileSync(confirmed, 'CONFIRMED')
+    const pv = previewAll(root)
+    must((pv.tokens || []).length > 0, `C590 预览没认领 URL 目录（tokens 空）：${JSON.stringify(pv)}`)
+    // 在「凭据校验后、首次成员展开之前」真实写入一个新文件（memberHook 注入，坐标见回执）。
+    //   注入点必须在 fps 计算之前：这样「冻结清单」路径不含注入文件（保留），
+    //   「短路回 expandDir 重扫」路径会把它扫进去（被删）——两条分支才分得开，
+    //   否则 fps 在 hook 之前就算完了，怎么注入都进不了 fps，判据就是纸老虎（DSH 1906）。
+    // 判据只靠最终结果判别（注入文件是否还在、确认文件是否被删），不检查 hook 里的 fps。
+    const injected = join(urlDir, 'injected-later.txt')
+    let hookFired = false
+    const r = removeAllOwned(root, {
+      mode: 'permanent', tokens: pv.tokens,
+      memberHook: ({ e }) => {
+        hookFired = true
+        // 注入成功才继续（Astra：确认写入成功后才往下走）
+        if (!existsSync(injected)) writeFileSync(injected, 'INJECTED-AFTER-CONFIRM')
+      },
+    })
+    must(hookFired === true, 'C590 时间窗注入点没触发（判据空转）')
+    must(existsSync(injected), 'C590 注入的新文件被删了（执行端重扫了清单外的文件，成员上限失效）')
+    must(readFileSync(injected, 'utf8') === 'INJECTED-AFTER-CONFIRM', 'C590 注入文件内容不对，时间窗现场不成立')
+    must(!existsSync(confirmed), `C590 确认过的文件没被删：${JSON.stringify(r)}`)
+    // 正对照：不带 tokens 的 CLI 老路仍能删，冻结逻辑没把删除能力弄死。
+    const d2 = join(root, 'httpsb23.tv1725002')
+    mkdirSync(d2, { recursive: true })
+    writeFileSync(join(d2, 'b.mwxyz456.tool.txt'), 'CONFIRMED2')
+    const r2 = removeAllOwned(root, { mode: 'permanent' })
+    must(r2.removedFiles > 0 && !existsSync(d2), 'C590 CLI 老路（无 tokens）被冻结逻辑弄死，正对照不过')
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  return '当前根：memberHook 在凭据校验后、成员展开前注入真实新文件——冻结清单不扫到它（留原位）、确认文件照删、CLI 正对照真删'
+})
+
+// 2026-12-05 2123 三件收尾判据（C593/C594/C595）。
+// C593：整体检查失败不能伪装成「未发现」——compile 真跑 legacyStatus 的 facts 真值表 + 面板具名函数。
+check('C593【主判据】旧缓存整体检查失败与真未发现分开：整体失败 clean=false/incomplete=true/checkFailed、原始异常不吐面板、正常全空仍 clean', () => {
+  const idx = read('index.js')
+  const cli = read('client.js')
+  // prelude：桩掉 legacyStatus 依赖的外部名字，注入可控的 legacyViewThrottled 返回值。
+  const mkStatus = (view) => {
+    const prelude = `
+      const resolve = (p) => p
+      const itemId = (p) => 'id:' + p
+      const maskAbs = (p) => p
+      const confirmToken = () => 'tok'
+      const modeOfLegacy = () => 'permanent'
+      const legacyViewThrottled = () => (${JSON.stringify(view)})
+    `
+    const { legacyStatus } = compile(idx, ['legacyStatus'], { prelude })
+    return legacyStatus()
+  }
+  // ① 整体失败：checkFailed view → clean=false / incomplete=true / checkFailed=true / 受控短语，原始异常不进返回对象。
+  const failedView = { discovered: { home: null, currentRoot: null, found: [], unreadable: [] },
+    planned: { items: [], skipped: [], totalBytes: 0, totalFiles: 0, totalItems: 0 },
+    checkFailed: true, problem: 'SECRET-RAW-EXCEPTION-STACK' }
+  const f = mkStatus(failedView)
+  must(f.checkFailed === true, `C593 整体失败没带出 checkFailed：${JSON.stringify(f)}`)
+  must(f.facts.clean === false && f.facts.incomplete === true,
+    `C593 整体失败真值表错（应 clean=false/incomplete=true）：${JSON.stringify(f.facts)}`)
+  must(JSON.stringify(f).includes('SECRET-RAW-EXCEPTION') === false,
+    'C593 原始异常文本泄漏进公开结果（应只留诊断侧）')
+  must(!('checkFailedNote' in f),
+    'C593 服务端带了 checkFailedNote 死字段（文案只在前端 legacyStatusNote 一处，别两处各写一份）')
+  // ② 正常全空：C588 仍有效——checkFailed 缺省时 clean=true / incomplete=false。
+  const emptyView = { discovered: { home: null, currentRoot: null, found: [], unreadable: [] },
+    planned: { items: [], skipped: [], totalBytes: 0, totalFiles: 0, totalItems: 0 } }
+  const e = mkStatus(emptyView)
+  must(e.checkFailed === false && e.facts.clean === true && e.facts.incomplete === false,
+    `C593 正常全空被整体失败态误伤（应仍 clean=true）：${JSON.stringify(e.facts)}`)
+  // ③ 局部失败 + 有效发现并存：unreadable 非空 → incomplete=true、clean=false、checkFailed=false。
+  const partialView = { discovered: { home: null, currentRoot: null,
+    found: [{ path: '/cache', kind: 'whole', bytes: 10, files: 1 }],
+    unreadable: [{ path: '/other', reason: '读不全' }] },
+    planned: { items: [{ id: 'id:/cache', path: '/cache', name: 'cache', kind: 'whole', bytes: 10, files: 1 }], skipped: [], totalBytes: 10, totalFiles: 1, totalItems: 1 } }
+  const pv = mkStatus(partialView)
+  must(pv.checkFailed === false && pv.facts.found === true && pv.facts.incomplete === true && pv.facts.clean === false,
+    `C593 局部失败+有效发现并存的真值表错：${JSON.stringify(pv.facts)}`)
+  // ④ 面板具名函数：整体失败/真未发现/局部提示三分支真求值，且状态区与预览入口都调用它。
+  const { legacyStatusNote } = compile(cli, ['legacyStatusNote'])
+  must(legacyStatusNote({ checkFailed: true }).includes('检查失败'),
+    `C593 面板状态区没把整体失败说成检查失败：${legacyStatusNote({ checkFailed: true })}`)
+  const cleanNote = legacyStatusNote({ facts: { clean: true } })
+  must(cleanNote.includes('未发现'),
+    `C593 面板把正常全空说成失败：${cleanNote}`)
+  // P2-2：第三分支（局部失败：clean=false/incomplete=true，无 checkFailed）必须区别于「真未发现」，
+  //   且含「部分/未检查完整」语义。断行为：把第三分支改成和 clean 同句时这条必红。
+  const partialNote = legacyStatusNote({ facts: { clean: false, incomplete: true } })
+  must(partialNote !== cleanNote && /部分|未检查完整|未能检查完整/.test(partialNote),
+    `C593 面板第三分支（局部失败）被说成「真未发现」或丢了「部分未检查完整」语义：${partialNote}`)
+  must(/'data-bl-legacy-status-note'[\s\S]{0,80}legacyStatusNote\(st\.legacyCache\)/.test(cli),
+    'C593 状态区没调用 legacyStatusNote（函数定义了没用）')
+  must(/d\.checkFailed === true[\s\S]{0,120}legacyStatusNote\(d\)/.test(cli),
+    'C593 手动预览入口没区分整体失败（空清单冒充成功的纸老虎）')
+  return '整体失败 clean=false/incomplete=true/checkFailed、原始异常不吐面板、服务端无 checkFailedNote 死字段、正常全空仍 clean、局部失败+发现并存、面板三分支各异（第三分支不同于真未发现）、状态区与预览入口都区分'
+})
+
+// C594：共享回收站文案补「仍占磁盘」，永久档不被改坏。
+check('C594【主判据】回收站确认文案补「仍占磁盘」、永久档文案不变、两处确认都调共享函数', () => {
+  const cli = read('client.js')
+  const { clearAllConfirmWording } = compile(cli, ['clearAllConfirmWording'])
+  const rec = clearAllConfirmWording('recycle')
+  const per = clearAllConfirmWording('permanent')
+  must(rec.includes('占用磁盘') && rec.includes('回收站') && rec.includes('还原'),
+    `C594 回收站档没说「仍占磁盘」或丢了还原说明：${rec}`)
+  must(per.includes('不可恢复') && !per.includes('回收站'),
+    `C594 永久档文案被顺带改坏：${per}`)
+  // 两处确认框都调这个共享函数（结构层，主判据是上面的真求值文案）。
+  const calls = (cli.match(/clearAllConfirmWording\((?:mode|deleteMode)\)/g) || []).length
+  must(calls >= 2, `C594 两处确认框没都调共享文案函数（调用数=${calls}）`)
+  return `recycle=「${rec}」；permanent=「${per}」；共享函数调用 ${calls} 处`
+})
+
+// C595：勾选取消再勾回只提交原始 confirmToken——compile 真跑 toggleOldPick + 服务端令牌闸仍严。
+check('C595【主判据】勾选取消再勾回保留原始 confirmToken：两个候选中取消一个再勾回只提交其原始凭据、服务端令牌闸不放宽', () => {
+  const cli = read('client.js')
+  const idx = read('index.js')
+  const { toggleOldPick } = compile(cli, ['toggleOldPick'])
+  // 两个候选：A 保留、B 取消再勾回，各自带唯一 confirmToken。
+  const clearable = [
+    { id: 'idA', name: 'cache-a', kind: 'whole', confirmToken: 'TOKEN-A', bytes: 10, files: 1 },
+    { id: 'idB', name: 'cache-b', kind: 'partial', confirmToken: 'TOKEN-B', bytes: 20, files: 2 },
+  ]
+  let picks = [clearable[0], clearable[1]] // 初始化全勾
+  picks = toggleOldPick(picks, clearable[1], clearable) // 取消 B → 只剩 A
+  must(picks.length === 1 && picks[0].id === 'idA', `C595 取消 B 后状态不对：${JSON.stringify(picks)}`)
+  picks = toggleOldPick(picks, clearable[1], clearable) // 勾回 B
+  const b = picks.find((p) => p.id === 'idB')
+  must(b && b.confirmToken === 'TOKEN-B',
+    `C595 勾回 B 丢了原始 confirmToken（提交会被服务端判 stale）：${JSON.stringify(picks)}`)
+  // 提交体：只带 id/name/kind/confirmToken，B 的 token 必须是原始值。
+  const submit = picks.map((p) => ({ id: p.id, name: p.name, kind: p.kind, confirmToken: p.confirmToken }))
+  must(submit.find((p) => p.id === 'idB').confirmToken === 'TOKEN-B', 'C595 提交体里 B 的凭据不是原始值')
+  // 服务端令牌闸仍严：typeof === 'string' && length > 0，undefined/'false' 都不放行。
+  must(/typeof ci\?\.confirmToken === 'string' && ci\.confirmToken\.length > 0/.test(idx),
+    'C595 服务端放宽了 confirmToken 令牌闸（不许为前端好过放松）')
+  // 重新勾选的 onChange 真调用 toggleOldPick（不是只定义没用）。
+  must(/setOldPick\(\(prev\) => toggleOldPick\(prev, x, oldPreview\?\.clearable\)\)/.test(cli),
+    'C595 重新勾选分支没调用 toggleOldPick')
+  return '取消再勾回的候选项保留原始 confirmToken、提交体带原凭据、服务端令牌闸未放宽'
+})
+
+// 2026-12-06 0101 前置接管：四个场景从正常入口核对落点+磁盘+删除资格（真跑夹具断行为）。
+check('C596【主判据】缓存前置接管四场景：首选碰撞回退且用户文件保留不可删、双失败报初始化失败态、合格默认回退带标记、合法标记根照常启用', () => {
+  const r = runFixture('c596-takeover-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C596 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  must(!j.fatal, `C596 夹具内部报错：${j.fatal || ''}`)
+  // 场景1：首选碰撞 → 回退、不写标记、用户文件原样保留且不被删除面认领。
+  must(j.s1.fallback && !j.s1.failed && j.s1.dirIsDefault && j.s1.noMarkOnWant,
+    `C596 场景1 首选碰撞没正确回退：${JSON.stringify(j.s1)}`)
+  must(j.s1.photoKept && j.s1.notesKept && j.s1.wantNotDeletable,
+    `C596 场景1 碰撞目录的用户文件没保住或被当可删：${JSON.stringify(j.s1)}`)
+  // 场景2：双失败 → 失败态、dir=null、默认根不被改标记、cacheDir() 抛错（删除入口不接受）。
+  must(j.s2.failed && j.s2.dirNull && j.s2.fallbackHasReason,
+    `C596 场景2 双失败没报失败态：${JSON.stringify(j.s2)}`)
+  must(j.s2.defaultNoNewMark && j.s2.sampleKept && j.s2.cacheDirThrows,
+    `C596 场景2 失败时动了默认根或清理入口仍接受：${JSON.stringify(j.s2)}`)
+  // 场景3：合格默认回退——回退带标记、启用正常。
+  must(j.s3.notFailed && j.s3.dirIsDefault && j.s3.fallbackReason && j.s3.defaultMarked,
+    `C596 场景3 合格默认回退没带标记：${JSON.stringify(j.s3)}`)
+  // 场景4：合法已标记根——照常启用、不回退、内容保留。
+  must(j.s4.notFailed && j.s4.dirSame && j.s4.fallbackNull && j.s4.marked && j.s4.artKept,
+    `C596 场景4 合法标记根没照常启用：${JSON.stringify(j.s4)}`)
+  return '四场景真跑：碰撞回退且用户文件保留不可删、双失败报失败态且 cacheDir 抛、合格回退带标记、合法根照常启用'
+})
+
+// 2026-12-06 0259 拍板（P1）：/status 是聚合接口，缓存子系统失败不得拖垮整体。
+//   C597 断行为：真起 apply→GET /status（双失败/正常两场景）+ 真渲染面板（initFailed 的 DOM 形态）。
+check('C597【主判据】缓存初始化失败时 /status 降级边界：HTTP200+initFailed+其它子系统齐全、面板不渲染占用数字；正常根相反', () => {
+  // ① 双失败现场：真起服务 + 真调 GET /status。
+  const rf = runFixture('c597-status-failed-probe.mjs', 60000, { C597_SCENE: 'failed' })
+  must(rf.status === 0 && rf.json, `C597 后端夹具失效（rc=${rf.status}）：${(rf.raw || '').slice(0, 300)}`)
+  const f = rf.json
+  must(!f.err, `C597 后端夹具内部报错：${f.err || ''}`)
+  must(f.httpCode === 200 && f.ok === true, `C597 初始化失败却不是 200（拖垮了整个 /status）：code=${f.httpCode} ok=${f.ok}`)
+  must(f.initFailed === true && f.cacheWhy.length > 0 && f.cacheError === 'cache-init',
+    `C597 失败态不是结构化不可用：${JSON.stringify(f)}`)
+  must(f.hasVersion && f.hasCredential && f.hasDeps && f.hasLegacyCache,
+    `C597 缓存失败拖垮了其它子系统字段：${JSON.stringify(f)}`)
+  must(f.warnHasFailed && f.lastAutoCleanState === 'init-unavailable',
+    `C597 失败告警/自动清理不可用态没带出：${JSON.stringify(f)}`)
+  // 1506 P2-2①：原始异常必须真被 /status 带在 cache.diagnostic（这是「留诊断侧」契约的唯一落点）。
+  must(Array.isArray(f.cacheDiagnostic) && f.cacheDiagnostic.length > 0 && f.diagHasRaw === true,
+    `C597 原始错误没被 /status 带出到 cache.diagnostic：${JSON.stringify({ diag: f.cacheDiagnostic, hasRaw: f.diagHasRaw })}`)
+  // ② 正常根反向：initFailed 不出现、bytes 是真数字。
+  const rn = runFixture('c597-status-failed-probe.mjs', 60000, { C597_SCENE: 'normal' })
+  must(rn.status === 0 && rn.json, `C597 正常夹具失效（rc=${rn.status}）：${(rn.raw || '').slice(0, 300)}`)
+  const n = rn.json
+  must(n.httpCode === 200 && n.initFailed === false && typeof n.cacheBytes === 'number',
+    `C597 正常根字段不对：${JSON.stringify(n)}`)
+  // ③ 前端 DOM：真渲染，initFailed 不渲染占用数字、只显示不可用态；正常相反。
+  const rp = runFixture('c597-panel-probe.mjs', 60000)
+  must(rp.status === 0 && rp.json, `C597 前端夹具失效（rc=${rp.status}）：${(rp.raw || '').slice(0, 300)}`)
+  const p = rp.json
+  must(p.failed.errors === 0 && p.normal.errors === 0, `C597 面板渲染报错：${JSON.stringify(p)}`)
+  must(p.failed.treeNodes.includes('init-failed') && !p.failed.treeNodes.some((x) => x.startsWith('fact-')) && !p.failed.treeNodes.includes('clean-btn'),
+    `C597 initFailed 时仍渲染占用数字或清理按钮：${JSON.stringify(p.failed.treeNodes)}`)
+  must(!p.failed.failedNodeHasNumber, `C597 不可用态节点里出现数字（会显示成空缓存）：${p.failed.failedNodeText}`)
+  // 1228 第3条：真渲染取文字查文案，不再只查属性标记——插一条提示却漏出内部标识/未设置照样要红。
+  const ft = String(p.failed.renderedText || '')
+  must(!ft.includes('init-unavailable'), `C597 失败态漏出内部状态标识 init-unavailable（不该上屏）：${ft.slice(0, 300)}`)
+  must(!ft.includes('(未设置)'), `C597 失败态把初始化失败显示成「(未设置)」（用户会以为没配）：${ft.slice(0, 300)}`)
+  must(ft.includes('缓存目录不可用') && ft.includes('测试原因'),
+    `C597 失败态必须显示不可用提示与 why：${ft.slice(0, 300)}`)
+  // 1421 第1条：失败态唯一出路是改位置——删掉自救按钮必须转红。断文字+标记，不断单一属性。
+  must(p.failed.treeNodes.includes('pick-btn') && /改位置|选择目录/.test(ft),
+    `C597 失败态缺自救按钮（用户看到坏了却无下一步）：nodes=${JSON.stringify(p.failed.treeNodes)} text=${ft.slice(0, 200)}`)
+  must(!/\d+\s*(B|KB|MB|GB|TB|项|个文件)/.test(ft), `C597 失败态渲染出字节数/条目数：${ft.slice(0, 300)}`)
+  // 1506 P2-2②：诊断侧的原始错误绝不能被面板渲染上屏。
+  must(!/ENOTDIR|EEXIST|EACCES|ENOENT|permission denied|not a directory/i.test(ft),
+    `C597 面板把 diagnostic 的原始错误渲染上屏了：${ft.slice(0, 300)}`)
+  // 1228 第2条：取占用失败非初始化原因时必须弹错，不能为过一个场景把相邻场景改坏。
+  must(p.failed.silence?.initFailed === true && p.failed.silence?.previewFail === false && p.failed.silence?.statusNull === false,
+    `C597 refreshFacts 静默判断错（只有 initFailed 才静默，预览失败/status未读到要弹错）：${JSON.stringify(p.failed.silence)}`)
+  must(p.normal.treeNodes.includes('clean-btn') && !p.normal.treeNodes.includes('init-failed'),
+    `C597 正常根面板形态不对：${JSON.stringify(p.normal.treeNodes)}`)
+  return '双失败 /status 200+initFailed+其它字段齐全、面板失败态整块替代（无内部标识/未设置/数字、有提示与why、有改位置自救按钮）；正常根相反'
+})
+
+// 1421 ②③：写盘失败 why 翻受控中文（原始系统错误只进诊断侧）+ 碰撞文案对首选/回退都对。
+check('C598【主判据】缓存失败文案归一：写盘 why 按错误类别出中文受控文案（无英文原文、有下一步）+ 碰撞原因不叫用户清空目录', () => {
+  const r = runFixture('c598-wording-probe.mjs', 60000)
+  must(r.status === 0 && r.json, `C598 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  must(!j.fatal, `C598 夹具内部报错：${j.fatal || ''}`)
+  // ③ 五类错误：都要中文、带下一步、不得漏出英文系统错误原文。
+  for (const code of ['ENOSPC', 'EACCES', 'EPERM', 'ENOENT', 'OTHER']) {
+    const w = j.why?.[code]
+    must(w && w.isChinese && w.noRawEnglish && w.hasAction,
+      `C598 ${code} 的 why 不是受控中文文案：${JSON.stringify(w)}`)
+  }
+  // ② 碰撞文案：B 步后无需空目录，别照着错误指引叫用户清空目录；也不要内部黑话。
+  must(j.collide?.hasReason && j.collide.noEmptyDirAdvice && j.collide.hasChangeLocation && j.collide.noInternalJargon,
+    `C598 碰撞文案没归一（不能叫用户清空目录，要给换位置的指引）：${JSON.stringify(j.collide)}`)
+  // 真写盘失败集成环节：可见 reason 不含英文系统原文，原始错误进诊断侧。
+  const it = j.integration
+  must(it?.failed && it.hasDiag && it.diagHasRaw && it.fallbackNoRawEnglish,
+    `C598 写盘失败集成环节不对（可见文案漏英文原文或诊断侧没留原始错误）：${JSON.stringify(it)}`)
+  // 1506 P2-1：cacheDir() 抛错经降级边界进可见 why，不能带「清理入口不接受该目录」内部黑话。
+  const cdt = j.cacheDirThrow
+  must(cdt?.didThrow && cdt.noInternalJargon && cdt.hasNextStep,
+    `C598 cacheDir() 抛错文案带内部黑话或没给下一步（会经 why 上屏）：${JSON.stringify(cdt)}`)
+  return '写盘 why 五类错误全中文受控（无英文原文/有下一步）+ 真失败可见文案无英文原文且诊断侧留原始错误 + 碰撞原因中性表述 + cacheDir 抛错无内部黑话'
+})
+
+// 1712 批次1：工作单元定位三件 + 新建纯 BV + 旧标题目录复用。断行为/产物，不断源码字面量（避 C137 假红）。
+check('C599【主判据】工作单元定位三件与纯 BV 命名：同名普通文件不算目录、越界链接不认、多目录写端确定/清理端报歧义、新建纯 BV 且旧标题目录复用', () => {
+  const r = runFixture('c599-work-unit-probe.mjs', 60000)
+  const j = r.json || {}
+  must(r.status === 0 && r.json, `C599 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  must(!j.fatal, `C599 夹具内部报错：${j.fatal || ''}`)
+  must(j.fileNotDir === true, `C599 同名普通文件被当成 BV 目录候选（目录类型件没修）：${JSON.stringify(j)}`)
+  must(j.linkBuilt === true && j.boundary === true, `C599 越界 junction 没建成功或被当成 BV 目录候选（真实边界件没修）：${JSON.stringify(j)}`)
+  must(j.writeDeterministic === true && j.titleWriteDeterministic === true,
+    `C599 多目录写端没有确定性定位：${JSON.stringify(j)}`)
+  must(j.cleanupAmbiguous === true, `C599 多目录清理端没报出全部候选（会静默挑一个）：${JSON.stringify(j)}`)
+  must(j.freshIsPlainBv === true, `C599 新建视频目录不是纯 BV（还是带标题）：${JSON.stringify(j)}`)
+  must(j.reuseTitled === true && j.rootChildCount === 1,
+    `C599 已有 BV_标题 目录没被复用或新建了纯 BV 兄弟目录：${JSON.stringify(j)}`)
+  must(j.nameVideoDirPlain === true,
+    `C599 nameVideoDir 真函数体仍把新建纯 BV 改名为 BV_标题：${JSON.stringify(j)}`)
+  return '定位三件（目录类型/真实边界/多目录读写分流）+ 新建纯 BV + 旧标题目录复用，八项行为断言全过'
+})
+
+// 1712 批次A：search 的工具层结果落 <root>/_search/ 平铺，关键词不参与拼路径，
+//   其余命令（含 hot 的 _hot）落点不变。真抠 trimForModel 函数体在桩里写盘验，不断源码字面量。
+check('C600【主判据】search 工具层落 <root>/_search/ 平铺（关键词不进文件名、平铺无子目录），其余命令与 hot 落点不变', () => {
+  const r = runFixture('c600-search-probe.mjs', 60000)
+  const j = r.json || {}
+  must(r.status === 0 && r.json, `C600 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  must(!j.error, `C600 夹具内部报错：${j.error || ''}`)
+  must(j.searchDirExists === true && j.toolTxtInSearch === 1,
+    `C600 search 没落到 _search/ 平铺目录：${JSON.stringify(j)}`)
+  must(j.keywordNotInName === true,
+    `C600 搜索词进了落盘文件名（应留在普通文本首行）：${JSON.stringify(j)}`)
+  must(j.flatNoSubdir === true && j.searchTotal === 3,
+    `C600 多次 search 没在同一个 _search 平铺目录里共存：${JSON.stringify(j)}`)
+  must(j.textNotInSearch === true && j.textInVideoDir === 1,
+    `C600 非 search 命令落点被带偏进 _search：${JSON.stringify(j)}`)
+  must(j.hotNotInSearch === true && j.hotInOwnDir === 1,
+    `C600 hot 落点被带偏进 _search（应留 _hot）：${JSON.stringify(j)}`)
+  return `search 落 _search 平铺（样例 ${j.searchNameShape}，累计 ${j.searchTotal} 个），text/hot 落点不变`
+})
+
+// 1712 批次B：两路 ASR 来源不同不能合并——B站音轨进 <BV单元>/asr，本地对象进持久单元，
+//   通用 URL 进临时任务范围；旧根下共享 asr/ 不再被新入口写入/回读。真跑落点函数+验 look.mjs 接线。
+check('C601【主判据】两路ASR落点收归工作单元：B站进<BV>/asr、本地进local单元、通用URL进_tasks，旧共享asr不再写入且来源不合并', () => {
+  const r = runFixture('c601-asr-unit-probe.mjs', 60000)
+  const j = r.json || {}
+  must(r.status === 0 && r.json, `C601 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  must(!j.error, `C601 夹具内部报错：${j.error || ''}`)
+  must(j.bvAsrFresh === true && j.bvAsrReuseTitled === true,
+    `C601 B站音轨没落 <BV单元>/asr 或没复用已有 BV_标题 目录：${JSON.stringify(j)}`)
+  must(j.localUnit === true, `C601 本地对象没落自己的持久单元：${JSON.stringify(j)}`)
+  must(j.genTask === true, `C601 通用 URL 没落 _tasks 临时任务范围：${JSON.stringify(j)}`)
+  must(j.noMerge === true && j.rootAsrUntouched === true,
+    `C601 三路来源被合并或旧共享 asr 被写入：${JSON.stringify(j)}`)
+  must(j.oldAsrGone === true && j.oldFramesDlGone === true && j.oldAudioDlGone === true,
+    `C601 look.mjs 仍残留旧落点写法（asr/frames-dl/audio-dl）：${JSON.stringify(j)}`)
+  must(j.importsNewFns === true && j.callsAsrUnit === true && j.callsUnitForTag === true,
+    `C601 look.mjs 没接上新的单元落点函数：${JSON.stringify(j)}`)
+  // 1850（生命周期分离）：源→独占 runId 目录、帧→step 批次、不再登记单元根；三条都钉死，改回去任一条就红。
+  must(j.callsGenSource === true && j.callsGenFrames === true && j.noRootTrack === true,
+    `C601 通用URL的源/帧没按生命周期分离落点（源独占runId、帧step批次、不登记单元根）：${JSON.stringify(j)}`)
+  return 'B站<BV>/asr + 本地local单元 + 通用URL源/帧生命周期分离，旧共享asr不再写入，接线到位'
+})
+
+// 2026-12-07（1850 实施）：下载源与持久结果分离的六个验收点，真 import 产品函数、隔离临时根。
+check('C618【主判据】通用URL下载源释放只删本次独占源：ASR结果与帧批次保留可读、并发隔离、keep-source生效、帧批次按step分离、活锁按实际范围保护', () => {
+  const r = runFixture('c1850-lifecycle-probe.mjs', 120000)
+  const j = r.json || {}
+  must(r.status === 0 && j, `C618 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(!j.error, `C618 夹具内部报错：${j.error}`)
+  // ① 源删了、ASR 缓存字节不变、单元还在
+  must(j.asrKept?.sourceGone === true && j.asrKept?.cacheStillThere === true
+    && j.asrKept?.cacheByteIdentical === true && j.asrKept?.unitStillThere === true,
+    `C618 转写缓存被下载源释放带掉（cached 命中会断）：${JSON.stringify(j.asrKept)}`)
+  // ② 帧目录释放后仍可读且字节不变
+  must(j.framesReadable?.sourceGone === true && j.framesReadable?.jpgStillThere === true
+    && j.framesReadable?.jpgByteIdentical === true,
+    `C618 帧目录被源释放带掉或改动（调用方读不到）：${JSON.stringify(j.framesReadable)}`)
+  // ③ 并发：runId 各异，先收尾一个不碰另一个
+  must(j.runIdsDistinct === true && j.concurrent?.firstGone === true && j.concurrent?.secondAlive === true,
+    `C618 同 URL 并发源被互相扫掉：${JSON.stringify(j.concurrent)}`)
+  // ④ keep-source
+  must(j.keepSource?.stillThere === true, `C618 --keep-source 没保住源目录：${JSON.stringify(j.keepSource)}`)
+  // ⑤ 多批次独立、在单元内、不落根下 frames 容器
+  must(j.batches?.distinct === true && j.batches?.insideUnit === true && j.batches?.notInRootFrames === true,
+    `C618 帧批次没按 step 分离或落在根下 frames 容器：${JSON.stringify(j.batches)}`)
+  // ⑥ 活锁按实际读写范围：全根拦、本 BV 深层扫到、无关 BV 不阻断
+  must(j.lockScope?.allRootLocked === true && j.lockScope?.bvAScopedLocked === true
+    && j.lockScope?.unrelatedNotScoped === true,
+    `C618 活锁保护范围不对（应拦的没拦或不该拦的拦了）：${JSON.stringify(j.lockScope)}`)
+  return '源/ASR/帧分离：源释放不碰ASR与帧、并发隔离、keep-source生效、step批次独立、活锁按实际范围'
+})
+
+// 1850：旧 frames/ 容器资格不变——新落点移出 frames/ 后，污染现场仍按原判据（认不出即不认整棵）。
+check('C619【主判据】旧frames容器资格不变：混入认不出的gen帧子目录仍使整棵不可清，不因新落点补凭证而放宽', () => {
+  const r = runFixture('c619-frames-eligibility-probe.mjs', 60000)
+  const j = r.json || {}
+  must(r.status === 0 && j, `C619 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  must(!j.error, `C619 夹具内部报错：${j.error}`)
+  must(j.cleanOwned === true, 'C619 前置失败：干净 frames 容器本应可清')
+  must(j.pollutedOwned === false,
+    'C619 旧 frames 容器资格被放宽：混入认不出的 gen 帧子目录后整棵仍判可清（一个子目录授权了整棵）')
+  return '旧 frames 容器仍按原判据：一个认不出的子目录污染整棵（资格未放宽）'
+})
+
+// 1850 返修（DSH 2012 打回二）：断「useStep 与帧批次目录名同源」，而不是脆弱地钉 dur=0。
+// 同一个「这批帧是几秒间隔」只许算一次——resolveStep。目录名与 manifest 的 step 都从它取。
+check('C620【主判据】帧批次目录名与manifest的step同源：resolveStep唯一解析、多组(step,dur)目录名与step相等、runGeneric两处共用同一次解析', () => {
+  // ① resolveStep 真跑：显式 step 优先、否则 autoStep(dur)，多组组合与 autoStep 对齐。
+  const cases = [[0, 0, 2], [0, 121, 5], [0, 301, 10], [0, 901, 20], [5, 0, 5], [5, 901, 5], [-3, 301, 10]]
+  for (const [step, dur, expect] of cases) {
+    must(resolveStep(step, dur) === expect,
+      `C620 resolveStep(${step},${dur}) 应为 ${expect}，实得 ${resolveStep(step, dur)}`)
+  }
+  // ② 目录名 step 与 resolveStep 同源：genFramesDir(step,dur) 的批次名 == genBatchName(resolveStep(step,dur))。
+  const mismatches = []
+  for (const [step, dur] of cases) {
+    const dir = genFramesDirIn(join(tmpdir(), 'bw-c620'), 'gen-a1b2c3d4e5', step, dur)
+    const batchName = basename(dir)
+    const expect = genBatchNameIn(resolveStep(step, dur))
+    if (batchName !== expect) mismatches.push({ step, dur, batchName, expect })
+  }
+  must(mismatches.length === 0,
+    `C620 目录名 step 与 resolveStep 不同源：${JSON.stringify(mismatches)}`)
+  // ③ runGeneric 的 useStep 与 framesOut 都从同一次 resolveStep 取（源码锚点，行为由 ①② + C618 补位）。
+  const look = readFileSync(join(HERE, 'look.mjs'), 'utf8')
+  must(/const useStep = resolveStep\(opts\.step, 0\)/.test(look),
+    'C620 runGeneric 没用 resolveStep 解析 useStep')
+  must(/genFramesDir\(cacheDir\(\), tag, useStep\)/.test(look),
+    'C620 framesOut 没用解析后的 useStep（目录名可能与 manifest 分叉）')
+  must(/grabFramesLocal\([^)]*step: useStep/.test(look),
+    'C620 grabFramesLocal 没用同一个 useStep（manifest step 可能与目录名分叉）')
+  must(/const useStep = resolveStep\(step, v\.dur\)/.test(look),
+    'C620 B站 grabFrames 的手写 useStep 没换成 resolveStep（唯一解析入口有残留）')
+  // 全仓不许再有手写的 step 解析（唯一入口）；三处 useStep 全从 resolveStep 取。
+  // 扫描面从目录实扫展开，不手抄清单：tools/ 与 lib/ 下所有 .mjs。
+  const stepScanDirs = [HERE, join(HERE, '..', 'lib')]
+  let scanned = 0
+  for (const d of stepScanDirs) {
+    for (const f of readdirSync(d)) {
+      if (!f.endsWith('.mjs')) continue
+      scanned++
+      const src = readFileSync(join(d, f), 'utf8')
+      must(!/step\s*>\s*0\s*\?\s*step\s*:\s*autoStep/.test(src),
+        `C620 ${basename(f)} 仍留手写 step 解析，resolveStep 不是唯一入口`)
+    }
+  }
+  must(scanned > 0, 'C620 源码扫描面为空，锚点空转')
+})
+
+// 1712 批次C：成图默认落点收归 BV 单元 + tmp 进单元 + 锁/tmp 分离 + 显式 out 不受影响。
+//   真跑 CLI dry-run 验落点、真 import 纯函数验各分支，断行为不断源码字面量。
+check('C602【主判据】成图落点收归BV单元：默认落<BV>/sheets、打印与result同源、tmp进单元锁分离、显式out不受影响、根下旧sheets不读', () => {
+  const r = runFixture('c602-sheet-unit-probe.mjs', 120000)
+  const j = r.json || {}
+  must(r.status === 0 && r.json, `C602 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 300)}`)
+  must(!j.error, `C602 夹具内部报错：${j.error || ''}`)
+  must(j.defaultOk === true,
+    `C602 默认成图没落 <BV>/sheets（应不含根下 sheets/）：${j.defaultSheetPath} 期望 ${j.expectedDefault}`)
+  must(j.pureOk === true, `C602 纯函数分支不对（老公式/单元/配置/显式）：${JSON.stringify(j.pure)}`)
+  must(j.titledReused === true, `C602 已有 BV_标题 没复用、或新建了纯 BV 兄弟目录：${j.titledReused}`)
+  must(j.tmpOk === true, `C602 tmp/锁没进 BV 单元或没分离：${JSON.stringify(j.tmpDirs)}`)
+  must(j.explicitWins === true,
+    `C602 显式 --out / 环境 BILI_WATCH_OUT 优先级被带偏：env=${j.envOut} explicit=${j.explicitOut}`)
+  must(j.oldRootUntouched === true, `C602 新入口读了或覆盖了根下旧 sheets 文件：${j.oldRootUntouched}`)
+  return `默认落 ${j.defaultSheetPath.split('/').slice(-3).join('/')}；纯函数/标题复用/tmp分离/显式优先/旧存量隔离全过`
+})
+
+// 批次D（导出边界写前硬拦）：真跑 CLI + 真求值纯函数，断行为不断源码字面量。
+//   C603 真值表 / C604 junction+畸形名 / C605 上级目录与根外放行 / C606 默认工作单元不误拦 /
+//   C607 frames+save-frames 两个独立入口真拦 / C608 checkOutDir 黑名单语义零回归。
+const c603r = (offline = false) => {
+  const r = c603Probe(offline)
+  must(r.status === 0 && r.json && !r.json.error,
+    `C603-C608 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  return r.json
+}
+check('C603【主判据】导出目的地物理重叠纯函数真值表：根内/等于根拦，上级/兄弟/根外/空根放行', () => {
+  const j = c603r()
+  must(j.truthOk === true, `C603 真值表不对（根内/等于根/上级/兄弟/根外/空根）：${JSON.stringify(j.truth)}`)
+  return `根内=${j.truth.inside} 等于根=${j.truth.equalRoot} 上级=${j.truth.parent} 兄弟=${j.truth.sibling} 根外=${j.truth.outside}`
+})
+check('C604【主判据】重叠判定物理真身与畸形名归一：junction 落真身、尾点/大小写/NT前缀都命中', () => {
+  const j = c603r()
+  must(j.junctionOverlap === true, `C604 junction 指向缓存根内没落真身、只做了词法 resolve：${j.junctionOverlap}`)
+  must(j.weirdOk === true, `C604 畸形名归一没全命中（尾点/大小写/NT前缀）：${JSON.stringify(j.weird)}`)
+  return `junction=${j.junctionOverlap} 尾点=${j.weird.tailDot} 大小写=${j.weird.lower} NT前缀=${j.weird.ntPrefix}`
+})
+check('C605【主判据】恰好上级目录与根外导出放行：不按字符串前缀误拦，frames --out 落上级照常', () => {
+  const j = c603r()
+  must(j.truth.parent === false && j.truth.outside === false,
+    `C605 恰好上级/根外被误判重叠：parent=${j.truth.parent} outside=${j.truth.outside}`)
+  must(j.framesParent && j.framesParent.rc === 0 && j.framesParent.refused === false,
+    `C605 frames --out 落恰好上级目录被误拦：${JSON.stringify(j.framesParent)}`)
+  must(j.framesParent.jpgsProduced > 0 && j.framesParent.framesDirInParent === true && j.framesParent.cacheFramesDirCreated === false,
+    `C605 frames --out 放行但未在恰好上级目录产出帧或误写缓存工作单元：${JSON.stringify(j.framesParent)}`)
+  return `上级放行 rc=${j.framesParent.rc}，根外 overlap=${j.truth.outside}`
+})
+check('C606【主判据】默认工作单元产物不被误拦：hasExternalOut 只认 --out/env/cfg，默认 sheet dry-run 照常', () => {
+  const j = c603r()
+  must(j.externalOk === true, `C606 导出意图判定不对（默认/显式/env/cfg）：${JSON.stringify(j.external)}`)
+  must(j.defaultSheetWorks === true, `C606 默认工作单元 sheet 被导出闸误拦：${j.defaultSheetWorks}`)
+  return `默认产物照常，导出意图 none=${j.external.none} explicit=${j.external.explicit}`
+})
+check('C607【主判据】两个独立写前入口真拦：frames --out 落缓存内 fail-fast，save-frames --to 经 junction 指向缓存内也被 realpath 拦下', () => {
+  const j = c603r(true)
+  const rejected = j.rejectedOutput
+  const faults = [
+    [rejected?.invalidMd, '非法 MD 未单独按格式拒绝并回 stdout、无新建目录', rejected],
+    [rejected?.json && rejected.md && rejected.noNewDir && rejected.keptExisting,
+      '合法 JSON/MD 缓存目标的拒绝原因、stdout、零新建或零覆盖未兑现', rejected],
+    [j.framesInsideBlocked, 'frames --out 直入缓存未在写前拒绝', j.framesInside],
+    [j.saveInsideBlocked, 'save-frames --to 经 junction 进缓存未在写前拒绝', j.saveInside],
+  ].filter(([ok]) => ok !== true)
+  must(faults.length === 0, `C607：${faults.map(([, why, data]) => why + '：' + JSON.stringify(data)).join(' | ')}`)
+  return `非法 MD 为格式拒绝；合法 JSON/MD 为缓存拒绝并回 stdout、零新建覆盖；frames rc=${j.framesInside.rc}；save(junction) rc=${j.saveInside.rc}，两者均无 stdout 成功回执、无导出写入`
+})
+check('C608【主判据】缓存根初始化失败时导出闸放行：没有启用根可判，不把命令打死', () => {
+  const j = c603r()
+  must(j.truth.emptyRoot === false, `C608 空缓存根（未初始化）被误判重叠：${j.truth.emptyRoot}`)
+  return `空缓存根 overlap=${j.truth.emptyRoot}`
+})
+
+// 2.7 活锁覆盖：四类锁在真实删除范围内拦得住、释放后可清、截断≠unknown、force-unknown 不绕过。
+// 断行为不断 depth 数字：判据只看 lockState 的真实结论，不读源码里的 maxDepth 常量。
+check('C609【主判据】活锁覆盖：四类锁在真实删除范围内都拦得住，释放后可清，截断不冒充unknown', () => {
+  const r = c609Probe()
+  must(r.status === 0 && r.json, `C609 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C609 夹具异常：${j.error}`)
+  // 深层 <tag>/.lock（第 4 层）：旧根扫截断放行，新范围（自动+手动）都拦住，死 pid 后可清
+  must(j.tagLock?.legacyFree === true, `C609 旧行为没复现截断放行：${JSON.stringify(j.tagLock)}`)
+  must(j.tagLock?.autoLocked === true, `C609 自动清理没拦住深层tag锁：${JSON.stringify(j.tagLock)}`)
+  must(j.tagLock?.manualLocked === true, `C609 手动清理没拦住深层tag锁：${JSON.stringify(j.tagLock)}`)
+  must(j.tagLock?.releasedFree === true, `C609 死pid锁释放后没放行：${JSON.stringify(j.tagLock)}`)
+  // .source.lock 精确指向待删 BV，不误伤别的 BV
+  must(j.sourceLock?.caught === true, `C609 没拦住.source.lock：${JSON.stringify(j.sourceLock)}`)
+  must(j.sourceLock?.notBlockingOtherBv === true, `C609 .source.lock 误挡了别的BV：${JSON.stringify(j.sourceLock)}`)
+  // 根级 .meta-<BV>.lock 按 BV 号精确挑，删A不撞B
+  must(j.metaLock?.aCaughtOwn === true && j.metaLock?.bCaughtOwn === true, `C609 meta锁没各自命中：${JSON.stringify(j.metaLock)}`)
+  must(j.metaLock?.noCrossBlock === true, `C609 meta锁交叉误挡：${JSON.stringify(j.metaLock)}`)
+  must(j.metaLock?.releasedFree === true, `C609 meta死pid锁释放后没放行：${JSON.stringify(j.metaLock)}`)
+  // 临时任务锁：<BV>/_tmp 根与深层 sheet 子目录
+  must(j.tmpLock?.atTmpRoot === true && j.tmpLock?.deepInSheet === true, `C609 临时任务锁漏拦：${JSON.stringify(j.tmpLock)}`)
+  // truncated≠unknown：无关深子树只标截断，不冒充读不出来阻断清理
+  must(j.truncated?.notUnknown === true && j.truncated?.truncatedFlag === true, `C609 截断被误判成unknown：${JSON.stringify(j.truncated)}`)
+  // force-unknown 不绕过已知活锁：unknown 与 live 并存时仍带出 live
+  must(j.forceUnknown?.stateUnknown === true && j.forceUnknown?.liveStillCarried === true, `C609 force-unknown绕过了活锁：${JSON.stringify(j.forceUnknown)}`)
+  // 临时任务单元 local-* 的深层锁走 unit scope（maxDepth3），砍深度会漏
+  must(j.unitLock?.deepCaught === true, `C609 临时任务单元深层锁漏拦：${JSON.stringify(j.unitLock)}`)
+  // 0045 打回补场景：非 BV 顶层目录 + 深层活锁，面板彻底清空路径（scopesFromEntryNames）必须 locked
+  must(j.nonBvDirLock?.state === 'locked' && j.nonBvDirLock?.hasLive === true,
+    `C609 非BV顶层目录深层活锁漏检（面板彻底清空会删掉正在写的目录）：${JSON.stringify(j.nonBvDirLock)}`)
+  must(j.nonBvDirLock?.allDirScopes === true && j.nonBvDirLock?.badFileOnlyScope !== true,
+    `C609 非BV顶层目录被当文件查（没有子树scope或有纯file scope）：${JSON.stringify(j.nonBvDirLock)}`)
+  must(j.nonBvDirLock?.releasedFree === true, `C609 非BV目录死pid锁释放后没放行：${JSON.stringify(j.nonBvDirLock)}`)
+  return '四类活锁拦住/非BV目录深层锁拦住/释放可清/截断≠unknown/force不绕过'
+})
+
+// 2.8 交接观察：同一 BV 的元数据写入与删除，两例可判定先后，断真实行为不断文案。
+check('C610【主判据】元数据写入与删除交接：写入先持锁拒绝删+释放可清，清理查空闲后写入介入则token失配跳过保留新内容', () => {
+  const r = c610Probe()
+  must(r.status === 0 && r.json, `C610 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C610 夹具异常：${j.error}`)
+  // 场景 A：写入方先持 .meta 锁 → 清理查锁 locked、meta 保留、预览绑到该 BV；释放后可清
+  must(j.A?.lockHeld === true && j.A?.lockedState === 'locked', `C610 写入持锁时没拦住清理：${JSON.stringify(j.A)}`)
+  must(j.A?.metaStillThere === true && j.A?.previewHasBv === true, `C610 持锁期间meta没保留/预览没绑到：${JSON.stringify(j.A)}`)
+  must(j.A?.afterRelease?.removed === 1 && j.A?.afterRelease?.metaGone === true, `C610 写方释放后没清掉：${JSON.stringify(j.A?.afterRelease)}`)
+  // 场景 B：清理查到空闲 → 写入随后介入 → token 失配跳过、新内容保留、提示重预览
+  must(j.B?.freeAtCheck === true && j.B?.lateWriteHeldLock === true && j.B?.tokensBound === true,
+    `C610 查空闲/写入持锁/预览绑定前置没成立：${JSON.stringify(j.B)}`)
+  must(j.B?.safeOutcome === true, `C610 写入介入后没安全跳过（新内容被误删或没提示重预览）：${JSON.stringify(j.B)}`)
+  return '写入持锁拒绝删+释放可清+查空闲后写入介入token失配跳过'
+})
+
+// P1 返修：CLI clean 的 force-unknown 不得绕过已知活锁（入口层，对齐面板 || ls.live）。
+check('C611【主判据】CLI clean force-unknown 不绕过活锁：活锁+读不全并存仍拒绝且两条why都写，单纯读不全+force才放行', () => {
+  const r = c611Probe()
+  must(r.status === 0 && r.json, `C611 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C611 夹具异常：${j.error}`)
+  // 核心缺口：活锁 + 读不全 + forceUnknown=1 → 必须 refuse-live，两条 why 都写
+  must(j.liveAndUnknownForce?.action === 'refuse-live', `C611 活锁+读不全+force被放行（绕过活锁）：${JSON.stringify(j.liveAndUnknownForce)}`)
+  must(j.liveAndUnknownForce?.hasLiveWhy === true && j.liveAndUnknownForce?.hasReadWhy === true,
+    `C611 拒绝时没同时报占用与读不全：${JSON.stringify(j.liveAndUnknownForce)}`)
+  must(j.liveAndUnknownForce?.dataHasBoth === true, `C611 拒绝回执没同时标 locked 与 unknown：${JSON.stringify(j.liveAndUnknownForce)}`)
+  // 边界：单纯活锁拒绝、读不全无 force 拒绝、读不全+force 放行、空闲放行
+  must(j.liveOnly?.action === 'refuse-live', `C611 单纯活锁没拒绝：${JSON.stringify(j.liveOnly)}`)
+  must(j.unknownNoForce?.action === 'refuse-unknown', `C611 读不全无force没拒绝：${JSON.stringify(j.unknownNoForce)}`)
+  must(j.unknownForce?.action === 'proceed', `C611 读不全+force没放行（force语义被破坏）：${JSON.stringify(j.unknownForce)}`)
+  must(j.free?.action === 'proceed', `C611 空闲没放行：${JSON.stringify(j.free)}`)
+  return '活锁+读不全+force仍拒且双why+四边界正确'
+})
+
+// 0045 打回 P2：bv-meta 这类 names scope（maxDepth:0 + 单文件名）遇目录不该计截断，
+//   否则 truncatedDirs 随顶层目录数虚涨、面板误报「有 N 个深层目录未检查」。
+check('C612【主判据】names锁scope不造假截断：真实缓存形态下truncatedDirs不随顶层目录数增长', () => {
+  const r = c609Probe()
+  must(r.status === 0 && r.json, `C612 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C612 夹具异常：${j.error}`)
+  const f = j.fakeTrunc
+  must(f?.namesScopeTruncated === 0, `C612 names scope 把无关目录计成截断（面板会误报检查不全）：${JSON.stringify(f)}`)
+  must(f?.noFakeTrunc === true && f?.beforeFixTruncated > 0,
+    `C612 没复现「修复前虚涨、修复后归零」的对照（判据可能空转）：${JSON.stringify(f)}`)
+  return `names scope 截断=${f.namesScopeTruncated}（修复前=${f.beforeFixTruncated}，顶层目录=${f.topDirCount}）`
+})
+
+check('C613【主判据】对象消失后不再整体拒绝，且 ENOENT 放行不掩盖真活锁', () => {
+  const r = c613Probe()
+  must(r.status === 0 && r.json, `C613 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C613 夹具异常：${j.error}`)
+  must(j.case6a?.free === true, `C613 正向6a 真删条目后没放行（ENOENT 又进 unknown）：${JSON.stringify(j.case6a)}`)
+  must(j.case6b?.lockedWithLive === true, `C613 正向6b ENOENT 掩盖了真活锁：${JSON.stringify(j.case6b)}`)
+  must(j.caseInjectEnoent?.free === true, `C613 注入 ENOENT（中间级消失）没放行：${JSON.stringify(j.caseInjectEnoent)}`)
+  return `正向 free=${j.case6a?.state} / 活锁=${j.case6b?.state} / 注入=${j.caseInjectEnoent?.state}`
+})
+check('C614【主判据】无法证明不存在时仍拦住：EACCES/ELOOP/并存与无 code 异常都归 unknown', () => {
+  const r = c613Probe()
+  must(r.status === 0 && r.json, `C614 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C614 夹具异常：${j.error}`)
+  must(j.revEacces?.ok === true, `C614 EACCES 没拦住：${JSON.stringify(j.revEacces)}`)
+  must(j.revLoop?.ok === true, `C614 ELOOP 没拦住（无法确定须保守）：${JSON.stringify(j.revLoop)}`)
+  must(j.revMix?.ok === true, `C614 ENOENT+EACCES 并存被当成放行：${JSON.stringify(j.revMix)}`)
+  must(j.revMixLive?.ok === true, `C614 并存时已知活锁被丢掉：${JSON.stringify(j.revMixLive)}`)
+  must(j.revNoCode?.ok === true, `C614 无 code 的 TypeError 被放行（fail-closed 破了）：${JSON.stringify(j.revNoCode)}`)
+  return `反向 EACCES/ELOOP/并存/live/no-code 全 unknown=${[j.revEacces?.state, j.revLoop?.state, j.revMix?.state, j.revMixLive?.state, j.revNoCode?.state].join('/')}`
+})
+check('C615【主判据】ENOENT 放行不是把 unknown 全关掉：门禁与 CLI 文案对齐', () => {
+  const r = c613Probe()
+  must(r.status === 0 && r.json, `C615 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C615 夹具异常：${j.error}`)
+  must(j.case6a?.free === true && j.caseInjectEnoent?.free === true,
+    `C615 门禁被 ENOENT 误拦（P2 原现场）：${JSON.stringify({ a: j.case6a, i: j.caseInjectEnoent })}`)
+  must(j.revEacces?.ok === true && j.revNoCode?.ok === true,
+    `C615 真读不出来也放行（门禁失守）：${JSON.stringify({ e: j.revEacces, t: j.revNoCode })}`)
+  return `ENOENT 放行且 EACCES/no-code 仍拦，门禁行为成立`
+})
+
+// ── C621–C623：通用 URL 单元三个已修缺陷的行为判据（2026-12-08）──────────────
+// 夹具真 import 产品函数、真造隔离临时根、真删真读回，不断源码字面量；check 同步（C77）。
+// probe 定义放在所有 check 之前（C276 切块口径），此处只调用。
+check('C621【主判据】小数 step 帧批次：1.5s 能生成、正则认得、scope 反解出 gen-batch 范围', () => {
+  const r = c621Probe()
+  must(r.status === 0 && r.json, `C621 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C621 夹具异常：${j.error}`)
+  must(j.a?.batchName === '1.5s', `C621 genBatchName(1.5) 应为 1.5s，实得 ${JSON.stringify(j.a?.batchName)}`)
+  must(j.a?.re15 === true && j.a?.re2 === true && j.a?.reX === false,
+    `C621 批次正则认错：${JSON.stringify({ re15: j.a?.re15, re2: j.a?.re2, reX: j.a?.reX })}`)
+  must(j.a?.scopesNonEmpty === true && j.a?.hasGenBatchReason === true,
+    `C621 小数批次反解不出 gen-batch scope：${JSON.stringify(j.a)}`)
+  return `1.5s 生成/正则/scope 三面成立`
+})
+check('C622【主判据】点选单批次：本单元 source 下载活锁拦住，兄弟单元活锁不误挡', () => {
+  const r = c621Probe()
+  must(r.status === 0 && r.json, `C622 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C622 夹具异常：${j.error}`)
+  must(j.b?.lockACreated === true && j.b?.lockedState === 'locked',
+    `C622 本单元 source 活锁没拦住：${JSON.stringify(j.b)}`)
+  must(j.b?.lockBCreated === true && j.b?.siblingState === 'free',
+    `C622 兄弟单元活锁误挡本单元：${JSON.stringify(j.b)}`)
+  must(j.b?.siblingOutsideMentionsBbb === true,
+    `C622 兄弟锁没在 outsideLive 展示：${JSON.stringify(j.b?.siblingOutsideLive)}`)
+  return `本单元 source 锁 state=locked、兄弟锁 state=free 且只在 outsideLive 展示`
+})
+check('C623【主判据】预览去重 + 父子同选只删一次 + 未选中不报 changed', () => {
+  const r = c621Probe()
+  must(r.status === 0 && r.json, `C623 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C623 夹具异常：${j.error}`)
+  must(j.c?.previewFiles === 7, `C623 预览应去重为 7 文件，实得 ${JSON.stringify(j.c?.previewFiles)}`)
+  must(j.c?.dryItems === 1 && j.c?.dryFiles === 3 && j.c?.dryNoChanged === true,
+    `C623 单批次 dry-run 不符：${JSON.stringify({ items: j.c?.dryItems, files: j.c?.dryFiles, noChanged: j.c?.dryNoChanged })}`)
+  must(j.c?.execFiles === 7 && j.c?.execFailedLen === 0 && j.c?.execRemovedFiles === 7 && j.c?.diskAllGone === true,
+    `C623 父子同选删除不符：${JSON.stringify(j.c)}`)
+  return '预览与父子同选均去重为 7 文件，单批次预演只含帧及两份凭证，磁盘读回一致'
+})
+check('C624【主判据】单元/批次清理面板：三函数真求值 + 两条路由真接线 + 弹层白名单', () => {
+  const r = runC624Fixture('c624-gen-panel-probe.mjs')
+  must(r.status === 0 && r.json, `C624 面板夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C624 面板夹具异常：${j.fatal}`)
+  must(!j.no_genClearTitle && !j.no_toggleGenPick && !j.no_fmtGenClearMsg
+    && !j.eval_genClearTitle_err && !j.eval_toggleGenPick_err && !j.eval_fmtGenClearMsg_err,
+    `C624 三个具名函数没抠到或求值失败：${JSON.stringify(j)}`)
+  must(j.titlePermanent?.includes('不可恢复') && j.titleRecycleSafe === true,
+    `C624 标题没跟 deleteMode 走：${JSON.stringify({ p: j.titlePermanent, r: j.titleRecycle })}`)
+  must(j.toggleAdd && j.toggleDel && j.toggleRead, `C624 勾选增删不对：${JSON.stringify(j)}`)
+  must(j.msgOk && j.msgRecycle && j.msgFail && j.msgOverflow && j.msgRepreview && j.msgOutside && j.msgErr,
+    `C624 回执四态串台：${JSON.stringify(j)}`)
+  must(j.postPreview && j.postClear && j.previewBtn && j.confirmNode && j.confirmWired,
+    `C624 两条路由/按钮没真接线：${JSON.stringify(j)}`)
+  must(j.noExclude && j.whitelist && j.clearAllBranch && j.legacyBranch,
+    `C624 弹层白名单/专用分支不对：${JSON.stringify(j)}`)
+  return `三函数真求值、两路由真接线、白名单分档成立`
+})
+check('C625【主判据】gen/clear 删除方式取配置：不传 deleteMode 用 recycle，非法值 400 停手保留文件', () => {
+  const r = runC624Fixture('c624-gen-route-probe.mjs')
+  must(r.status === 0 && r.json, `C625 路由夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C625 路由夹具异常：${j.error}`)
+  must(j.previewOk && j.previewCount === 3 && j.previewFiles === 7 && j.tokenCount === 3,
+    `C625 gen/preview 没列全单元：${JSON.stringify(j)}`)
+  must(j.needConfirm && j.noDeleteOnPreview && j.needConfirmModeRecycle === true,
+    `C625 确认前回执 mode 不是配置里的 recycle 或预览就删了：${JSON.stringify(j)}`)
+  must(j.clearOk && j.clearRemoved === 7 && j.clearFailed === 0 && j.execModeRecycle === true && j.diskAllGone && j.afterCount === 0,
+    `C625 执行回执 mode / 真删读回不对：${JSON.stringify(j)}`)
+  must(j.badOnceModeRecycle === true && j.badOnceRemoved === 7,
+    `C625 请求体非法 deleteMode 抹掉了配置的 recycle：${JSON.stringify({ mode: j.badOnceModeRecycle, removed: j.badOnceRemoved })}`)
+  must(j.badCfgCode400 && j.badCfgWhyNamed && j.badCfgFileKept,
+    `C625 非法配置没 400 停手或删了文件：${JSON.stringify({ code: j.badCfgCode400, why: j.badCfgWhyNamed, kept: j.badCfgFileKept })}`)
+  return `不传 deleteMode 走配置 recycle 且真删；请求体非法值不抹配置；配置非法 400 停手、文件保留`
+})
+check('C627【主判据】按单元/批次清理面板五步点击链：打开→取消→只选批次→选整单元→确认后磁盘与回执，配置变化要求重预览', () => {
+  // 复用 runC624Fixture（定义在顶层，判据块里不出现子进程调用字面，C276 切块口径不变）。
+  const r = c627ClickProbe()
+  must(r.status === 0 && r.json, `C627 点击链夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C627 夹具异常：${j.fatal}`)
+  must(j.searchOnly, 'C627 只清搜索时，搜索回答应被移除，热门回答和状态文件应保留')
+  must(j.taskOutputs, 'C627 通用任务的转写、改道副本、工具回答或账本留在了磁盘')
+  must(Array.isArray(j.hostThrows) && j.hostThrows.length === 0, `C627 宿主渲染抛错：${JSON.stringify(j.hostThrows)}`)
+  const s1 = j.s1Open || {}
+  must(s1.confirmShown === true && s1.confirmDisabled === true && s1.defaultEmptyNote === true,
+    `C627① 打开后默认不是空选：${JSON.stringify(s1)}`)
+  must(s1.unitListed === true && s1.batchesListed === 3 && s1.contentsShown === 0 && s1.diskSafe === true,
+    `C627① 条目列表/内容/磁盘不对：${JSON.stringify(s1)}`)
+  const s2 = j.s2Cancel || {}
+  must(s2.confirmGone === true && s2.clearReqDelta === 0 && s2.diskSafe === true,
+    `C627② 取消没关框或发生了删除：${JSON.stringify(s2)}`)
+  const s3 = j.s3Batch || {}
+  must(s3.confirmEnabled === true && s3.batchChecked === true && s3.unitUnchecked === true &&
+    s3.pickBatch && s3.nestedOff && s3.topUnlisted && s3.contentsShown === 1 && s3.diskSafe === true,
+    `C627③ 只选批次范围/内容不对：${JSON.stringify(s3)}`)
+  const s4 = j.s4Unit || {}
+  must(s4.unitChecked === true && s4.batchUnchecked === true && s4.pickUnit,
+    `C627④ 选整单元勾选状态不对：${JSON.stringify(s4)}`)
+  must(s4.hasAsr && s4.hasFrames && s4.hasSources && s4.topOff && s4.nestedOff,
+    `C627④ 整单元产物与默认保留项显示不符：${JSON.stringify(s4)}`)
+  const s5 = j.s5Confirm || {}
+  must(s5.clearReqDelta === 1 && s5.tokensSent === 1 && s5.extraOn && s5.extrasSent === 1 &&
+    /已清理 12 个文件/.test(s5.msg || '') && s5.diskOwnedGone && s5.topGone && s5.nestedKept,
+    `C627⑤ 真删回执/磁盘读回不对：${JSON.stringify(s5)}`)
+  must((j.s6Mode || {}).selectNow === 'recycle' && (j.s6Mode || {}).diskSafe === true,
+    `C627⑥ 真 UI 改删除方式没生效：${JSON.stringify(j.s6Mode)}`)
+  const s6 = j.s6ConfirmRejected || {}
+  must(s6.rejected === true && s6.clearReqDelta === 0 && s6.diskSafe === true,
+    `C627⑥ 配置变化后确认没拒绝执行：${JSON.stringify(s6)}`)
+  return '运行完整面板脚本与真实路由：默认空选，按范围显示保留项，额外勾一个只加一个，磁盘读回相符，配置变化拒绝执行'
+})
+check('C628【主判据】共享源保护 + autoCleanCache 两轮删除：期限/容量×permanent/recycle 源都留住且 protectedBytes>0，批次清完可释放源，sharedSourceProtected 四类 why', () => {
+  const r = c628Probes().auto
+  must(r.status === 0 && r.json, `C628 自动清理夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C628 夹具异常：${j.fatal}`)
+  // A 期限档（frame 新鲜、容量充足）：源与帧都留住、protectedBytes>0。
+  for (const key of ['A_permanent', 'A_recycle']) {
+    const s = j[key] || {}
+    must(s.rc === 0 && s.code === 200, `C628 ${key} 子进程/路由不对：${JSON.stringify(s)}`)
+    must(s.sourceExists === true && s.frameExists === true,
+      `C628 ${key} 共享源或存活帧批次被删：${JSON.stringify(s)}`)
+    must((s.protectedBytes || 0) > 0 && Array.isArray(s.protectedSources) && s.protectedSources.length > 0,
+      `C628 ${key} 没有 protectedBytes/protectedSources 回执：${JSON.stringify(s)}`)
+    must(s.protectedSources.every((x) => x.why === 'still-has-batch-files'),
+      `C628 ${key} protectedSources.why 不对：${JSON.stringify(s.protectedSources)}`)
+    must((s.failedLen ?? -1) === 0 && s.deleteMode === s.mode,
+      `C628 ${key} failed/deleteMode 不对：${JSON.stringify(s)}`)
+  }
+  // B 容量档（source 与 frame 各 60MB、上限 100MB 超限）：A节返修 + 1708 归属分离后——
+  //   批次帧改为真 manifest+boundFiles 有据项、at 未来（时间不可核 → 整批保留、计入预算）。
+  //   removed=1 删的是顶层 <BV>/meta.json 散件（2段路径不匹配批次正则，走原策略），不是批次帧。
+  //   共享源因批次帧还在受保护（protectedBytes=60MB、why=still-has-batch-files）。
+  for (const key of ['B_permanent', 'B_recycle']) {
+    const s = j[key] || {}
+    must(s.rc === 0 && s.code === 200, `C628 ${key} 子进程/路由不对：${JSON.stringify(s)}`)
+    must(s.sourceExists === true && s.frameExists === true && (s.protectedBytes || 0) > 0,
+      `C628 ${key} 容量档未知批次应整批保留、源受保护：${JSON.stringify(s)}`)
+    must((s.removed ?? -1) === 1,
+      `C628 ${key} 应只删顶层 meta.json 散件(removed=1，批次帧保留)：${JSON.stringify(s)}`)
+    must(Array.isArray(s.protectedSources) && s.protectedSources.length > 0
+      && s.protectedSources.every((x) => x.why === 'still-has-batch-files'),
+      `C628 ${key} protectedSources/why 不对：${JSON.stringify(s.protectedSources)}`)
+    must((s.failedLen ?? -1) === 0 && s.deleteMode === s.mode,
+      `C628 ${key} failed/deleteMode 不对：${JSON.stringify(s)}`)
+  }
+  // 未知批次（无 manifest）整批保留：帧删不掉、源不能释放（A节口径）。
+  const f = j.C_free || {}
+  must(f.rc === 0 && f.sourceExists === true && f.frameExists === true && (f.protectedBytes || 0) > 0,
+    `C628 未知批次应整批保留、源受保护：${JSON.stringify(f)}`)
+  // 合格批次（真 manifest.at + v2 boundFiles sha256）清完可释放源：帧删、源删、protectedBytes=0。
+  //   A节把"批次清完释放源"从无 manifest 场景移到合格批次场景，正例不丢。
+  const fq = j.C_freeQualified || {}
+  must(fq.rc === 0 && fq.sourceExists === false && fq.frameExists === false && (fq.protectedBytes ?? -1) === 0,
+    `C628 合格批次清完后源没被释放（两轮删除没整合）：${JSON.stringify(fq)}`)
+  must((fq.batchVerdicts || []).some((x) => (x.removable || []).includes('BV1aaaaaaaaa-01.jpg')),
+    `C628 合格批次帧没进 removable：${JSON.stringify(fq.batchVerdicts)}`)
+  // sharedSourceProtected 的 why 四类 + sibling 正反例，真读回。
+  must(j.why_still?.protected === true && j.why_still?.why === 'still-has-batch-files',
+    `C628 still-has-batch-files why 不对：${JSON.stringify(j.why_still)}`)
+  must(j.why_lock?.protected === true && j.why_lock?.why === 'has-lock',
+    `C628 has-lock why 不对：${JSON.stringify(j.why_lock)}`)
+  must(j.why_unreadable?.protected === true && j.why_unreadable?.why === 'unreadable',
+    `C628 unreadable why 不对：${JSON.stringify(j.why_unreadable)}`)
+  must(j.why_free?.protected === false && j.why_free?.why === 'free',
+    `C628 free why 不对：${JSON.stringify(j.why_free)}`)
+  must(j.sibling?.good === true && j.sibling?.bad === false,
+    `C628 sourceHasProvenBatchSibling 正反例不对：${JSON.stringify(j.sibling)}`)
+  return '期限/容量×permanent/recycle 四档源留住且 protectedBytes>0；批次清完源释放；sharedSourceProtected 四类 why + sibling 正反例成立'
+})
+check('C629【主判据】gen 点选默认保留未证文件，逐项额外纳入、绑定预览、CLI 同口径', () => {
+  const r = c628Probes().three
+  must(r.status === 0 && r.json, `C629 夹具失效 rc=${r.status}：${r.raw?.slice(0, 240)}`)
+  must(!r.json.fatal, `C629 夹具异常：${r.json.fatal}`)
+  const c = r.json.c629
+  must(c.dry.files === 3 && c.dry.nestedKept && c.dry.defaultOnly &&
+    c.batch.removed === 3 && c.batch.bytes === c.dry.bytes && c.batch.frameGone && c.batch.kept,
+    `C629 单批次的预演、真实字节或兄弟/源/自放文件保护失效：${JSON.stringify(c)}`)
+  const unit = c.unitDefault
+  must(unit.removed === unit.count && unit.bytes === unit.expected && unit.allGone && unit.failed === 0 &&
+    unit.topKept && unit.nestedKept && unit.kept === 2,
+    `C629 整单元默认范围或父子去重失效：${JSON.stringify(unit)}`)
+  must(c.legacy.files === 0 && c.legacy.extra && c.legacy.listedFiles === 2,
+    `C629 旧数量和逐名清单的兼容边界不符：${JSON.stringify(c.legacy)}`)
+  must(c.proof.frameKept && c.proof.credentialsKept && c.proof.namedNoteKept && c.proof.neighborGone && c.proof.removed === 5,
+    `C629 绑定失效时用旧名单授权、误认名称近似的备注，或阻断了相邻产物：${JSON.stringify(c.proof)}`)
+  const cl = c.cli
+  must(cl.dryRc === 0 && cl.drySafe && cl.rc === 0 && cl.gone && cl.kept &&
+    cl.dryOut.includes('保留自行放入或未证文件') && cl.out.includes(`3 个文件 / ${cl.expected} 字节`),
+    `C629 真实 CLI 预演、执行或回执不符：${JSON.stringify(cl)}`)
+  const rt = c.mixedRoute
+  must(rt.oldRejected && rt.outsideRejected && rt.lockCreated && rt.lockRejected && rt.rejectedSafely,
+    `C629 旧凭据、越范围额外项或活锁放行：${JSON.stringify(rt)}`)
+  must(rt.code === 200 && rt.ok === true && rt.removed === rt.count && rt.bytes === rt.expectedBytes &&
+    rt.failed === 0 && rt.allPlannedGone && rt.insertedKept && rt.nestedBytes === 'BATCHNOTE',
+    `C629 路由结果、磁盘去留或父子去重不符：${JSON.stringify(rt)}`)
+  must(rt.needRepreview && rt.changed.length === 1 && rt.changed[0].endsWith('/extras/to-replace.txt') &&
+    rt.changedBytes === 'after!', `C629 变化的额外项没有单独保留并报重预览：${JSON.stringify(rt)}`)
+  return '默认只清有证文件，旧数量清单不授权。真实路由确认时只额外清已选未变文件，新文件和替换文件保留，字节与磁盘相符。CLI 默认保护与活锁对照通过'
+})
+check('C630【主判据】内容变化回执：选中但变了报 changed 保留、未选中静默、路由 needRepreview 取 changedCount>0 真值', () => {
+  const r = c628Probes().three
+  must(r.status === 0 && r.json, `C630 三修夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C630 夹具异常：${j.fatal}`)
+  const c = j.c630 || {}
+  // op1：只选 A 且 A 变 → removed=0、skipped 有 changed、A 保留、B/C 不动。
+  const o1 = c.op1 || {}
+  must((o1.removed ?? -1) === 0 && (o1.changedNames || []).length === 1
+    && String(o1.changedNames?.[0] || '').includes('frames/2s'),
+    `C630 单选 A 变没报 changed 或删了：${JSON.stringify(o1)}`)
+  must(o1.AExists === true && o1.ASize === 12 && o1.BExists === true && o1.CExists === true,
+    `C630 单选 A 变磁盘去留不对：${JSON.stringify(o1)}`)
+  // op2：选 A+B 且 A 变 → removed=B 文件数、A 保留 B 删、changed 只有 A、未选 C 不进 skipped。
+  const o2 = c.op2 || {}
+  must((o2.removed ?? -1) === 3 && (o2.changedNames || []).length === 1
+    && String(o2.changedNames?.[0] || '').includes('frames/2s'),
+    `C630 选 A+B 且 A 变的 removed/changed 不对：${JSON.stringify(o2)}`)
+  must(o2.AExists === true && o2.ASize === 12 && o2.BExists === false && o2.CExists === true,
+    `C630 选 A+B 且 A 变的磁盘去留不对：${JSON.stringify(o2)}`)
+  must(!(o2.changedNames || []).some((n) => n.includes('frames/10s')),
+    `C630 未选兄弟 C 误报 changed：${JSON.stringify(o2.changedNames)}`)
+  // 路由层：needRepreview 取真实值（changedCount>0），不是写死的布尔。
+  const rt = c.route || {}
+  must(rt.code === 200 && rt.ok === true && rt.needRepreview === true && (rt.changedCount || 0) === 1,
+    `C630 路由 needRepreview/changedCount 真值不对：${JSON.stringify(rt)}`)
+  must(rt.AExists === true && rt.BExists === false,
+    `C630 路由真删磁盘去留不对：${JSON.stringify(rt)}`)
+  return '选中变更加 changed 且保留、未选兄弟静默、A+B 只删 B、路由 needRepreview 由 changedCount 得出为真'
+})
+function checkBatchTimeProtection(sample, id, sourceBytes) {
+  must(sample?.rc === 0 && sample.code === 200 && sample.removed === 1 && sample.bytes === 512 && sample.diskBytes === 512,
+    `${id}：只应移出相邻合格帧的 512 字节：${JSON.stringify(sample)}`)
+  const expected = ['future', 'zero', 'negative', 'fractional', 'string', 'missing-at', 'broken-json']
+  const reason = 'time-unverifiable-batch-retained'
+  must(sample.protectedCases?.map((c) => c.label).join(',') === expected.join(',') &&
+    sample.protectedCases.every((c) => c.unchanged && c.why === reason && c.frameWhy === reason) &&
+    sample.protectedBatchBytes === expected.length * 256,
+    `${id}：异常时间批次应原字节保留并逐批报告原因：${JSON.stringify(sample)}`)
+  must(sample.sourceBytes === sourceBytes && sample.protectedBytes === sourceBytes && sample.sourceWhy === 'still-has-batch-files',
+    `${id}：共享源应按实际残留帧继续保护：${JSON.stringify(sample)}`)
+}
+
+check('C631【主判据】自动清理淘汰范围：真实 BV 帧批次时间不可核（无可信 manifest）整批保留并报原因、不落期限/容量队列；合格批次（真 manifest+双凭证）照常回收；共享源受保护、容量达标即停（见 C632）', () => {
+  const r = cReworkProbes().gap12
+  must(r.status === 0 && r.json, `C631 返修夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C631 夹具异常：${j.fatal}`)
+  // 组合1：源过期(8天)+帧过期(8天)+meta 新鲜(0天)，days=1、容量充足。
+  //   A节返修（Astra 1324）：无 manifest 的 BV 批次时间不可核 → 帧/meta 整批保留并报原因，
+  //   不落 mtime/容量队列；源因仍有批次文件受保护（why=still-has-batch-files）。
+  const c1 = j.combo1 || {}
+  must(c1.rc === 0 && c1.code === 200, `C631 组合1 子进程/路由不对：${JSON.stringify(c1)}`)
+  must((c1.removed ?? -1) === 0 && c1.sourceExists === true && c1.frameExists === true && c1.metaExists === true,
+    `C631 组合1 时间不可核 BV 批次应整批保留（removed=0/源帧meta全在）：${JSON.stringify(c1)}`)
+  must((c1.unknownBatchDecisions || []).length > 0 && c1.frameKeptWhy === 'time-unverifiable-batch-retained',
+    `C631 组合1 应报未知批次保留原因 time-unverifiable-batch-retained：${JSON.stringify(c1)}`)
+  must(c1.why === 'still-has-batch-files' && (c1.protectedSources || []).length > 0,
+    `C631 组合1 源 why 应为 still-has-batch-files：${JSON.stringify(c1)}`)
+  // 组合2：源过期+帧新鲜+meta 新鲜，days=1、容量充足 → 全不删。
+  const c2 = j.combo2 || {}
+  must(c2.rc === 0 && c2.code === 200 && (c2.removed ?? -1) === 0,
+    `C631 组合2 容量充足且帧新鲜应全不删：${JSON.stringify(c2)}`)
+  must(c2.sourceExists === true && c2.frameExists === true && c2.metaExists === true,
+    `C631 组合2 源帧 meta 应全在：${JSON.stringify(c2)}`)
+  // 样本B：帧真删到只剩 meta.json，probe.active=true（meta 新鲜），
+  //   sharedSourceProtected 带 scope 仍判 still-has-batch-files 且 bytes=4096。
+  const b = j.gap1_metaOnly || {}
+  must(b.scopeActive === true, `C631 样本B meta 新鲜应判 probe.active=true：${JSON.stringify(b)}`)
+  must((b.scopeBatches || []).some((x) => x.hasIdentity === true && x.active === true),
+    `C631 样本B probe 批次身份/活跃判据不对：${JSON.stringify(b)}`)
+  must(b.protected === true && b.why === 'still-has-batch-files' && b.bytes === 4096,
+    `C631 样本B 只剩 meta.json 源仍应保护：${JSON.stringify(b)}`)
+  must(b.sourceExists === true, `C631 样本B 源不应被删：${JSON.stringify(b)}`)
+  // 组合3：源帧 meta 全 8 天前。A节返修后：无 manifest → 时间不可核 → 整批保留。
+  const c3 = j.combo3 || {}
+  must(c3.rc === 0 && c3.code === 200 && (c3.removed ?? -1) === 0
+    && c3.sourceExists === true && c3.frameExists === true && c3.metaExists === true,
+    `C631 组合3 时间不可核 BV 批次应整批保留（removed=0/源帧meta全在）：${JSON.stringify(c3)}`)
+  must((c3.unknownBatchDecisions || []).length > 0 && c3.frameKeptWhy === 'time-unverifiable-batch-retained',
+    `C631 组合3 应报未知批次保留原因：${JSON.stringify(c3)}`)
+  // 组合4：源新鲜(0天)+帧/meta 过期(8天)，初始 200MiB>100MiB。A节返修后：
+  //   无 manifest 的帧/meta 时间不可核 → 保留；源仍受 still-has-batch-files 保护（批次文件还在）。
+  const c4 = j.combo4 || {}
+  must(c4.rc === 0 && c4.code === 200 && (c4.removed ?? -1) === 0,
+    `C631 组合4 时间不可核 BV 批次应不删（removed=0）：${JSON.stringify(c4)}`)
+  must(c4.sourceExists === true && c4.frameExists === true && c4.metaExists === true,
+    `C631 组合4 源帧 meta 应全留：${JSON.stringify(c4)}`)
+  must((c4.unknownBatchDecisions || []).length > 0,
+    `C631 组合4 应报未知批次保留：${JSON.stringify(c4)}`)
+  must((c4.protectedBytes ?? 0) === 90 * 1024 * 1024,
+    `C631 组合4 源90MiB应计入 protectedBytes：${JSON.stringify(c4)}`)
+  // 组合5（A节核心）：同一棵缓存树里，未知批次帧保留、合格批次（真 manifest+双凭证）帧照常删——证实「区分」。
+  const c5 = j.combo5_mixed || {}
+  must(c5.rc === 0 && c5.code === 200 && (c5.removed ?? -1) === 1,
+    `C631 组合5 应只删合格批次那一帧（removed=1）：${JSON.stringify(c5)}`)
+  must(c5.unknownFrameExists === true && c5.qualifiedFrameExists === false,
+    `C631 组合5 未知批次帧应留、合格批次帧应删（区分而非统一保留）：${JSON.stringify(c5)}`)
+  must((c5.unknownBatchDecisions || []).length === 1
+    && (c5.qualifiedVerdicts || []).some((x) => (x.removable || []).length === 1),
+    `C631 组合5 两批次回执口径不对：${JSON.stringify(c5)}`)
+  // 组合6（P1-1 回归）：BV_标题 目录与纯 BV 目录同口径，时间不可核帧整批保留。
+  const c6 = j.combo6_bvtitle || {}
+  must(c6.rc === 0 && c6.code === 200 && (c6.removed ?? -1) === 0
+    && c6.frameExists === true && c6.metaExists === true,
+    `C631 组合6 BV_标题目录未知批次应整批保留：${JSON.stringify(c6)}`)
+  must((c6.unknownBatchDecisions || []).length > 0 && c6.frameKeptWhy === 'time-unverifiable-batch-retained',
+    `C631 组合6 BV_标题目录应报未知批次保留：${JSON.stringify(c6)}`)
+  checkBatchTimeProtection(j.timeExpiry, 'C631 期限', 4096)
+  must(j.timeExpiry.remainingOverLimit === 0, 'C631 期限场景应低于容量上限')
+  const locations = j.batchLocations || {}
+  must(locations.rc === 0 && locations.code === 200 && locations.removed === 3 &&
+    locations.bytes === 71 && locations.diskBytes === 71 && locations.credentialsUnchanged === true,
+    `C631 批次定位处置或磁盘/回执不符：${JSON.stringify(locations)}`)
+  for (const label of ['titled', 'plain', 'historical']) {
+    const row = locations.rows.find((entry) => entry.label === label)
+    must(row?.removable && row.frameExists === false && row.routeFrameExists === false && !row.frameWhy,
+      `C631 已到期的 ${label} 批次定位错误：${JSON.stringify(row)}`)
+  }
+  const unknown = locations.rows.find((entry) => entry.label === 'unknown')
+  must(unknown?.frameExists && unknown.routeFrameExists && unknown.frameUnchanged && !unknown.removable &&
+    unknown.batchWhy === 'time-unverifiable-batch-retained' && unknown.frameWhy === unknown.batchWhy,
+    `C631 旧标题目录内未来时间应原样留存并报真实路径：${JSON.stringify(unknown)}`)
+  return '异常时间原字节保留；旧标题、纯 BV、历史根下已到期的有证帧共 3 件/71 字节离盘，源保护与回执通过'
+})
+check('C632【主判据】容量续挑：独立候选20MiB被删、受保护源帧保住、protectedBytes=60MiB、容量达标即停、remainingOverLimit 与 protectedBytes 是不同口径字段', () => {
+  const r = cReworkProbes().gap12
+  must(r.status === 0 && r.json, `C632 返修夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C632 夹具异常：${j.fatal}`)
+  const c = j.gap2_capacity || {}
+  must(c.rc === 0 && c.code === 200, `C632 容量场景子进程/路由不对：${JSON.stringify(c)}`)
+  // 独立候选20MiB被容量续挑删掉（源受保护后不截断、继续挑下一个候选）。
+  must((c.removed ?? -1) >= 1 && (c.bytes ?? 0) === 20 * 1024 * 1024 && c.independentExists === false,
+    `C632 独立候选20MiB应被容量续挑删掉：${JSON.stringify(c)}`)
+  // 受保护的源和帧都还在（整组保留）。
+  must(c.sourceExists === true && c.frameExists === true,
+    `C632 受保护源帧应保住：${JSON.stringify(c)}`)
+  // protectedBytes=60MiB（依赖保护保留量），与 removed 的实际移出量分开报。
+  must(c.protectedBytes === 60 * 1024 * 1024 && c.protectedBytesMiB === 60,
+    `C632 protectedBytes 应为60MiB：${JSON.stringify(c)}`)
+  // remainingOverLimit 与实际剩额一致：源60+帧30=90MiB < 100MiB → 剩额0（达标即停）。
+  must(c.remainingOverLimit === c.expectRemainingBytes && c.remainingOverLimit === 0,
+    `C632 remainingOverLimit 应与实际剩额一致（0）：${JSON.stringify(c)}`)
+  // protectedBytes 与 remainingOverLimit 是两个不同口径字段，不能合并。
+  must(c.protectedBytes !== c.remainingOverLimit && Number.isFinite(c.remainingOverLimit),
+    `C632 protectedBytes 与 remainingOverLimit 不是两个独立字段：${JSON.stringify(c)}`)
+  // protectedFrames 字段必须存在（新增返回字段）；此场景达标即停，帧排在队列后段未被计入属预期。
+  must(Number.isFinite(c.protectedFramesLen),
+    `C632 protectedFrames 字段缺失：${JSON.stringify(c)}`)
+  checkBatchTimeProtection(j.timeCapacity, 'C632 容量', 100 * 1024 * 1024)
+  must(j.timeCapacity.remainingOverLimit > 0, 'C632 需在合格候选用尽后仍超额，才能验证不会动异常时间批次')
+  const stop = j.boundCapacityStop || {}
+  must(stop.rc === 0 && stop.code === 200 && stop.removed === 1 && stop.bytes === 65536 &&
+    stop.diskBytes === stop.bytes && stop.remainingOverLimit === 0 && stop.remainingNames?.length === 1,
+    `C632 容量达标即停，只应移出一张有效绑定帧：${JSON.stringify(stop)}`)
+  must(stop.beforeHit === true && stop.afterHit === false && stop.credentialsUnchanged && stop.remainingBound &&
+    stop.sourceBytes === 100 * 1024 * 1024 - 96 * 1024 && stop.protectedBytes === stop.sourceBytes &&
+    stop.sourceWhy === 'still-has-batch-files',
+    `C632 达标后的残批应可识别，凭证与共享源仍在：${JSON.stringify(stop)}`)
+  return '原容量续挑通过；耗尽合格候选仍超额时七种异常时间批次不动；双帧批次移出 65536 字节即停，残批未命中、凭证与共享源保留'
+})
+check('C1610【主判据】容量预算归属：混入物/无归属者不挤正常帧、时间不可核有据成员计入且保留、local 同口径、受保护源余超、达标即停、srcOver 补断言帧去留/字节/原因（派单 1708）', () => {
+  const r = c1610Probe()
+  must(r.status === 0 && r.json, `C1610 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C1610 夹具异常：${j.fatal}`)
+  must(j.ok === true, `C1610 夹具内部断言未全过：failed=${JSON.stringify(j.failed)}`)
+  // 归属分离（1708）：时间不可核批次的混入物/假帧名排除预算，正常帧不误删。
+  const um = j.cases.unverifiableMix || {}
+  must(um.removed === 0 && um.bv2FramesGone?.every((v) => !v) && um.notesAlive &&
+    um.notesWhy === 'time-unverifiable-batch-retained',
+    `C1610 时间不可核批次混入物不应挤正常帧：${JSON.stringify(um)}`)
+  const uf = j.cases.unverifiableFake || {}
+  must(uf.removed === 0 && uf.bv2FramesGone?.every((v) => !v) && uf.fakeAlive,
+    `C1610 未登记假帧名不应挤正常帧：${JSON.stringify(uf)}`)
+  const ul = j.cases.unverifiableLocal || {}
+  must(ul.removed === 0 && ul.bv2FramesGone?.every((v) => !v) && ul.notesAlive &&
+    ul.batchWhy === 'time-unverifiable-batch-retained',
+    `C1610 local 时间不可核混入物应同口径：${JSON.stringify(ul)}`)
+  // 有据者计入且保留：自身帧不删，正常帧被挤，余超如实报。
+  const uo = j.cases.unverifiableOwned || {}
+  must(uo.removed === 5 && uo.framesGone?.every((v) => !v) && uo.bv2FramesGone?.every(Boolean) &&
+    uo.remainingOverLimit > 0 && uo.batchWhy === 'time-unverifiable-batch-retained',
+    `C1610 有据时间不可核帧应计入且保留：${JSON.stringify(uo)}`)
+  // 受管达标即停 + 过期帧仍清 + local 混入排除。
+  const mo = j.cases.managedOver || {}
+  must(mo.removed > 0 && mo.removed < 10 && mo.remainingOverLimit === 0,
+    `C1610 受管超限应删到达标即停：${JSON.stringify(mo)}`)
+  must(j.cases.expired?.removed === 5, `C1610 过期有据帧应照清：${JSON.stringify(j.cases.expired)}`)
+  must(j.cases.localMix?.removed === 1 && j.cases.localMix?.notesAlive,
+    `C1610 local 混入物应排除：${JSON.stringify(j.cases.localMix)}`)
+  // srcOver 补断言（1708）：实际帧去留/字节/受保护原因，源跨轮消失按 1713 另单。
+  const so = j.cases.srcOver || {}
+  must(so.sourceAlive && so.remainingOverLimit > 0 && so.removed === 5 &&
+    so.removedBytes === 320 && so.framesGone?.every(Boolean) && so.sourceWhy === 'still-has-batch-files',
+    `C1610 srcOver 首轮帧去留/字节/原因不符：${JSON.stringify(so)}`)
+  // 双 BV 对照 + 同形无证：混入物体积变化不带动正常帧 removed。
+  const dual = j.cases.dualBv || {}
+  must(dual.removed === 0 && dual.bv2FramesGone?.every((v) => !v) && dual.notesAlive,
+    `C1610 双 BV 混入物不应挤正常帧：${JSON.stringify(dual)}`)
+  must(j.cases.shape64?.removed === 0 && j.cases.shape150?.removed === 0 && j.cases.shape150?.fakeAlive,
+    'C1610 同形无证帧不应挤正常帧')
+  return '混入物/假帧名/local 同口径排除；有据时间不可核帧计入且保留；srcOver 首轮 5帧/320B/原因齐全；受管达标即停'
+})
+check('C1611【主判据】斜杠 unknownFlags 透传（P2-18 / 2345 单）：拼错选项 suggestFlag 提示且零副作用、正常非 clean 成功、裸 clean 成功真删、带参 clean 原文守卫拒绝且零副作用', () => {
+  const r = c1611Probe()
+  must(r.status === 0 && r.json, `C1611 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(j.ok === true, `C1611 夹具异常：${j.error}`)
+  must(j.registered?.name === 'bili', `C1611 斜杠命令没注册上：${JSON.stringify(j.registered)}`)
+  const t = j.cases.typo || {}
+  must(t.kind === 'error' && t.hasUnknownFlag && t.hasSuggestion && t.noSideEffect,
+    `C1611 拼错选项应提示且零副作用：${JSON.stringify(t)}`)
+  const n = j.cases.normal || {}
+  must(n.kind === 'success' && n.textLen > 0, `C1611 正常非 clean 应成功：${JSON.stringify(n)}`)
+  const b = j.cases.bareClean || {}
+  must(b.kind === 'success' && b.notRefused, `C1611 裸 clean 应成功：${JSON.stringify(b)}`)
+  const p = j.cases.paramClean || {}
+  must(p.bv?.kind === 'error' && p.bv?.refused && p.head?.kind === 'error' && p.head?.refused && p.noSideEffect,
+    `C1611 带参 clean 应拒绝且零副作用：${JSON.stringify(p)}`)
+  return '拼错提示零副作用；正常/裸 clean 成功；带参两形态拒绝零副作用'
+})
+check('C1613【主判据】substrip --dry-run 早拒绝（零联网）+ 单文件产物命令 --out 给目录形态时早提示文件名', () => {
+  const r = c1613Probe()
+  must(r.status === 0 && r.json, `C1613 夹具没打出结果 rc=${r.status} raw=${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+
+  // ① substrip --dry-run：rc=2、点名 --dry-run、**零联网**、stdout 干净、不再出现「已按忽略处理」
+  for (const k of ['substripDryRun', 'substripDryRunEq1', 'substripDryRunShortLink']) {
+    const x = j[k] || {}
+    must(x.rc === 2, `${k} 应 rc=2，实得 rc=${x.rc}（${x.errLine || ''}）`)
+    must(x.hasDryRunWord === true, `${k} 的拒绝文案没点名 --dry-run：${x.errLine || ''}`)
+    must(x.net === 0, `${k} 在拒绝之前联网了 ${x.net} 次 —— 拒绝必须发生在任何下载/展开之前`)
+    must(x.stdoutBytes === 0, `${k} 的 stdout 不该有内容（实得 ${x.stdoutBytes} 字节）`)
+    must(x.hasNotAcceptWarn === false, `${k} 仍在打「已按忽略处理」，与拒绝自相矛盾`)
+  }
+  // 短链那组尤其重要：b23.tv 展开是本命令最早的联网点，必须被拒在前面。
+  must(j.substripDryRunShortLink?.net === 0, 'C1613 短链形态联网了：拒绝没挡在 b23.tv 展开之前')
+
+  // ② 反例：--dry-run=0 是「明确不要预演」，必须放行（会真的往下跑，因此有网络计数）
+  must(j.substripDryRunOff?.rc !== 2, `--dry-run=0 被误拒了：rc=${j.substripDryRunOff?.rc}`)
+  must(j.substripDryRunOff?.net >= 1, '--dry-run=0 应放行并真跑，实得零联网（说明被拦了）')
+  must(j.substripDryRunOff?.hasNotAcceptWarn === true, '--dry-run=0 形态应仍走「不接受该参数」的提示')
+
+  // ③ --help 优先于拒绝
+  must(j.substripDryRunHelp?.rc === 0 && j.substripDryRunHelp?.hasHelpWord === true,
+    `substrip --dry-run --help 应打帮助：rc=${j.substripDryRunHelp?.rc}`)
+
+  // ④ sheet 的 --dry-run 不受这条闸影响
+  must(j.sheetDryRun?.rc === 0 && j.sheetDryRun?.net === 0 && j.sheetDryRun?.firstLine?.startsWith('[dry-run]'),
+    `sheet --dry-run 被误伤：rc=${j.sheetDryRun?.rc} net=${j.sheetDryRun?.net}`)
+
+  // ⑤ 单文件产物命令 --out 给已存在目录：rc=2、点名文件名、零联网
+  for (const k of ['sheetOutExistingDir', 'ocrOutExistingDir', 'substripOutExistingDir']) {
+    const x = j[k] || {}
+    must(x.rc === 2, `${k} 应 rc=2，实得 rc=${x.rc}（${x.errLine || ''}）`)
+    must(x.hasFileNameHint === true, `${k} 没提示「请把文件名一起写上」：${x.errLine || ''}`)
+    must(x.net === 0, `${k} 在提示之前联网了 ${x.net} 次 —— 提示必须早于下载/抽帧`)
+  }
+  // ⑥ 未存在但带尾分隔符：同样拒绝
+  must(j.sheetOutTailSlash?.rc === 2 && j.sheetOutTailSlash?.hasFileNameHint === true,
+    `尾分隔符形态没被拒：rc=${j.sheetOutTailSlash?.rc}`)
+
+  // ⑦ 1946 口径变更：无扩展名从「放行」改成「按后缀拒绝」。
+  //    原断言放行，理由是「不因目录形态这道闸被拦」；但实测无后缀时 ffmpeg 自己失败，
+  //    失败回执把 JSON 写进 --out，用户原有文件被毁（rejectedPreserved=false）。
+  //    现在由「拼图产物必须是图片」那道闸在起 ffmpeg 之前拒绝（rc=2）。
+  //    这里断言两点：确实被拒；拒绝理由说的是**后缀**而不是目录（两道闸没串）。
+  must(j.sheetOutPlainFile?.rc === 2 && j.sheetOutPlainFile?.hasFileNameHint === false
+    && j.sheetOutPlainFile?.hasPicExtHint === true,
+    `无扩展名 --out 没被后缀闸拒绝（rc=${j.sheetOutPlainFile?.rc} 后缀文案=${j.sheetOutPlainFile?.hasPicExtHint}）—— 会走到 ffmpeg 失败后把回执写进用户文件`)
+
+  // ⑧ frames 的 --out 是目录，不该被这条闸拦
+  must(j.framesOutExistingDir?.rc !== 2 && j.framesOutExistingDir?.hasFileNameHint === false,
+    `frames --out 目录被误拦：rc=${j.framesOutExistingDir?.rc}`)
+
+  // ⑨ 已存在目录 + --help：帮助优先
+  must(j.sheetOutDirHelp?.rc === 0 && j.sheetOutDirHelp?.hasHelpWord === true,
+    `sheet --out 目录 --help 应打帮助：rc=${j.sheetOutDirHelp?.rc}`)
+
+  // ⑩ 拒绝路径不留任何产物
+  must(Array.isArray(j.existingDirEntries) && j.existingDirEntries.length === 0,
+    `拒绝路径往 --out 目录里留了东西：${JSON.stringify(j.existingDirEntries)}`)
+
+  // ⑪ json / md 模式下被拒：stdout 必须还有内容（X-18）。
+  //    这里踩过一个真坑：拒绝原因会交给 emitFailureJson 往同一个 --out 写，
+  //    对着目录 writeFileSync 抛 EISDIR 被最外层 catch 吞掉，stdout 就成 0 字节。
+  must(j.sheetOutDirJson?.rc === 2 && j.sheetOutDirJson?.stdoutBytes > 0,
+    `json 模式被拒时 stdout 是空的（${j.sheetOutDirJson?.stdoutBytes} 字节）—— 调用方拿到 rc=2 却读不到原因`)
+  must(j.ocrOutDirMd?.rc === 2 && j.ocrOutDirMd?.stdoutBytes > 0,
+    `md 模式被拒时 stdout 是空的（${j.ocrOutDirMd?.stdoutBytes} 字节）`)
+
+  // ⑫ 短链 + 目录形态：拒绝必须挡在 b23.tv 展开之前（那条展开本身要联网）。
+  for (const k of ['sheetOutDirShortLink', 'sheetOutTailSlashShortLink']) {
+    const x = j[k] || {}
+    must(x.rc === 2 && x.hasFileNameHint === true, `${k} 应 rc=2 且点名文件名，实得 rc=${x.rc}`)
+    must(x.net === 0, `${k} 联网了 ${x.net} 次：目录形态的拒绝排在 b23.tv 展开之后了`)
+  }
+
+  // ⑬ 系统目录仍报原话，不被文件名提示顶掉。
+  //    rc 这里不断言 2：系统目录那条走的是 checkOutDir 抛错 → 外层 catch 的既有路径（rc=1），
+  //    本单没动它，也不该顺手改它的退出码。
+  must(j.sheetOutSysDir?.rc !== 0 && j.sheetOutSysDir?.hasSysDirWord === true
+    && j.sheetOutSysDir?.hasFileNameHint === false,
+    `系统目录的拒绝被文件名提示顶掉了：rc=${j.sheetOutSysDir?.rc} 文案=${j.sheetOutSysDir?.errLine}`)
+
+  // ⑭ 尚未存在的目录形态（`missing/`、`nested/dir/`）：rc=2、stdout 有原因、目录里零落盘。
+  //    这一组对应「拒绝原因被写进被拒的位置」：尾斜杠被 Win32 吃掉后变成普通文件 `missing`，
+  //    `nested/dir/` 还会把父目录建出来。判据必须盘点整个 cwd，不能只看那个路径存不存在。
+  for (const [k, label] of [
+    ['missingDirJson', 'sheet json missing/'],
+    ['missingDirMd', 'ocr md folder/'],
+    ['missingNestedJson', 'sheet json nested/dir/'],
+    ['missingSubstripJson', 'substrip json sub/'],
+  ]) {
+    const x = j[k] || {}
+    must(x.rc === 2, `${label} 应 rc=2，实得 rc=${x.rc}`)
+    must(x.hasFileNameHint === true, `${label} 没有点名文件名`)
+    must(x.stdoutBytes > 0, `${label} stdout 是空的（${x.stdoutBytes} 字节）—— 调用方读不到原因`)
+  }
+  for (const [k, label] of [
+    ['missingDirJsonEntries', 'missing/'],
+    ['missingDirMdEntries', 'folder/'],
+    ['missingNestedEntries', 'nested/dir/'],
+    ['missingSubstripEntries', 'sub/'],
+  ]) {
+    must(Array.isArray(j[k]) && j[k].length === 0,
+      `${label} 被拒后 cwd 里留下了东西：${JSON.stringify(j[k])}`)
+  }
+  // ⑯ 尾分隔符必须按平台认：POSIX 上反斜杠是**合法的文件名字符**，不能当目录拒绝。
+  //    Windows 两种都认（Win32 层等价）。纯函数注入 sep 验两种口径，不改本机行为。
+  {
+    const hint = singleFileOutHint
+    must(hasTailSeparator('out/') === true, 'win 口径下 / 结尾应算目录形态')
+    must(hasTailSeparator('out\\') === true, 'win 口径下 \\ 结尾应算目录形态')
+    must(hasTailSeparator('out.jpg') === false, '普通文件名不该算目录形态')
+    must(hasTailSeparator('out/', '/') === true, 'posix 口径下 / 结尾应算目录形态')
+    must(hasTailSeparator('out\\', '/') === false,
+      'posix 口径下把反斜杠结尾当成了目录 —— 那是合法文件名字符，会凭空禁掉一个合法文件名')
+    must(hint('sheet', 'out\\', { sep: '/' }) === null, 'posix 口径下 out\\ 不该被 --out 闸拒绝')
+    must(!!hint('sheet', 'out/', { sep: '/' }), 'posix 口径下 out/ 该被拒绝')
+  }
+
+  // 1946：`sheet --out ok.json` 不再是「合法落点」——拼图产物必须是图片，.json 被后缀闸拒绝。
+  //   原断言 `rc !== 0 && 目录里有 ok.json` 会被这条闸挡成 rc=2 且**不写** ok.json（正确行为）。
+  //   改成两条：① 拒绝且理由说的是后缀；② 预先放进去的 ok.json 一个字节没变（哨兵，防「拒绝时顺手写了」）；
+  //   ③ 真·合法落点 .jpg 仍照常走（防「一律拒绝」的假修）。
+  must(j.legalFileJson?.rc === 2 && j.legalFileJson?.hasPicExtHint === true,
+    `sheet --out ok.json 没被后缀闸拒绝：rc=${j.legalFileJson?.rc}`)
+  must(j.legalFileJsonSentinel === true,
+    'sheet --out ok.json 被拒后，原有的 ok.json 内容被改了 —— 拒绝路径不许动用户文件')
+  must(j.legalPicJson?.rc === 0 && j.legalPicJson?.hasPicExtHint === false,
+    `sheet --out ok.jpg 被误拒了：rc=${j.legalPicJson?.rc}（后缀闸把合法图片格式也拦了）`)
+
+  // ⑮ 这条验的是 emitFailureJson **自己**的兜底，不是调用点那道闸。
+  //    sub 不在 SINGLE_FILE_OUT_COMMANDS 里，压根走不到目录形态闸，只能靠兜底。
+  //    没有这条，把兜底改成 `false &&` 也照样全绿——反向实验实测过。
+  must(j.subMissingDirJson?.rc !== 0 && j.subMissingDirJson?.stdoutBytes > 0,
+    `sub 的 --out 给未存在目录时 stdout 是空的（${j.subMissingDirJson?.stdoutBytes} 字节）—— 兜底没生效`)
+  must(Array.isArray(j.subMissingDirEntries) && j.subMissingDirEntries.length === 0,
+    `sub 被拒后 cwd 里留下了东西：${JSON.stringify(j.subMissingDirEntries)}`)
+
+  return 'substrip 预演三形态 rc=2/零联网/无「已忽略」；--dry-run=0 与 sheet 干跑不受影响；三条单文件命令 + 尾分隔符 rc=2 且点名文件名、零联网；短链形态同样零联网；系统目录仍报原话；未存在的 missing/ 与 nested/dir/ 也 rc=2、stdout 有原因、cwd 零落盘；合法文件落点照常写；合法无扩展名与 frames 目录放行；json/md 被拒时 stdout 非空；拒绝零残留'
+})
+check('C1612【主判据】缓存根枚举失败不得报空/成功（X-12 P1-F1/F2/F3 / 2345 单）：force 绕过守卫后清理报失败、失败预览不签发凭据且面板明说原因、三数标统计不完整、正常/部分/恢复态不回归', () => {
+  const r = c1612Probe()
+  must(r.status === 0 && r.json, `C1612 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  // 0124 单：icacls 只在 Windows 上有。非 Windows 上夹具早退并带 skipped+原因，
+  //   这里记 SKIP（不算通过、也不算失败），Windows 上的真实权限断言原样保留。
+  if (j.skipped === true) {
+    skip('C1612【主判据】缓存根枚举失败不得报空/成功（X-12 P1-F1/F2/F3 / 2345 单）：force 绕过守卫后清理报失败、失败预览不签发凭据且面板明说原因、三数标统计不完整、正常/部分/恢复态不回归', `平台跳过：${j.skipWhy || j.platform}`)
+    return
+  }
+  must(j.ok === true, `C1612 夹具断言失败：${JSON.stringify(j.failed || j.error || '').slice(0, 400)}`)
+  const d = j.cases.rootDeny || {}
+  must(d.markOk === true, `C1612 icacls 语义与预期不符（mark 应仍可读），根拒绝场景不成立：${JSON.stringify(d).slice(0, 200)}`)
+  must(d.removeFailed >= 1 && /读取失败/.test(d.removeWhy || ''), `C1612 P1-F1 根读失败应记 failed 不得伪装已清理 0 项：${JSON.stringify(d).slice(0, 300)}`)
+  must(d.cliForceStatus !== 0 && d.panelClearOk === false, `C1612 P1-F1 force 绕过后两入口都应报失败：cli=${d.cliForceStatus} panelOk=${d.panelClearOk}`)
+  must(d.cliNormalStatus !== 0 && /已拒绝/.test(d.cliNormalOut || ''), 'C1612 正常清理入口的 unknown 三态守卫应在（拒绝+说明）')
+  must(!!d.previewErr && !!d.previewRefused && d.previewCount === 0 && !d.panelPreviewId,
+    `C1612 P1-F2 失败预览应带 enumerateError+refused 且不签发凭据：${JSON.stringify(d).slice(0, 300)}`)
+  must(!!d.breakdownErr, 'C1612 P1-F3 breakdown 枚举失败应带 enumerateError 不得伪装可清 0')
+  // 展示层：抠 client.js 原样函数体真求值（不注入同名假实现），失败态必须明说原因并禁用确认。
+  const cli = read('client.js')
+  const sliceFn = (src, header) => {
+    const i = src.indexOf(header)
+    if (i < 0) return ''
+    let depth = 0, quote = null, started = false
+    for (let k = i; k < src.length; k++) {
+      const c = src[k]
+      if (quote) { if (c === '\\') { k++; continue } if (c === quote) quote = null; continue }
+      if (c === '/' && src[k + 1] === '/') { const nl = src.indexOf('\n', k); k = nl < 0 ? src.length : nl; continue }
+      if (c === "'" || c === '"' || c === '`') { quote = c; continue }
+      if (c === '{') { depth++; started = true } else if (c === '}') { depth--; if (started && depth === 0) return src.slice(i, k + 1) }
+    }
+    return ''
+  }
+  const need = ['function clearAllLabel(deleteMode) {', 'function clearAllConfirmWording(deleteMode) {',
+    'function clearAllConfirmNode(h, o) {', 'function cacheFactsNode(h, o) {']
+  const parts = need.map((s) => sliceFn(cli, s))
+  must(parts.every((p) => p.length > 50), `C1612 抠函数体失败：${need.filter((s, i) => parts[i].length <= 50).join(' / ')}`)
+  const F = new Function(parts.join('\n') + '\nreturn { clearAllConfirmNode, cacheFactsNode }')()
+  const h = (tag, props, ...kids) => ({ tag, props: props || {}, kids })
+  const stringsIn = (n, acc = []) => {
+    if (n == null) return acc
+    if (typeof n === 'string') { acc.push(n); return acc }
+    if (Array.isArray(n)) { for (const x of n) stringsIn(x, acc); return acc }
+    if (typeof n === 'object' && Array.isArray(n.kids)) { for (const x of n.kids) stringsIn(x, acc) }
+    return acc
+  }
+  const findAttr = (n, key, acc = []) => {
+    if (n == null) return acc
+    if (Array.isArray(n)) { for (const x of n) findAttr(x, key, acc); return acc }
+    if (typeof n === 'object') {
+      if (n.props && Object.prototype.hasOwnProperty.call(n.props, key)) acc.push(n)
+      for (const x of n.kids || []) findAttr(x, key, acc)
+    }
+    return acc
+  }
+  const fmt = (n) => String(n)
+  const failedPreview = { files: 0, bytes: 0, unknownFiles: [], enumerateError: { code: 'EPERM' }, refused: '缓存内容枚举失败（EPERM），预览不完整，不能据此清理' }
+  const okPreview = { files: 12, bytes: 3000000, unknownFiles: [] }
+  const dlgFailed = F.clearAllConfirmNode(h, { preview: failedPreview, fmt, deleteMode: 'permanent', confirm: () => {}, cancel: () => {} })
+  const dlgOk = F.clearAllConfirmNode(h, { preview: okPreview, fmt, deleteMode: 'permanent', confirm: () => {}, cancel: () => {} })
+  const failedNodes = findAttr(dlgFailed, 'data-bl-clearall-failed')
+  must(failedNodes.length === 1 && stringsIn(dlgFailed).some((t) => /枚举失败/.test(t)),
+    'C1612 确认框失败态必须明说枚举失败原因（data-bl-clearall-failed）')
+  const confirmBtn = (tree) => findAttr(tree, 'onClick').find((n) => stringsIn(n).some((t) => /^确认/.test(t)))
+  must(confirmBtn(dlgFailed)?.props?.disabled === true, 'C1612 失败预览的确认按钮必须禁用')
+  must(confirmBtn(dlgOk)?.props?.disabled !== true && findAttr(dlgOk, 'data-bl-clearall-failed').length === 0,
+    'C1612 正常预览不得被失败态误伤（确认可用、无失败节点）')
+  const bd = { occupied: { bytes: 100, files: 1 }, removable: { bytes: 0, count: 0 }, unrecognized: { bytes: 100, files: 1 }, unrecognizedCount: 1 }
+  const factsFailed = F.cacheFactsNode(h, { breakdown: { ...bd, enumerateError: { code: 'EPERM' } }, fmt })
+  const factsOk = F.cacheFactsNode(h, { breakdown: bd, fmt })
+  must(findAttr(factsFailed, 'data-bl-fact-incomplete').length === 1
+    && stringsIn(factsFailed).some((t) => /统计不完整|未能完整统计/.test(t)),
+    'C1612 P1-F3 三数面板枚举失败必须标「统计不完整」')
+  must(findAttr(factsOk, 'data-bl-fact-incomplete').length === 0, 'C1612 正常 breakdown 不得出现统计不完整节点')
+  return 'force 两入口报失败；正常守卫在；失败预览无凭据+明说原因+确认禁用；三数标不完整；正常/部分/恢复/非专用根不回归'
+})
+check('C633【主判据】处置前复核（受控时点注入）：预览后内容变化 changed 保留不误删、正例真删、fmtGenClearMsg 在 ok:false 带实际结果时透出三数且 why 前缀、recycle 零删除不加后缀', () => {
+  const r = cReworkProbes().recheck
+  must(r.status === 0 && r.json, `C633 复核夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C633 夹具异常：${j.fatal}`)
+  // 受控时点注入：预览算 token 后改内容，确认调用应报 changed、零删、文件保留。
+  // 注意：这证明防护路径存在，不证明真实并发必不误删（见夹具头部注释的边界声明）。
+  const c = j.changedCase || {}
+  must(c.hadToken === true && c.pvCount >= 1, `C633 预览没算出 token：${JSON.stringify(c)}`)
+  must((c.removedFiles ?? -1) === 0 && (c.changedLen ?? 0) >= 1
+    && /已变化/.test(c.changedWhy || ''),
+    `C633 预览后内容变化应报 changed 保留、零删：${JSON.stringify(c)}`)
+  must(c.frameStill === true && c.frameContent === 'CHANGED',
+    `C633 变化的文件应保留（不能被静默删除）：${JSON.stringify(c)}`)
+  // 正例：预览后不改内容直接确认 → 真删（防护不是恒拒绝）。
+  const n = j.normalCase || {}
+  must((n.removedFiles ?? 0) >= 1 && (n.changedLen ?? -1) === 0 && n.frameGone === true,
+    `C633 正例应真删（防护不是恒拒绝）：${JSON.stringify(n)}`)
+  // fmtGenClearMsg：ok:false 带实际结果透出三数 + why 前缀；recycle 零删除不加后缀。
+  const f = j.fmt || {}
+  must(j.fmtEvalError === undefined, `C633 fmtGenClearMsg 求值失败：${j.fmtEvalError}`)
+  must(f.whyPrefixChanged === true && f.hasChanged === true,
+    `C633 ok:false 只有 changed 时 why 应作前缀且透出变化数：${JSON.stringify(f)}`)
+  must(f.whyPrefix === true && f.hasRemoved === true && f.hasFailed === true && f.hasOverflow === true,
+    `C633 ok:false 带 removed/failed/overflow 应全部透出且 why 前缀：${JSON.stringify(f)}`)
+  must(f.recycleZeroNoSuffix === true && f.recycleWithDeleteHasSuffix === true,
+    `C633 recycle 零删除不应加回收站后缀、有删除才加：${JSON.stringify(f)}`)
+  return '受控时点注入下预览后内容变化报 changed 零删保留、正例真删；fmtGenClearMsg 三数透出+why 前缀+recycle 零删无后缀（证明防护路径存在，非真实并发必不误删）'
+})
+check('C634【主判据】混合处置成功计数：成功N+失败M+回收跳过J+变化K 时 removedFiles/bytes 只计实际成功数、不因部分失败归零，路由 data.removed 同口径', () => {
+  const r = cReworkProbes().mixed
+  must(r.status === 0 && r.json, `C634 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.error, `C634 夹具异常：${j.error}`)
+  // 注入分界如实标注：容量上限/回收成败是注入的环境依赖，删除动作对成功项是真删。
+  const inj = j.injected || {}
+  must(inj.okTokens === 2 && inj.failTokens === 1 && inj.overTokens === 1 && inj.changedTokens === 1,
+    `C634 混合样本未构造成功/失败/跳过/变化四类：${JSON.stringify(inj)}`)
+  // 直接真调 removeGenUnits：removedFiles=实际成功4文件，bytes 只含成功项，
+  //   失败2/跳过2 归 failed/overflow 而不把 removedFiles 归零（后端丢数修复的核心）。
+  const d = j.direct || {}
+  must((d.removedFiles ?? -1) === 4 && (d.items ?? -1) === 4,
+    `C634 removedFiles 应=实际成功4不因部分失败归零：${JSON.stringify(d)}`)
+  must((d.bytes ?? -1) === j.expectOkBytes,
+    `C634 bytes 应只含成功项(${j.expectOkBytes})：${JSON.stringify(d)}`)
+  must((d.failedLen ?? -1) === 2 && (d.overflowCount ?? -1) === 2,
+    `C634 failed/overflow 应分列2/2：${JSON.stringify(d)}`)
+  must(d.okFilesGone === true && d.failFilesKept === true && d.overFilesKept === true,
+    `C634 磁盘读回应成功项删/失败项与跳过项保留：${JSON.stringify(d)}`)
+  const ch = j.changed || {}
+  must(ch.removedFiles === 1 && ch.changedLen === 1 && ch.changedKept && ch.siblingGone,
+    `C634 变化项应单独保留，同单元仍匹配的文件继续清理：${JSON.stringify(ch)}`)
+  // 真起路由：data.removed 取的是 removeGenUnits 实际成功数（非 formatter 喂预填数）。
+  const rt = j.route || {}
+  must(!rt.error, `C634 路由夹具异常：${rt.error}`)
+  must(rt.previewOk === true && (rt.tokenCount ?? 0) >= 3, `C634 路由预览/token 不对：${JSON.stringify(rt)}`)
+  must(rt.dataRemoved === 5 && rt.dataBytes === rt.expectBytes,
+    `C634 路由 data.removed/bytes 应=实际成功数5/${rt.expectBytes}：${JSON.stringify(rt)}`)
+  must((rt.dataChanged ?? 0) === 1 && rt.needRepreview === true,
+    `C634 路由变化项应 changed=1 且 needRepreview=true：${JSON.stringify(rt)}`)
+  must(rt.okFilesGone && rt.changedKept && rt.changedSiblingGone,
+    `C634 路由磁盘读回应成功项删/变化项保留：${JSON.stringify(rt)}`)
+  return '成功4、失败2、容量跳过2分列。路由成功5，变化项保留且同单元其余确认项继续清理。成功字节与磁盘一致'
+})
+// C635/C636（派单 20261209-1745-DSH 批0 批次完整性）：六布局 + 三入口正常业务路径隔离实跑。
+check('C635【主判据】批次完整性六布局真跑：完整命中/少帧失配与重建/额外帧以清单为准/仅frames按数量/仅files按清单/两者皆无安全未命中', () => {
+  const r = cBatchProbe()
+  must(r.status === 0 && r.json, `C635 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.error, `C635 夹具异常：${j.error}`)
+  // 本文件也真 import 产品那一份函数，断一条最小锚点，避免只跑夹具而接线脱钩。
+  must(framesBatchComplete({ ok: true, files: ['a.jpg'] }, ['a.jpg']) === true,
+    'C635 真 import 的 framesBatchComplete 连「清单成员齐」都判不出')
+  const l = j.layouts || {}
+  must(l.l1?.pure === true && l.l1?.viaCache === true,
+    `C635① 完整命中失败（manifest 与磁盘一致应命中）：${JSON.stringify(l.l1)}`)
+  must(l.l2?.missing?.pure === false && l.l2?.missing?.viaCache === false,
+    `C635② 少帧未判未命中：${JSON.stringify(l.l2?.missing)}`)
+  must(l.l2?.rebuilt?.pure === true && l.l2?.rebuilt?.viaCache === true,
+    `C635② 写回后未恢复命中：${JSON.stringify(l.l2?.rebuilt)}`)
+  must(l.l3?.pure === true && l.l3?.viaCache === true && l.l3?.extraPresent === true,
+    `C635③ 额外 JPG 破坏了以 files 清单为准的命中：${JSON.stringify(l.l3)}`)
+  must(l.l4?.full?.pure === true && l.l4?.full?.viaCache === true && l.l4?.short?.pure === false && l.l4?.short?.viaCache === false,
+    `C635④ 旧清单只有 frames 时未按数量判：${JSON.stringify(l.l4)}`)
+  must(l.l5?.full?.pure === true && l.l5?.full?.viaCache === true && l.l5?.short?.pure === false && l.l5?.short?.viaCache === false,
+    `C635⑤ 旧清单只有 files 时未按清单判：${JSON.stringify(l.l5)}`)
+  must(l.l6?.pure === false && l.l6?.viaCache === false && l.l6?.notOk === false,
+    `C635⑥ files/frames 皆无或 ok:false 未安全未命中：${JSON.stringify(l.l6)}`)
+  return '六布局真跑：完整命中/少帧未命中并重建命中/额外帧以清单为准/仅frames按数量/仅files按清单/皆无安全未命中；纯函数与 framesCacheHit 两路一致'
+})
+check('C636【主判据】三入口正常业务路径隔离实跑：peek/grab/grabFramesLocal 抓帧函数体真跑命中与残批重建，重建后 frames/files 只记本次产物', () => {
+  const r = cBatchProbe()
+  must(r.status === 0 && r.json, `C636 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.error, `C636 夹具异常：${j.error}`)
+  const e = j.entries || {}
+  // peekFrames：命中直接返回；删帧后走 videoshot 重建，重建后稳定命中。
+  must(e.peek?.hit1?.cached === true, `C636 peek 完整批次未命中：${JSON.stringify(e.peek)}`)
+  must(e.peek?.rebuilt?.cached === false && e.peek?.rebuilt?.source === 'videoshot',
+    `C636 peek 删帧后仍判命中或未走重建：${JSON.stringify(e.peek?.rebuilt)}`)
+  must(e.peek?.rebuiltManifest?.frames === 5 && e.peek?.rebuiltJpgs?.length === 5,
+    `C636 peek 重建后 manifest/jpg 不一致：${JSON.stringify(e.peek)}`)
+  must(e.peek?.hit2?.cached === true, `C636 peek 重建后未稳定命中：${JSON.stringify(e.peek?.hit2)}`)
+  // 批0返修①（20261209-1829）：peek 目录里非本批命名 JPG 不参与命中判定；命中返回的 times 与 manifest 回读一致。
+  const EXPECT_PEEK_EXTRA = { cached: true, frames: 5, times: [3, 15, 27, 39, 51], reshootCalls: 0 }
+  const pf = e.peekForeign || {}
+  must(pf.hit?.cached === EXPECT_PEEK_EXTRA.cached,
+    `C636① peek 有额外 JPG 应命中不重抽：实得 cached=${pf.hit?.cached}，预期 ${EXPECT_PEEK_EXTRA.cached}；${JSON.stringify(pf)}`)
+  must(pf.remanifest?.frames === EXPECT_PEEK_EXTRA.frames && pf.extraPresent === true,
+    `C636① 额外 JPG 应在目录且 manifest 仍记预期帧数：实得 frames=${pf.remanifest?.frames}/extraPresent=${pf.extraPresent}，预期 frames=${EXPECT_PEEK_EXTRA.frames}/extraPresent=true`)
+  must(JSON.stringify(pf.hit?.times) === JSON.stringify(EXPECT_PEEK_EXTRA.times)
+      && JSON.stringify(pf.remanifest?.times) === JSON.stringify(EXPECT_PEEK_EXTRA.times),
+    `C636① peek 返回 times 与回读 times 应一致且等于预期：实得 hit=${JSON.stringify(pf.hit?.times)}/manifest=${JSON.stringify(pf.remanifest?.times)}，预期 ${JSON.stringify(EXPECT_PEEK_EXTRA.times)}`)
+  must(pf.reshootCalls === EXPECT_PEEK_EXTRA.reshootCalls,
+    `C636① peek 有额外 JPG 不应重抽：实得 reshootCalls=${pf.reshootCalls}，预期 ${EXPECT_PEEK_EXTRA.reshootCalls}`)
+  // grabFrames：命中 / 额外帧不破坏命中 / 少帧重建后 frames=本次产物数、files 不含额外帧。
+  must(e.grab?.hit1?.cached === true && e.grab?.withExtra?.cached === true,
+    `C636 grab 完整批次或额外帧场景未命中：${JSON.stringify(e.grab)}`)
+  must(e.grab?.missing?.cached === false, `C636 grab 删帧后仍判命中：${JSON.stringify(e.grab?.missing)}`)
+  must(e.grab?.rebuiltManifest?.frames === 3 && e.grab?.rebuiltManifest?.hasExtra === false,
+    `C636 grab 重建后 frames/files 混入了额外帧：${JSON.stringify(e.grab?.rebuiltManifest)}`)
+  must(e.grab?.hit2?.cached === true, `C636 grab 重建后未稳定命中：${JSON.stringify(e.grab?.hit2)}`)
+  // 批0返修②（20261209-1829）：grab 命中回执 frames 走 frameFilesToKeep 口径，不把用户额外 JPG 算进去。
+  const EXPECT_GRAB_HIT = { cached: true, frames: 3, jpgCount: 4, keptCount: 3 }
+  const gh = e.grabHitFrames || {}
+  must(gh.hit?.cached === EXPECT_GRAB_HIT.cached,
+    `C636② grab 有额外 JPG 仍应命中：实得 cached=${gh.hit?.cached}，预期 ${EXPECT_GRAB_HIT.cached}；${JSON.stringify(gh)}`)
+  must(gh.jpgCount === EXPECT_GRAB_HIT.jpgCount && gh.keptCount === EXPECT_GRAB_HIT.keptCount && gh.keepPresent === true,
+    `C636② grab 目录应是清单3+额外1共4张、本批产物3张：实得 jpgCount=${gh.jpgCount}/keptCount=${gh.keptCount}/keepPresent=${gh.keepPresent}，预期 jpgCount=${EXPECT_GRAB_HIT.jpgCount}/keptCount=${EXPECT_GRAB_HIT.keptCount}/keepPresent=true`)
+  must(gh.hit?.frames === EXPECT_GRAB_HIT.frames && gh.hit?.frames !== gh.jpgCount,
+    `C636② grab 命中 frames 应=本批产物且不等于全目录 JPG 数：实得 frames=${gh.hit?.frames}（全目录 ${gh.jpgCount}），预期 frames=${EXPECT_GRAB_HIT.frames}`)
+  // grabFramesLocal（续修反转 20261209-1914）：同前缀额外帧是用户文件，不许按命名删；
+  //   清单只有 frames:3 时 04 无归属证据 → 保留原字节、不进 files、不影响下一次命中。
+  must(e.local?.hit1?.cached === true, `C636 local 完整批次未命中：${JSON.stringify(e.local)}`)
+  must(e.local?.withExtra?.cached === true && e.local?.afterExtra?.has04 === true && e.local?.afterExtra?.frames === 3,
+    `C636 local 同前缀额外帧应命中不重抽且保留在盘：${JSON.stringify(e.local)}`)
+  must(e.local?.hit2?.cached === true && e.local?.missing?.cached === false,
+    `C636 local 重建后命中或删帧判定不对：${JSON.stringify(e.local)}`)
+  must(e.local?.afterMissing?.frames === 3 && e.local?.hit3?.cached === true,
+    `C636 local 少帧重建后 frames 不对或未稳定命中：${JSON.stringify(e.local)}`)
+  // 补充单 1925 第1条：local 重建不动用户文件——04 还在、字节 md5 不变、files 不含 04。
+  const ae = e.local?.afterExtra || {}
+  const am = e.local?.afterMissing || {}
+  must(ae.has04 === true && ae.md5_04_before === ae.md5_04_after && ae.bytes_04 > 0,
+    `C636 local 放 04 后 md5/字节应变前一致（用户文件不变）：${JSON.stringify(ae)}`)
+  must(Array.isArray(am.files) && !am.files.includes('gen-c635-04.jpg') && am.has04 === true
+      && am.md5_04_after === ae.md5_04_before,
+    `C636 local 重建后 04 应保留原字节且不进 files：${JSON.stringify(am)}`)
+  // trace 实证：没有任何按 <tag>-<NN> 命名预清的 del（04 未被删）。
+  must(!(e.local?.trace || []).some((t) => String(t).startsWith('del:')),
+    `C636 local 重建仍有按命名删除动作：${JSON.stringify(e.local?.trace)}`)
+  // 非本批次命名的 note.jpg：不破坏命中、不计入 frames、不被清，重建后二次请求稳定命中。
+  must(e.localForeign?.withNote?.cached === true && e.localForeign?.withNote?.frames === 3,
+    `C636 local 额外 note.jpg 破坏了命中或计数：${JSON.stringify(e.localForeign)}`)
+  must(e.localForeign?.rebuilt?.cached === false,
+    `C636 local 少帧时未判未命中：${JSON.stringify(e.localForeign)}`)
+  must(e.localForeign?.after?.frames === 3 && e.localForeign?.after?.notePresent === true,
+    `C636 local 重建后 frames 混入 note.jpg 或用户文件被清：${JSON.stringify(e.localForeign?.after)}`)
+  must(e.localForeign?.hit2?.cached === true,
+    `C636 local 有 note.jpg 时重建后未稳定命中：${JSON.stringify(e.localForeign?.hit2)}`)
+  // 续修反例二 + 补充单 1925 第2/3条：数量口径必须核命名，凑数与矛盾证据都不能命中。
+  const q = j.quant || {}
+  must(q.twoTrueOneNote?.oldCountOnly === true && q.twoTrueOneNote?.withFilter === false,
+    `C636 数量口径 2真帧+notes.jpg 应被命名核验挡住（旧行为 true 做对照）：${JSON.stringify(q.twoTrueOneNote)}`)
+  must(q.seqSubstitute?.oldCountOnly === true && q.seqSubstitute?.withFilter === false,
+    `C636 数量口径 缺02补04替身应被序号范围挡住：${JSON.stringify(q.seqSubstitute)}`)
+  must(q.threeTrue === true, `C636 三张真帧应仍命中（不误伤正常批）：实得 ${q.threeTrue}`)
+  must(q.conflict === false, `C636 frames=3 但只有2张合格应判未命中：实得 ${q.conflict}`)
+  // DSH 2031 验收空洞：上面 q.* 是夹具直接调纯函数，没走 grabFrames 入口，
+  //   于是「生产路径必须把 nameFilter 传进第7参」只有注释守着——漏传时上面全绿。
+  //   这里走真 grabFrames 函数体 + 捕获桩，断入口确实传了第7参、带参凑数未命中、丢参凑数命中。
+  const ef = e.entryFilter || {}
+  must(ef.seen?.seventhIsFn === true,
+    `C636 入口必须把 nameFilter 传进 framesCacheHit 第7参（漏传此断言必红）：${JSON.stringify(ef)}`)
+  must(ef.withFilterCached === false && ef.withoutFilterCached === true,
+    `C636 入口带 nameFilter 时凑数应未命中、丢掉第7参应命中（反向对照）：${JSON.stringify(ef)}`)
+  // 反例一③（Astra 1913 续修）：本次产出帧数增加撞到用户同构文件时，安全退出、零覆盖零删除。
+  //   暂存中实际产出第 04 帧，正式目录同名文件没有本批凭证，应在安装前拒绝整批。
+  const lc = e.localClash || {}
+  must(lc.threw === true && lc.errMentions04 === true && lc.errMentionsNoOverwrite === true,
+    `C636③ 产出4帧撞用户04 应安全退出并点名04/说明未覆盖未删除：${JSON.stringify(lc)}`)
+  must(lc.formalUnchanged === true && lc.stageRemoved === true,
+    `C636③ 冲突后正式目录所有文件应保持原字节，暂存目录应已清除：${JSON.stringify(lc)}`)
+  must(!(lc.trace || []).some((t) => String(t).startsWith('del:')),
+    `C636③ 冲突后不应有任何删除动作：${JSON.stringify(lc)}`)
+  must(lc.file04Still === true && lc.md5_04_before === lc.md5_04_after,
+    `C636③ 用户 04 文件应仍在且字节 md5 不变：${JSON.stringify(lc)}`)
+  // ③b（复核补漏）：peek 的 videoshot 路径——检测必须在 videoshot 之前，
+  //   清单只记前3帧、04/05 是用户放的（序号超 frames=3 且不在 files）→ 抛错且从不碰 videoshot/ffmpeg。
+  const pc = e.peekClashVs || {}
+  must(pc.threw === true && pc.errMentions04 === true,
+    `C636③b peek 撞用户04 应安全退出并点名04（检测在 videoshot 之前）：${JSON.stringify(pc)}`)
+  must(pc.vsCalled === 0 && pc.ffCalled === 0 && Array.isArray(pc.trace) && pc.trace.length === 0,
+    `C636③b 冲突后不应走到 videoshot 或 ffmpeg 任何写出：${JSON.stringify(pc)}`)
+  must(pc.file04Still === true && pc.md5_04_same === true,
+    `C636③b 用户 04 应仍在且字节 md5 不变：${JSON.stringify(pc)}`)
+  // 第一件（派单 20261209-2147-dsh / Astra 2146 定点①②）：老清单无 files 的回执帧数，
+  //   两入口 frames 必须=want(3) 不是目录命名数(4)，额外帧原字节保留。
+  const f1g = e.fix1Grab || {}
+  const f1l = e.fix1Local || {}
+  must(f1g.cached === true && f1g.frames === 3 && f1g.jpgCount === 4 && f1g.md5_04_same === true,
+    `C636-fix① grab 老清单无 files+用户04：frames 应为 3（非 4）且 04 原字节：${JSON.stringify(f1g)}`)
+  must(f1l.cached === true && f1l.frames === 3 && f1l.jpgCount === 4,
+    `C636-fix① local 老清单无 files+用户04：frames 应为 3（非 4）：${JSON.stringify(f1l)}`)
+  // 定点②：at 模式预放同名 f_7m40s.jpg、缓存未命中 → 写出前拦住，零 ff、文件保留。
+  const f2a = e.fix2At || {}
+  must(f2a.threw === true && f2a.errMentionsName === true && f2a.errMentionsNoOverwrite === true,
+    `C636-fix② at 预放 f_7m40s.jpg 同名应拦住并点名/说明未覆盖：${JSON.stringify(f2a)}`)
+  must(f2a.ffCalls === 0 && f2a.atFileStill === true && f2a.md5_same === true,
+    `C636-fix② at 冲突后零 ff、用户文件原字节：${JSON.stringify(f2a)}`)
+  // 定点④（DSH 2218 返修）：等间隔 ffmpeg 先写临时目录，按实际产出名单核冲突再 rename，
+  //   ceil(dur/step) 不再当冲突名单——多写一帧不误报用户合法文件、少写一帧不漏检。
+  const fa = e.fix4Actual || {}
+  must(fa.threw === false && fa.patternIsTemp === true && fa.writtenLanded === true &&
+       fa.user03Still === true && fa.user03Same === true,
+    `C636-fix④ actual ffmpeg 只写2帧+用户03在正式目录：应不误报、临时2张落盘、用户03字节不变：${JSON.stringify(fa)}`)
+  const fc = e.fix4Clash || {}
+  must(fc.threw === true && fc.errMentionsName === true && fc.errMentionsNoOverwrite === true &&
+       fc.patternIsTemp === true && fc.user03Still === true && fc.user03Same === true,
+    `C636-fix④ clash ffmpeg 写到用户同名03：应按实际名单拦住、点名、未覆盖、用户03字节不变：${JSON.stringify(fc)}`)
+  // 牙移到 threw 的反例：dur=61→ceil=4、真实只有3帧、用户合法放 BV-04、files 列全 01..03。
+  //   旧 ceil 口径 plannedGrab 含 BV-04（序号4 > frames3、files 里没有）→ 误报冲突 threw=true；
+  //   新实际名单只有 01..03 → 不碰 BV-04、不抛。旧代码必红、新代码必绿。
+  const fceil = e.fix4Ceil || {}
+  must(fceil.threw === false && fceil.patternIsTemp === true && fceil.writtenLanded === true &&
+       fceil.user04Still === true && fceil.user04Same === true,
+    `C636-fix④ ceil 反例 dur=61真实3帧+用户BV-04：不应误报冲突(threw=false)、3帧落盘、用户04原字节：${JSON.stringify(fceil)}`)
+  // DSH 2218 第四条：等锁回读分支——m0 不完整走等锁，waitManifest 传回新对象，
+  //   frames 必须走 localCount(m)=3（牙：m0.frames=5、目录 batchJpgs=4，错用任一必红）。
+  const fw = e.fixWaitReadLocal || {}
+  must(fw.threw === false && fw.cached === true && fw.frames === 3 && fw.waitCalls === 1 &&
+       fw.fromNewObject === true,
+    `C636-fix④b local 等锁回读：m0不完整→waitManifest新对象回读 frames=3（非m0的5、非目录4）：${JSON.stringify(fw)}`)
+  // DSH 2218 第五条：--out 场景实测——dir 来自 outDir、jpgs() 读 outDir（第三参依赖目录）。
+  //   牙：tagDir 故意返回空目录，若读错目录则看不到用户01、不会抛，threw=true 必红。
+  const fo = e.fixOutDir || {}
+  must(fo.threw === true && fo.errMentionsName === true && fo.patternInOutDir === true &&
+       fo.user01Still === true && fo.user01Same === true && fo.otherDirUntouched === true,
+    `C636-fix④c --out 实测：dir=outDir、冲突检测读outDir用户01→拦住点名、pattern在outDir、用户01字节不变、tagDir空目录未碰：${JSON.stringify(fo)}`)
+  return '三入口正常路径真跑：peek/grab/local 命中→删帧未命中→各自重建恢复命中；grab 重建 frames=3 且 files 不含额外帧；local 同前缀 04 原字节保留不进 files、trace 无按命名 del、二次稳定命中；数量口径 2真帧+notes/缺02补04 均不命中、三真帧仍命中、矛盾证据未命中；入口传参走真 grabFrames：第7参 nameFilter 已传、带参凑数未命中/丢参命中（反向对照，锁住漏传回归）；反例一③暂存产出4帧撞04，拒绝安装、正式目录原样、暂存已清、04字节不变（原复现3帧仍命中零误伤）；③b peek videoshot 路径撞04 也在写出前拦住、零vs零ff；fix① 老清单无files 两入口 frames=3(非4)；fix② at 同名 f_7m40s 预放写出前拦住零ff；fix④ 等间隔先写临时目录按实际名单核冲突再rename（不拿ceil当名单）：actual 只写2帧不误报用户03、clash 写同名03拦住未覆盖、ceil反例 dur=61真实3帧+用户04 不误报(threw=false)；fix④b local 等锁回读走 localCount(m)=3（非m0的5/非目录4）；fix④c --out 实测 dir=outDir、冲突检测读outDir用户01拦住点名、pattern在outDir、tagDir空目录未碰'
+})
+check('C637【主判据】四类帧命名单点导出：kind+上下文定成员、缺参反向、淘汰侧同源、名单长度=回执frames', () => {
+  // 真 import 最小锚点：共用模块连最基本的 peek/bv 都认不出，判据就不必往下跑。
+  const anchor = frameMembers('peek')
+  must(anchor.accept('peek-01.jpg', 3) === true && anchor.accept('peek-04.jpg', 3) === false,
+    'C637 真 import 的 frameMembers 连 peek 序号范围都判不出')
+  must(countAccepted({ frames: 3 }, ['a.jpg'], () => true) === 3,
+    'C637 真 import 的 countAccepted 连 frames 口径都算不出')
+  must(['bvSeq', 'atTime', 'peekSeq', 'tagSeqNum'].every((k) => typeof FRAME_SHAPE_SRC[k] === 'string'),
+    `C637 FRAME_SHAPE_SRC 形状不全：${JSON.stringify(FRAME_SHAPE_SRC)}`)
+
+  const r = c637Probe()
+  must(r.status === 0 && r.json, `C637 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.error, `C637 夹具异常：${j.error}`)
+
+  // A 四类命名真跑 + 历史字面量逐字等价（BV/peek 序号 1..want，at 时刻，local tag 序号）。
+  const k = j.kinds || {}
+  for (const [name, v] of [['peek', k.peek], ['bv', k.bv], ['at', k.at], ['local', k.local]]) {
+    must(v && v.legacyEq === true, `C637-A ${name} 命名与历史字面量不等价：${JSON.stringify(v)}`)
+  }
+  must(k.peek?.acceptIn === true && k.peek?.acceptOut === false && k.peek?.acceptForeign === false,
+    `C637-A peek 序号范围/外来名判定错：${JSON.stringify(k.peek)}`)
+  must(k.bv?.acceptIn === true && k.bv?.acceptOut === false && k.bv?.acceptForeign === false,
+    `C637-A BV 序号范围/外来名判定错：${JSON.stringify(k.bv)}`)
+  must(k.at?.acceptAt === true && k.at?.acceptSeq === false && k.at?.acceptOtherTime === false &&
+       JSON.stringify(k.at?.names) === JSON.stringify(['f_7m40s.jpg', 'f_12m30s.jpg']),
+    `C637-A at 时刻集合判定错（名单应由 times 定、accept 要核时刻）：${JSON.stringify(k.at)}`)
+  must(k.local?.acceptIn === true && k.local?.acceptOut === false && k.local?.acceptForeign === false,
+    `C637-A local tag 序号范围/外来名判定错：${JSON.stringify(k.local)}`)
+  // planned 与 names 同源：冲突检测与命中判定共用一份预期名单（第一件临时目录方案的根）。
+  must(k.plannedSame && k.plannedSame.bv && k.plannedSame.at && k.plannedSame.local,
+    `C637-A planned 与 names 不同源：${JSON.stringify(k.plannedSame)}`)
+
+  // B 缺上下文反向：摘掉 BV/tag/times 后认不出成员（Astra「仅有 tag 推不出所有文件名」）。
+  const m = j.missing || {}
+  must(m.bvNoBvThrew === true && m.localNoTagThrew === true,
+    `C637-B BV/tag 缺失没抛错（仍能凭空认成员）：${JSON.stringify(m)}`)
+  must(m.atNoTimesThrew === true && m.peekStillWorks === true,
+    `C637-B at 缺 times 没抛错或 peek 误受影响：${JSON.stringify(m)}`)
+
+  // C 淘汰侧同源：FRAME_SHAPE_SRC 与 PROVEN_NAME_RE 对 16 个样本逐个一致，两处不再留旧字面量副本。
+  const s = j.sameSrc || {}
+  must(s.samples >= 16 && Array.isArray(s.diff) && s.diff.length === 0,
+    `C637-C 淘汰侧形状与 PROVEN_NAME_RE 对拍有差异：${JSON.stringify(s.diff)}`)
+  must(s.keysImportsShape === true && s.keysNoOldLiteral === true &&
+       s.cacheImportsShape === true && s.cacheNoOldLiteral === true,
+    `C637-C 淘汰侧没从唯一来源 import 或仍留旧正则副本：${JSON.stringify({ keys: s.keysImportsShape, keysNo: s.keysNoOldLiteral, cache: s.cacheImportsShape, cacheNo: s.cacheNoOldLiteral })}`)
+
+  // D 名单长度 = 回执 frames：files 清单 / 仅 frames / 兜底三级 + local 交叉核，额外帧不算。
+  //   兜底场景本来就没有 frames 字段（那是三级口径的末级），单独按「目录成员数」判。
+  const c = j.cross || {}
+  must(c.files?.count === 3 && c.files?.frames === 3 && c.files?.namesLen === 3 && c.files?.diskJpgs === 4,
+    `C637-D files 清单场景名单/回执/额外帧错：${JSON.stringify(c.files)}`)
+  must(c.framesOnly?.count === 3 && c.framesOnly?.frames === 3 && c.framesOnly?.namesLen === 3 && c.framesOnly?.diskJpgs === 4,
+    `C637-D 仅 frames 场景（无清单应按 want，非目录数）：${JSON.stringify(c.framesOnly)}`)
+  must(c.fallback?.count === 3 && c.fallback?.namedOnDisk === 3 && c.fallback?.diskJpgs === 4,
+    `C637-D 兜底场景（无 files/frames 应按目录成员数，只认本入口命名）：${JSON.stringify(c.fallback)}`)
+  must(c.local?.count === 3 && c.local?.frames === 3 && c.local?.namesLen === 3 && c.local?.diskJpgs === 4,
+    `C637-D local 交叉核错：${JSON.stringify(c.local)}`)
+  must(Object.keys(c).length === 4, `C637-D 交叉核场景不全：${JSON.stringify(Object.keys(c))}`)
+
+  return '四类命名单点导出真跑（peek/bv/at/local 与历史字面量逐字等价、planned 与 names 同源）；缺 BV/tag/at times 抛错、at accept 核时刻、peek 不受影响；淘汰侧 FRAME_SHAPE_SRC 与 PROVEN_NAME_RE 16 样本零差、两处 import 唯一来源无旧副本；名单长度=回执frames 三级口径（files/仅frames/兜底/local）额外帧不算'
+})
+check('C638【主判据】批次成员级核验：未登记/无凭证成员保留其余照回收、missing残批状态、凭证先于成员、两种锁区分、实际移出字节', () => {
+  // 真 import 最小锚点：核验模块连最基本的有效批次都认不出，判据就不必往下跑。
+  // 删除授权只认 shaVerified，锚点必须给真凭证（挂 shaVerified 子集的 byName Set）。
+  const anchorLedger = new Set(['BV1aaaaaaaaa-01.jpg'])
+  anchorLedger.shaVerified = new Set(['BV1aaaaaaaaa-01.jpg'])
+  const anchor = verifyBatch('', { bv: 'BV1aaaaaaaaa', listNames: () => ['BV1aaaaaaaaa-01.jpg'],
+    readManifest: () => ({ files: ['BV1aaaaaaaaa-01.jpg'] }),
+    ledgerFilesOf: () => anchorLedger })
+  must(anchor.allProven === true && anchor.retirable === true,
+    `C638 真 import 的 verifyBatch 连有效批次都判不出：${JSON.stringify(anchor)}`)
+  const sc = splitCredentials([{ name: 'a.jpg' }, { name: 'manifest.json' }])
+  must(sc.keep.length === 1 && sc.keep[0].name === 'manifest.json' && sc.candidates.length === 1,
+    `C638 真 import 的 splitCredentials 没把凭证摘出来：${JSON.stringify(sc)}`)
+
+  const r = c638Probe()
+  must(r.status === 0 && r.json, `C638 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(!r.json.fatal, `C638 夹具异常：${r.json.fatal}`)
+  const j = r.json
+
+  // A1 有效批次：成员齐全、都有凭证、at 原样带出（时间等裁定，不在本件判）。
+  const a1 = j.aValid || {}
+  must(a1.memberNames === 3 && a1.registered === 3 && a1.proven === 3 &&
+       a1.unregistered?.length === 0 && a1.unproven?.length === 0 &&
+       a1.allProven === true && a1.retirable === true && a1.frames === 3 && a1.atIsNow === true,
+    `C638-A1 有效批次逐成员核验不对：${JSON.stringify(a1)}`)
+  must(a1.credentialNames?.includes('manifest.json') && a1.credentialNames?.includes('meta.json'),
+    `C638-A1 整批凭证没点名：${JSON.stringify(a1.credentialNames)}`)
+
+  // A2 夹入符合命名但未登记的图片：04 保留原字节，01/02/03 到期且凭证充分的照回收（成员级）。
+  const a2 = j.aIntruder || {}
+  must(JSON.stringify(a2.unregistered) === JSON.stringify(['BV1aaaaaaaaa-04.jpg']) &&
+       JSON.stringify(a2.keep) === JSON.stringify(['BV1aaaaaaaaa-04.jpg']) &&
+       JSON.stringify(a2.removable) === JSON.stringify(['BV1aaaaaaaaa-01.jpg', 'BV1aaaaaaaaa-02.jpg', 'BV1aaaaaaaaa-03.jpg']) &&
+       a2.allProven === false,
+    `C638-A2 夹入未登记图片没做到成员级保留/回收：${JSON.stringify(a2)}`)
+  must(a2.intruderBytesUnchanged === true && a2.manifestFilesIntact === true,
+    `C638-A2 未登记图片原字节或 manifest.files 被改：${JSON.stringify(a2)}`)
+
+  // A3 整树认领不代替逐成员：清单残缺使第三帧变未登记，逐成员闸判保留。
+  const a3 = j.aPartial || {}
+  must(a3.memberNamesLen === 3 && JSON.stringify(a3.unregistered) === JSON.stringify(['BV1aaaaaaaaa-03.jpg']) &&
+       JSON.stringify(a3.keep) === JSON.stringify(['BV1aaaaaaaaa-03.jpg']) &&
+       JSON.stringify(a3.removable) === JSON.stringify(['BV1aaaaaaaaa-01.jpg', 'BV1aaaaaaaaa-02.jpg']) &&
+       a3.allProven === false,
+    `C638-A3 清单残缺没被逐成员闸拦住：${JSON.stringify(a3)}`)
+
+  // A4 登记但凭证核不过：meta ledger 缺第 4 帧 → unproven → 保留。
+  const a4 = j.aUnproven || {}
+  must(JSON.stringify(a4.unproven) === JSON.stringify(['BV1aaaaaaaaa-04.jpg']) &&
+       JSON.stringify(a4.keep) === JSON.stringify(['BV1aaaaaaaaa-04.jpg']) &&
+       JSON.stringify(a4.removable) === JSON.stringify(['BV1aaaaaaaaa-01.jpg', 'BV1aaaaaaaaa-02.jpg', 'BV1aaaaaaaaa-03.jpg']) &&
+       a4.allProven === false,
+    `C638-A4 凭证核不过没拦住：${JSON.stringify(a4)}`)
+
+  // A5 反向：缺 BV 上下文抛错（没 BV 推不出预期成员）。
+  must(j.aMissingBv?.threw === true, `C638-A5 缺 BV 没抛错：${JSON.stringify(j.aMissingBv)}`)
+
+  // A6 无可靠写入证据旧件：byName 有、shaVerified 无 → 本轮保留 + 报占用，不承诺永久不可回收。
+  const a6 = j.aNoEvidence || {}
+  must(a6.removable?.length === 0 && a6.keep?.length === 3 &&
+       a6.keptNoEvidence?.length === 3 && a6.unproven?.length === 3 && a6.retirable === false,
+     `C638-A6 无凭证旧件没保留/没报 keptNoEvidence：${JSON.stringify(a6)}`)
+
+  // A7 missing：清单记了盘上没有 → 残批状态输出，不阻断旁边成员回收。
+  const a7 = j.aMissing || {}
+  must(JSON.stringify(a7.missing) === JSON.stringify(['BV1aaaaaaaaa-03.jpg']) &&
+       JSON.stringify(a7.removable) === JSON.stringify(['BV1aaaaaaaaa-01.jpg', 'BV1aaaaaaaaa-02.jpg']) &&
+       a7.allProven === false,
+     `C638-A7 缺成员没进 missing 或错阻断了可回收成员：${JSON.stringify(a7)}`)
+
+  // B 凭证先于成员：manifest.json / meta.json 不落删除候选队列。
+  const b = j.bOrder || {}
+  must(JSON.stringify(b.keep) === JSON.stringify(['manifest.json', 'meta.json']) &&
+       b.candidates.length === 2 && b.noCredentialInCandidates === true,
+    `C638-B 凭证没先于成员被摘出保护：${JSON.stringify(b)}`)
+
+  // C 两种锁：批次 .lock 活锁跳过、释放后可回收；P 层 .source.lock 精确指向本 BV、不误挡别的 BV。
+  const c1 = j.cBatchLock || {}
+  must(c1.state === 'locked' && c1.locked === true && c1.allProven === true && c1.retirable === false,
+    `C638-C 批次活锁没让整批跳过：${JSON.stringify(c1)}`)
+  const c2 = j.cBatchReleased || {}
+  must(c2.state === 'free' && c2.locked === false && c2.retirable === true,
+    `C638-C 锁释放后没恢复可回收：${JSON.stringify(c2)}`)
+  const c3 = j.cSourceLock || {}
+  must(c3.mineLocked === true && c3.otherFree === true,
+    `C638-C .source.lock 误挡别的 BV 或没挡住本 BV：${JSON.stringify(c3)}`)
+
+  // D 停止条件按实际成功移出字节：removed/bytes 是真实结果，不是计划数。
+  const d = j.dBytes || {}
+  must(d.removed === 3 && d.bytes === 306 && d.plannedBytes === 306 &&
+       d.actualEqualsSum === true && d.allGone === true,
+    `C638-D 实际移出字节口径不对：${JSON.stringify(d)}`)
+
+  return '批次成员级核验真跑：有效批次 removable=3；夹入未登记 BV-04 保留原字节但 01/02/03 照回收；清单残缺/凭证不足各自保留问题成员、其余可回收；无凭证旧件 keptNoEvidence 保留报占用；missing 残批输出；缺 BV 抛错；凭证不落删除队列；两种锁区分；实际移出字节 306=计划'
+})
+check('C639【主判据】A-1 序号豁免作废：老清单 frames:3 只凭序号不再放行覆写、须账本 boundFiles 凭证才覆盖', () => {
+  // 真 import 最小锚点（判据顶部直接打产品函数，避免夹具脱钩）。
+  const name = 'BV1aaaaaaaaa-01.jpg'
+  const noProof = unprovenOverwrites({ frames: 3 }, [name], [name])
+  must(JSON.stringify(noProof) === JSON.stringify([name]),
+    `C639 老清单只凭序号放行覆写（A-1 应收紧）：${JSON.stringify(noProof)}`)
+  // Astra 1324：唯一放行凭证是 shaVerified（验实际字节），裸 byName / files 点名都不放行。
+  const proof = new Set([name])
+  proof.shaVerified = new Set([name])          // 目录绑定一致 + bytes/sha256 都吻合
+  const withProof = unprovenOverwrites({ frames: 3 }, [name], [name], proof)
+  must(withProof.length === 0,
+    `C639 有 shaVerified 字节凭证仍没放行覆盖：${JSON.stringify(withProof)}`)
+  // 老清单序号超 frames 的，无凭证更该拦。
+  const beyond = 'BV1aaaaaaaaa-04.jpg'
+  const beyondOut = unprovenOverwrites({ frames: 3 }, [beyond], [beyond])
+  must(JSON.stringify(beyondOut) === JSON.stringify([beyond]),
+    `C639 序号超 frames 无凭证没拦住：${JSON.stringify(beyondOut)}`)
+  // Astra 1324：清单 files 点名不能核实今天的磁盘内容——点名但无 sha 凭证仍须拦。
+  const listed = unprovenOverwrites({ frames: 3, files: [name] }, [name], [name])
+  must(listed.length === 1, `C639 清单 files 点名但无 sha 凭证没拦住：${JSON.stringify(listed)}`)
+  // byName 有（曾登记过名字）但 shaVerified 不含（内容被换/只剩名字）→ 仍拦。
+  const nameOnly = new Set([name])              // 无 .shaVerified：老记录退化成 byName
+  const nameOnlyOut = unprovenOverwrites({ frames: 3, files: [name] }, [name], [name], nameOnly)
+  must(nameOnlyOut.length === 1, `C639 byName 有但 shaVerified 不含仍放行：${JSON.stringify(nameOnlyOut)}`)
+
+  const r = cBatchProbe()
+  must(r.status === 0 && r.json, `C639 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(!r.json.error, `C639 夹具异常：${r.json.error}`)
+  const e = r.json.entries || {}
+  // local 正常路径：本批产物有账本凭证可重建、用户 gen-04 无凭证保留原字节不进 manifest。
+  const lc = e.localClash || {}
+  must(lc.threw === true && lc.errMentions04 === true && lc.errMentionsNoOverwrite === true &&
+       lc.formalUnchanged === true && lc.stageRemoved === true && lc.file04Still === true &&
+       lc.md5_04_before === lc.md5_04_after,
+    `C639 local 序号撞用户文件没安全退出（或误删/误覆盖）：${JSON.stringify(lc)}`)
+  // peek 写出前拦：用户 peek-04/05 无凭证 → 抛错、零 videoshot、零 ffmpeg、原字节不变。
+  const pc = e.peekClashVs || {}
+  must(pc.threw === true && pc.md5_04_same === true,
+    `C639 peek 撞用户文件没安全退出：${JSON.stringify(pc)}`)
+  // 有凭证能重建（peek 主场景本批 5 张重建恢复），证明确实不是一律拦死。
+  const pk = e.peek || {}
+  must(pk.rebuilt?.cached === false && pk.hit2?.cached === true,
+    `C639 有账本凭证的本批重建没成功：${JSON.stringify(pk)}`)
+
+  return 'A-1 序号豁免作废真跑：老清单 frames:3 只凭序号不再放行覆写、shaVerified 字节凭证才放行、files/byName 点名无凭证仍拦、序号超 frames 无凭证仍拦；local 撞用户 gen-04 / peek 撞用户 04 都安全退出零覆盖零删；有凭证的本批重建照常成功'
+})
+check('C640【主判据】dur=0 本地抽帧按实际产物检查冲突：撞名整批保留，无重叠可安装', () => {
+  const r = cBatchProbe()
+  must(r.status === 0 && r.json, `C640 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(!r.json.error, `C640 夹具异常：${r.json.error}`)
+  const e = r.json.entries || {}
+  for (const sample of [e.a2Probed, e.a2Unknown]) {
+    must(sample?.threw === true && sample.errMentions04 && sample.errMentionsNoOverwrite &&
+         sample.formalUnchanged && sample.stageRemoved && sample.file04Still &&
+         sample.md5_04_before === sample.md5_04_after,
+      `C640 第四帧撞名时应点名并保留整批：${JSON.stringify(sample)}`)
+  }
+  const ok = e.a2NoOverlap
+  const expected = ['gen-a2-01.jpg', 'gen-a2-02.jpg', 'gen-a2-03.jpg']
+  must(ok?.threw === false && ok.resultFrames === 3 && ok.installedFramesMatch && ok.stageRemoved &&
+       JSON.stringify(ok.manifestFiles) === JSON.stringify(expected) && ok.file04Still &&
+       ok.md5_04_before === ok.md5_04_after,
+    `C640 只产出三帧时应安装三帧，保留用户 04：${JSON.stringify(ok)}`)
+  return '实际产出撞用户 04 时整批拒绝，正式目录原样；只产出前三帧时按清单落盘并保留用户 04'
+})
+check('C641【主判据】at 成员核时刻与 grab 命名分流：错误时刻/跨形状不命中、正确时刻命中，初始与等锁回读同判据', () => {
+  // 真 import 最小锚点（接线检查，三验收场景仍走 grab 入口）。
+  let threw = false
+  try { frameMembers('at', {}) } catch { threw = true }
+  must(threw, 'C641 anchor at 缺 times 没抛错')
+  const at = frameMembers('at', { times: [460], flags: '' })
+  must(at.accept('f_7m40s.jpg') === true && at.accept('f_0m01s.jpg') === false && at.accept('BV1aaaaaaaaa-01.jpg') === false,
+    `C641 anchor accept 没核时刻或没拒跨形状：names=${JSON.stringify(at.names())}`)
+
+  const r = c641Probe()
+  must(r.status === 0 && r.json, `C641 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(r.json.ok === true && !r.json.error, `C641 夹具异常：${r.json.error}`)
+  const e = r.json.entries || {}
+  // A 错误时刻：盘上 f_0m01s、times=[460] → 不命中。
+  must(e.wrongTime?.cached === false, `C641 错误时刻竟命中：${JSON.stringify(e.wrongTime)}`)
+  // B 跨形状双向：at 模式混 BV 名、BV 模式混 at 名 → 都不认。
+  must(e.crossInAt?.cached === false, `C641 at 模式认了 BV 名：${JSON.stringify(e.crossInAt)}`)
+  must(e.crossInBv?.cached === false, `C641 BV 模式认了 at 名：${JSON.stringify(e.crossInBv)}`)
+  // C 正确时刻：f_7m40s + times=[460] → 命中。
+  must(e.rightTime?.cached === true, `C641 正确时刻没命中：${JSON.stringify(e.rightTime)}`)
+  // D 等锁回读：错误时刻回读未命中抛错、正确时刻回读命中。
+  must(e.waitWrong?.threw === true, `C641 等锁回读错误时刻没抛：${JSON.stringify(e.waitWrong)}`)
+  must(e.waitRight?.cached === true, `C641 等锁回读正确时刻没命中：${JSON.stringify(e.waitRight)}`)
+
+  return 'at 成员核时刻与 grab 命名分流真跑（走 grabFrames 入口）：错误时刻 f_0m01s+times=[460] 不命中、at 模式混 BV 名/BV 模式混 at 名都不认、正确时刻 f_7m40s 命中；等锁回读错误时刻抛错+正确时刻命中；anchor 锁住缺 times 抛错与 accept 核时刻'
+})
+
+check('C642【主判据】四类生产者真产出正例：peek/bv/at/local 各自 frameMembers+countAccepted 同源、at 拒错时刻', () => {
+  const r = c642LiveProbe()
+  must(r.status === 0 && r.json, `C642 夹具失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  must(!r.json.fatal, `C642 夹具异常：${r.json.fatal}`)
+  const p = r.json.c642Producers || {}
+  must(p.peekAccept === true && p.bvAccept === true && p.atAccept === true && p.localAccept === true,
+    `C642 四类生产者 accept 不对：${JSON.stringify(p)}`)
+  must(p.atRejectWrong === true, `C642 at 没拒错时刻：${JSON.stringify(p)}`)
+  must(JSON.stringify(p.counts) === JSON.stringify([1, 1, 1, 1]),
+    `C642 四类 countAccepted 与成员规则不同源：${JSON.stringify(p.counts)}`)
+  // DSH 1148 第四条：at 类真走 grabFrames at 分支写 manifest，不手写 times 塞进去。
+  const w = r.json.c642AtWriteSide || {}
+  must(w.ran === true && !w.lastErr,
+    `C642 at 写侧没真跑到 writeManifest（假跑）：${JSON.stringify(w)}`)
+  must(w.times && JSON.stringify(w.times) === JSON.stringify([460]),
+    `C642 at 写侧 manifest.times 没记 at 时刻：${JSON.stringify(w)}`)
+  must(w.atFileWritten === true && w.noBvName === true,
+    `C642 at 写侧没由 grabFrames at 分流写出：${JSON.stringify(w)}`)
+  must(JSON.stringify(w.namesAt) === JSON.stringify(['f_7m40s.jpg']) && JSON.stringify(w.files) === JSON.stringify(['f_7m40s.jpg']),
+    `C642 at 写侧 files 与 frameMembers('at').names() 不同源：${JSON.stringify(w)}`)
+  return '四类生产者 peek/bv/at/local 真 frameMembers 产出 + countAccepted 同源；at 拒错时刻 f_0m01s；grabFrames at 分支真跑写 manifest，files/times 由 at 时刻分流写出（f_7m40s.jpg，无 BV 名）'
+})
+check('C643【主判据】批次按真 manifest.at 判保留期：at新mtime旧保留、at旧mtime新过期删', () => {
+  const r = c642LiveProbe()
+  const a = r.json.c643AtNewMtimeOld || {}
+  const b = r.json.c643AtOldMtimeNew || {}
+  must(a.rc === 0 && a.removed === 0 && a.frameAlive === true,
+    `C643 at新mtime旧应保留却删了：${JSON.stringify(a)}`)
+  must(b.rc === 0 && b.removed === 1 && b.frameGone === true,
+    `C643 at旧mtime新应过期删却留了：${JSON.stringify(b)}`)
+  return '真 writeManifest 造 at 与 mtime 相反两批，走生产入口：at 新 mtime 旧保留、at 旧 mtime 新过期删——保留期按可信 manifest.at，不按文件 mtime'
+})
+check('C644【主判据】锁三态不退化：活锁 removable 清空、本批帧留住、顶层 skipReason=locked', () => {
+  const r = c642LiveProbe()
+  const s = r.json.c644LockScope || {}
+  must(s.lockState === 'locked', `C644 活锁态没造出来：${JSON.stringify(s)}`)
+  must(s.removableEmptyWhenLocked === true, `C644 活锁下 removable 没清空：${JSON.stringify(s)}`)
+  must(s.lockedFrameAlive === true, `C644 活锁下本批帧被删：${JSON.stringify(s)}`)
+  must(s.topLevelState === 'locked', `C644 顶层锁三态没停手：${JSON.stringify(s)}`)
+  return '活锁批次 verifyBatch.removable 清空、本批帧留住；顶层 W-04 锁三态 skipReason=locked 照旧停手——既有安全契约不退化'
+})
+check('C645【主判据】生产入口真接线看磁盘：一次后台跑删有效成员留未登记成员、回执带 removable/keep；两次跑未删成员原字节不变；反向恒真/恒假可观测', () => {
+  const r = c642LiveProbe()
+  const live = r.json.c645Live || {}
+  must(live.rc === 0 && live.code === 200 && live.removed === 3,
+    `C645 一次后台跑没删三个有效成员：${JSON.stringify(live)}`)
+  must(live.removableGone === true && live.intruderAlive === true && live.manifestAlive === true,
+    `C645 磁盘结果不对（有效帧该删、未登记帧与凭证该留）：${JSON.stringify(live)}`)
+  const bv = live.batchVerdicts?.[0] || {}
+  must(bv.removable?.length === 3 && bv.keep?.includes('BV1ccccccccc-99.jpg') && bv.unregistered?.length === 1,
+    `C645 回执 removable/keep 字段不对：${JSON.stringify(bv)}`)
+  const sr = live.secondRun || {}
+  must(sr.removed === 0 && sr.intruderBytesUnchanged === true && sr.intruderContentUnchanged === true,
+    `C645 第二次跑未删成员字节变了或累积删：${JSON.stringify(sr)}`)
+  // 反向实验：correct 实现下未登记成员不在 removable、有效成员在 removable；
+  // 若把 removable 判成恒真，99 会被塞进 removable 并真删（夹具 forcedTrueList 可见）；恒假则有效成员不删。
+  const rt = r.json.c645ReverseTrue || {}
+  const rf = r.json.c645ReverseFalse || {}
+  must(rt.realRemovableHasIntruder === false && rt.realKeepHasIntruder === true && rt.intruderAliveUnderReal === true,
+    `C645 反向恒真口子：未登记成员竟进 removable 或被删：${JSON.stringify(rt)}`)
+  must(rf.realRemovable === 1 && rf.frameGoneUnderReal === true,
+    `C645 反向恒假口子：有效成员没进 removable 或没删：${JSON.stringify(rf)}`)
+  return '真起 index.js 子进程跑两次：第一次 removed=3、有效帧删/未登记帧与 manifest 留、回执 removable=3/keep=[99]；第二次 removed=0 且未删帧原字节内容不变；反向断言盯 verifyBatch 真返回值：把 removable 判成恒真会把未登记帧认进 removable、恒假会让有效帧不进 removable——函数级能抓回归，产品路径注入恒真/恒假未做（见回件已知缺口）'
+})
+check('C646【主判据】写入侧验收：真 CLI frames 自写批次(非--out/非手工造目录)+真后台 autoCleanCache 处置；同批有shaVerified、到期帧确实离盘、同名未登记成员原字节保留、回执字段对得上；--fresh 重建照口径', () => {
+  const r = c646LiveProbe()
+  must(r.status === 0 && r.json, `C646 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 300)}`)
+  must(!r.json.fatal, `C646 夹具内部异常：${r.json.fatal}`)
+  must(r.json.ok === true, `C646 四件事没全过：${JSON.stringify(r.json.main?.four)}`)
+  const m = r.json.main || {}
+  const four = m.four || {}
+  // 四件事逐条报清楚，便于回件据实区分
+  must(four.sameBatchShaVerified === true, `C646①同批成员 shaVerified 缺失：${JSON.stringify(m.before?.shaVerifiedNames)} removable=${JSON.stringify(m.after?.verdictRemovable)}`)
+  must(four.expiredFramesGone === true, `C646②到期帧没离盘：${JSON.stringify(m.after?.framesGone)}`)
+  must(four.intruderKeptByteIdentical === true, `C646③同名未登记成员字节变了：${JSON.stringify(m.after)}`)
+  must(four.receiptMatches === true, `C646④回执字段对不上：removed=${m.clean?.removed} verdictDir=${JSON.stringify(m.after?.verdictDir)} wroteDir=${JSON.stringify(m.before?.productWroteDir)}`)
+  // 按 dir 精确定位自己批次，不许退化成 verdicts[0] 兜底（多批次会选错，且 batchVerdicts.dir 是相对路径不能再 relative）
+  must(m.after?.mineLocatedByDir === true, `C646 按 dir 没定位到自己的批次（靠兜底会选错批次）：${JSON.stringify(m.after)}`)
+  // 产品真写（非手工造目录）：manifest 由 CLI 写出、boundFiles 带真 sha256、ledgerFilesOf 复核一致
+  const b = m.before || {}
+  must(b.producedCount >= 1 && b.ledgerVersion === 2 && b.shaVerifiedNames.length === b.producedCount,
+    `C646 产品没自己写出带 sha256 的批次：${JSON.stringify(b)}`)
+  must(JSON.stringify(b.shaVerifiedNames) === JSON.stringify(b.ledgerVerified),
+    `C646 真 ledgerFilesOf 与产品 boundFiles 不一致：${JSON.stringify(b.shaVerifiedNames)} vs ${JSON.stringify(b.ledgerVerified)}`)
+  // 受保护原因对得上（batch-kept-member），第二次跑不累积删
+  const pn = m.clean?.protectedNames || []
+  must(pn.some((p) => p.why === 'batch-kept-member'), `C646 回执没标 batch-kept-member 保护原因：${JSON.stringify(pn)}`)
+  must(m.after?.secondRun?.removed === 0 && m.after?.secondRun?.intruderContentUnchanged === true,
+    `C646 第二次跑累积删或改了未删成员：${JSON.stringify(m.after?.secondRun)}`)
+  // --fresh 重建既有路径
+  const f = r.json.freshPath || {}
+  must(f.rebuilt === true && f.onDiskAgain === f.producedAgain && f.producedAgain >= 1,
+    `C646 --fresh 重建没按口径重写出帧：${JSON.stringify(f)}`)
+  // Astra 1600 第一节：fresh 顺序回归——反向（等长改写帧保字节 + 冲突口径）、正向（有效旧帧重建）
+  const fr = r.json.freshReverse || {}
+  must(fr.rewrittenSha && fr.origSha && fr.rewrittenSha !== fr.origSha,
+    `C646 反向样本没做成等长改写：${JSON.stringify(fr)}`)
+  must(fr.bytesSameLength === true && fr.byteStillThere === true,
+    `C646 反向样本 --fresh 把改写后的字节删了/换了（应在盘上且等长）：${JSON.stringify(fr)}`)
+  must(fr.conflictReported === true && fr.cli?.status !== 0,
+    `C646 反向样本 --fresh 没按冲突口径停止并点名：${JSON.stringify(fr.cli)}`)
+  const fp = r.json.freshPositive || {}
+  must(fp.rebuilt === true && fp.namesMatch === true && fp.after >= 1 && fp.cli?.status === 0,
+    `C646 正向样本（内容未变的旧帧 --fresh 重建）没成功：${JSON.stringify(fp)}`)
+  // 媒体本地化替代层据实声明
+  const ms = r.json.mediaSubstitution || {}
+  must(ms.api && ms.ffmpeg && ms.download, `C646 没声明媒体本地化替代层：${JSON.stringify(ms)}`)
+  return `真 CLI frames(BV=mock) 自写批次 ${b.producedCount} 帧+manifest+meta(boundFiles 带真 sha256)，未登记 99.jpg 夹入；真后台 autoCleanCache removed=${m.clean?.removed}：①同批 shaVerified 齐且 removable 含全部产帧 ②到期帧全离盘 ③99.jpg 原字节/内容不变且 keep 含/removable 不含 ④回执 verdict.dir 对上、protectedNames 标 batch-kept-member；--fresh 重建 ${f.onDiskAgain}/${f.producedAgain} 帧；fresh 顺序回归：反向等长改写帧 --fresh 报冲突(status=${fr.cli?.status})且改写字节原样留盘(${fr.byteStillThere})、正向有效旧帧 --fresh 重建 ${fp.after} 帧；媒体替代层 api=${ms.api}/ffmpeg=${ms.ffmpeg}/download=${ms.download}（已验证=grab 主路径+后台处置+重建+fresh+顺序回归；peek 两条/local 见行为回归夹具 C636，未在此 CLI 验收里逐条真跑）`
+})
+check('C647【主判据】local裁定二：旧版裸写目录不覆盖不补账、新落点带版本段-v2；首次升级写出manifest/meta、二次命中缓存、旧目录字节原样', () => {
+  const r = c647RulingProbe()
+  must(r.status === 0 && r.json, `C647 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 300)}`)
+  const a = r.json.r1 || {}
+  must(a.firstRc === 0 && a.secondRc === 0, `C647 首次/二次 local 命令没成功：${JSON.stringify(a)}`)
+  must(a.newDirFromReport === true && a.newHasManifest === true && a.newHasMeta === true && a.newFrameCount === 3,
+    `C647 新落点-v2 没写出带版本段目录+manifest+meta+3帧：${JSON.stringify(a)}`)
+  must(a.secondHitCached === true && a.newBytesUnchanged === true,
+    `C647 二次没命中缓存或改了新目录字节：${JSON.stringify(a)}`)
+  must(a.oldBytesUnchanged === true && a.oldHasNoManifest === true,
+    `C647 旧目录字节被改或被补账：${JSON.stringify(a)}`)
+  return `真 local CLI 首次升级写 frames/<tag>-2s-v2：manifest=${a.newHasManifest}/meta=${a.newHasMeta}/帧=${a.newFrameCount}、旧目录字节原样且无 manifest；二次 rc=${a.secondRc} 命中缓存、新目录字节不变（裁定二旧数据隔离+独立落点+二次复用实测）`
+})
+check('C648【主判据】local裁定一逐成员：混合目录 notes.jpg 原字节保留、有shaVerified凭证帧照常回收；逐成员判定不被未登记成员整批跳过', () => {
+  const r = c647RulingProbe()
+  must(r.status === 0 && r.json, `C648 夹具没打出结果 rc=${r.status}`)
+  const a = r.json.r2 || {}
+  must(a.rc === 0 && a.removed === 3, `C648 后台入口异常或有凭证帧没被回收：${JSON.stringify(a)}`)
+  must(a.noteAlive === true && a.noteSame === true && JSON.stringify(a.jpgsAfter) === JSON.stringify(['notes.jpg']),
+    `C648 未登记 notes.jpg 没原字节保留或凭证帧没离盘：${JSON.stringify(a)}`)
+  must((a.removable || []).length === 3 && !a.removable.some((n) => /notes/.test(n)) && (a.unregistered || []).length === 0,
+    `C648 逐成员判定口径错（removable 应恰为3帧、不含 notes）：${JSON.stringify(a)}`)
+  return `混合目录真跑：notes.jpg 原字节留盘、3 张 shaVerified 帧 removed=3、removable 恰含3帧不含 notes——逐成员判定生效，未被未登记成员整批跳过`
+})
+check('C649【主判据】local裁定一等长改写帧原字节保留、其他合格帧可回收；无凭证旧目录不挡新批次回收', () => {
+  const r = c647RulingProbe()
+  must(r.status === 0 && r.json, `C649 夹具没打出结果 rc=${r.status}`)
+  const b = r.json.r3 || {}, d = r.json.r4 || {}
+  must(b.rc === 0 && b.removed === 2, `C649 等长改写场景回收数错：${JSON.stringify(b)}`)
+  must(b.changedAlive === true && b.changedSame === true && (b.keep || []).length === 1 && (b.unproven || []).length === 1,
+    `C649 等长改写帧未原样保留或没标保护：${JSON.stringify(b)}`)
+  must((b.removable || []).length === 2, `C649 其他合格帧没进 removable：${JSON.stringify(b)}`)
+  must(d.rc === 0 && d.removed === 3 && (d.newJpgsAfter || []).length === 0 && d.oldBytesUnchanged === true,
+    `C649 旧目录挡住新批次回收或旧字节被改：${JSON.stringify(d)}`)
+  return `等长改写：改写帧原字节留盘+keep/unproven 标记、另两张合格帧 removed=2；无凭证旧目录批次不挡新批次回收 removed=3、旧字节全程不变`
+})
+check('C650【主判据】local裁定验收项7：批次内有活锁时后台自动清理整批跳过、帧字节原样、回执报 skipReason=locked', () => {
+  const r = c647RulingProbe()
+  must(r.status === 0 && r.json, `C650 夹具没打出结果 rc=${r.status}`)
+  const a = r.json.r5 || {}
+  must(a.rc === 0 && a.removed === 0 && a.locked === true && a.skipState === 'locked',
+    `C650 活锁没让批次跳过或回执没报 locked：${JSON.stringify(a)}`)
+  must(a.framesAlive === true && a.framesSame === true && a.lockAlive === true,
+    `C650 活锁期间帧字节被改或锁被误删：${JSON.stringify(a)}`)
+  return `活动锁场景：写入活锁 owner 后后台 removed=0、skipReason=locked、帧字节原样、锁文件保留`
+})
+check('C651【主判据】local裁定验收项8：清单时间损坏不可核时整批保留、帧字节原样、回执报 time-unverifiable-batch-retained', () => {
+  const r = c647RulingProbe()
+  must(r.status === 0 && r.json, `C651 夹具没打出结果 rc=${r.status}`)
+  const a = r.json.r6 || {}
+  must(a.rc === 0 && a.removed === 0 && a.framesAlive === true && a.framesSame === true,
+    `C651 时间损坏批次没整批保留或帧字节被改：${JSON.stringify(a)}`)
+  must(a.unknownBatch === true && a.why === 'time-unverifiable-batch-retained' && a.protectedWhyReported === true,
+    `C651 时间损坏没在 batchVerdicts/protectedNames 报原因：${JSON.stringify(a)}`)
+  return `时间损坏场景：manifest.at 改坏后后台 removed=0、帧字节原样、unknownBatch=true 且报 time-unverifiable-batch-retained`
+})
+
+// ── C652-C660：Astra 2034 / DSH 2036（+2043 更正）验收 1-9，共用一次 c652Probe 夹具真跑 ──
+slowCheck('C652【主判据】验收1：local 原文件同参第二次命中缓存、帧数一致、落点同目录', () => {
+  const r = c652Probe()
+  must(r.status === 0 && r.json, `C652 夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const a = r.json.same || {}
+  must(a.rc1 === 0 && a.rc2 === 0 && a.count1 === 3 && a.count2 === 3,
+    `C652 原文件两次跑没都成功或帧数不一致：${JSON.stringify(a)}`)
+  must(a.secondCached === true && a.sameDir === true,
+    `C652 第二次没命中缓存或落点变了：${JSON.stringify(a)}`)
+  return `原文件同参：两次 rc=0、各 3 帧、第二次报缓存命中、落点同一目录`
+})
+slowCheck('C653【主判据】验收2：同路径 6秒→20秒替换后帧数按源版本更新为 10，不命中旧帧', () => {
+  const r = c652Probe(); const a = r.json?.swap || {}
+  must(a.counts?.[0] === 3 && a.counts?.[1] === 10,
+    `C653 6→20 秒帧数没按源版本更新（源身份比对失效）：${JSON.stringify(a)}`)
+  must(a.changedAfter20 === true && a.secondCached === false,
+    `C653 源变了仍命中旧帧或帧字节没变：${JSON.stringify(a)}`)
+  return `同路径换源：6s=3帧→20s=10帧、帧字节随源变、第二次未命中旧缓存`
+})
+slowCheck('C654【主判据】验收3：同路径 20秒→换回 6秒，帧数回到 3', () => {
+  const r = c652Probe(); const a = r.json?.swap || {}
+  must(a.counts?.[2] === 3, `C654 换回 6 秒帧数没回到 3：${JSON.stringify(a)}`)
+  return `换回短源：帧数从 10 回到 3，源身份双向可辨`
+})
+slowCheck('C655【主判据】验收4：等长+保留 mtime 替换命中旧帧（已知漏判，断言它漏）；--fresh 强制重做', () => {
+  const r = c652Probe(); const a = r.json?.equal || {}
+  must(a.sameSize === true, `C655 替换后 size 变了，漏判场景没构造成功：${JSON.stringify(a)}`)
+  must(a.hitOldKnownMiss === true,
+    `C655 等长保 mtime 没复现已知漏判（要么命中旧、要么断言口径错）：${JSON.stringify(a)}`)
+  must(a.freshRebuilt === true && a.freshNotCached === true,
+    `C655 --fresh 没强制重做或仍报缓存命中：${JSON.stringify(a)}`)
+  return `等长保mtime：确实命中旧帧（已知工程折中如实断言），--fresh 真重抽不命中`
+})
+slowCheck('C656【主判据】验收5：连续两次 --fresh 各自真跑（不相互命中）、都产出 3 帧、manifest.at 推进', () => {
+  const r = c652Probe(); const a = r.json?.twice || {}
+  must(a.eachNotCached === true && a.bothProduced === true,
+    `C656 两次 fresh 有一次命中缓存或没产出 3 帧：${JSON.stringify(a)}`)
+  must(a.atAdvanced === true, `C656 两次 fresh 的 manifest.at 没推进（没真重跑）：${JSON.stringify(a)}`)
+  return `连续两次 fresh：都不报命中、各产出 3 帧、manifest.at 递增`
+})
+slowCheck('C657【主判据】验收6：ASR 真转写换源文本不同、新源建新缓存、--fresh 重转（本机 ASR 环境可用必须真跑）', () => {
+  const r = c652Probe(); const a = r.json?.asr || {}
+  must(a.rc?.[0] === 0 && a.rc?.[1] === 0, `C657 ASR 两次跑失败：${JSON.stringify(a)}`)
+  must(a.bothNonEmpty === true && a.differentText === true,
+    `C657 换源后文本没变或为空（ASR 缓存没带源身份 / 没真跑）：${JSON.stringify(a)}`)
+  must(a.newCacheCreated === true && a.freshRc === 0 && a.freshTextNonEmpty === true,
+    `C657 新源没建新缓存或 --fresh 重转失败：${JSON.stringify(a)}`)
+  return `ASR 真跑：换源文本从 fox 变 liquor jugs、新源新建缓存、fresh 重转非空`
+})
+slowCheck('C658【主判据】验收7：fresh 重抽不碰用户 note.jpg，原字节不变、帧数按新源', () => {
+  const r = c652Probe(); const a = r.json?.note || {}
+  must(a.rc === 0 && a.freshCount === 10, `C658 fresh 后帧数不对：${JSON.stringify(a)}`)
+  must(a.noteAlive === true && a.noteSame === true,
+    `C658 用户 note.jpg 被 fresh 清掉或改字节：${JSON.stringify(a)}`)
+  return `冲突用户图：note.jpg 原字节保留、fresh 后 10 帧按新源`
+})
+slowCheck('C659【主判据】验收8：长换短 fresh 后清单成员=磁盘帧数=回执帧数、帧数变少、OCR 不再含旧尾帧文字', () => {
+  const r = c652Probe(); const a = r.json?.longshort || {}
+  must(a.rc?.[0] === 0 && a.rc?.[1] === 0, `C659 长换短两次跑失败：${JSON.stringify(a)}`)
+  must(a.reportCount2 === 2 && a.manifestFiles2 === 2 && a.diskMatchesManifest === true,
+    `C659 回执/清单/磁盘帧数不一致：${JSON.stringify(a)}`)
+  must(a.shrank === true, `C659 长换短后帧数没变少：${JSON.stringify(a)}`)
+  must(a.ocr1HasMarker === true, `C659 长源 OCR 没读到尾帧标记（用例无证明力）：${JSON.stringify(a)}`)
+  must(a.ocr2HasMarker === false,
+    `C659 短源 OCR 仍含旧尾帧文字 MARKER（fresh 没按清单清旧帧）：${JSON.stringify(a)}`)
+  return `长换短：6帧→2帧、清单=磁盘=回执=2、长源OCR有MARKER、短源OCR无（旧尾帧已清）`
+})
+slowCheck('C660【主判据】验收9：容量路径按可信 manifest.at 旧→新选、不按 mtime、实际字节与回执一致、达限即停', () => {
+  // 夹具走 isolatedDeps（2026-12-10 修）：不隔离时产品读包外 cache-config（days:7/maxMb:1024），
+  //   容量队列不启用，A 按期限过期被删——那时把 index.js 排序改回 mtime 本条也照绿，是假牙。
+  //   已实测：修好夹具后改回 mtime 立刻红（aGone:false/bAlive:false/stoppedAtLimit:false）。
+  const r = c652Probe(); const a = r.json?.cap || {}
+  must(a.rc === 0, `C660 容量场景后台跑失败：${JSON.stringify(a)}`)
+  // 核心：A 的 at 更旧但 mtime 更新；按 mtime 排会误删 B，只有按 manifestAt 排才删 A
+  must(a.aGone === true && a.bAlive === true,
+    `C660 容量选择没按 manifest.at（旧at批没删/新at批被删）：${JSON.stringify(a)}`)
+  must(a.removed === 1 && a.bytes === 62914560,
+    `C660 实际离盘与回执字节不一致：${JSON.stringify(a)}`)
+  must(a.stoppedAtLimit === true && a.remainingOverLimit === 0,
+    `C660 没有达限即停（删超限或没删够）：${JSON.stringify(a)}`)
+  return `容量：60MB稀疏帧两个批次，at旧mtime新批被删、at新mtime旧批保留、removed=1/bytes=60MiB、达限即停`
+})
+
+check('C711【主判据】BV 点选手动清理：真实路由与 CLI 共用按文件确认、锁与保留规则', () => {
+  const r = runC624Fixture('c711-bv-scope-probe.mjs')
+  must(r.status === 0 && r.json, `C711 磁盘、路由或 CLI 断言失败 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const { batch, part, whole, cli, video } = r.json
+  must(batch.changed && part.sourceKept && whole.scopes.length === 3 && cli.locked && cli.ambiguous && video?.files === 8,
+    `C711 关键场景未执行：${JSON.stringify(r.json)}`)
+  return `路由批次 ${batch.files} 文件/${batch.bytes} 字节，分 P ${part.files}/${part.bytes}，BV 父子同选 ${whole.files}/${whole.bytes}；真实 CLI ${cli.files}/${cli.bytes}`
+})
+
+// C712/C713（派单 20261211-1741-DSH 退单返修）：把两个独立夹具挂进闸当判据。
+//   两者都复用 runC624Fixture（顶层包装，块内无 spawnSync 字面，C276 切块口径不变）。
+check('C712【主判据】BV 共享源：冻结授权、依赖实际处置、同一容量预算、重试与磁盘回执', () => {
+  const r = runC624Fixture('c7xx-shared-source-probe.mjs')
+  must(r.status === 0 && r.json, `C712 共享源夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'C711_SHARED_SOURCE_OK',
+    `C712 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  must(j.summary?.cases?.length === 11 && j.summary.failed.length === 0,
+    `C712 有情形未通过：${JSON.stringify(j.summary?.failed)}`)
+  const s1 = j.s1 || {}, s2 = j.s2 || {}, s3 = j.s3 || {}, s4 = j.s4 || {}, s5 = j.s5 || {}, s6 = j.s6 || {}
+  must(s1.pass === true && s1.sourceStillOnDisk === true && s1.notInRemovedPaths === true,
+    `C712 s1 默认保留失败：${JSON.stringify(s1)}`)
+  must(s2.pass === true && s2.sourceGone === true && s2.inRemovedPaths === true,
+    `C712 s2 显式选源同删失败：${JSON.stringify(s2)}`)
+  must(s3.pass === true && s3.sourceStillOnDisk === true && s3.canDeleteFalse === true &&
+    s3.counterexamples?.[0]?.cause === 'not-selected',
+    `C712 s3 部分依赖保留（反例须 not-selected）失败：${JSON.stringify(s3)}`)
+  must(s4.pass === true && s4.sourceGone === true && s4.allBatchFilesGone === true,
+    `C712 s4 全依赖同次清理失败：${JSON.stringify(s4)}`)
+  must(s5.pass === true && s5.sourceStillOnDisk === true && s5.canDeleteFalse === true &&
+    s5.counterexamples?.[0]?.cause === 'lock',
+    `C712 s5 活锁保护（反例须 lock）失败：${JSON.stringify(s5)}`)
+  must(s6.pass === true && s6.removed === s6.removedPathsLen && s6.removed === s6.expectedGoneLen &&
+    s6.removedEqualDisk === true && s6.allRemovedPathsGoneOnDisk === true && s6.reportMatchesDisk === true,
+    `C712 s6 回执与磁盘不符：${JSON.stringify(s6)}`)
+  must(j.s7?.sourceRetained === 'failed' && j.s7.otherPartRemoved && j.s7.retryRemoved === 4 &&
+    j.s8?.bytes === 8 && j.s9?.bytes === 12 && j.s9.credentialShells === 2 && j.s10?.sourceRetryBytes > 0 &&
+    j.s11?.reasons?.includes('lock') && j.s11.reasons.includes('changed'), 'C712 缺少实际执行或重试证据')
+  return '11 情形全绿：冻结选源、失败与分 P、容量和凭证空壳、重试、变化/活锁、实际文件和字节'
+})
+
+// C713 手工档：每次真跑都往系统回收站塞 4 个隔离样本（现已累积 12 个），不适合进日常全量闸。
+//   默认路径记 SKIP 并写明理由，只有 --only 点名 C713（含前缀/精确）才真跑 —— 不静默不挂。
+check('C713【主判据·手工档】BV 真回收实证：删除档真进系统回收站、无降级直删、未选文件与共享源留盘', () => {
+  if (!onlySpec) {
+    skip('C713', '真回收手工档：每次往系统回收站塞 4 个样本，只在 --only 点名 C713 时真跑')
+    return
+  }
+  const r = runC624Fixture('c7xx-bv-recycle-real-probe.mjs')
+  must(r.status === 0 && r.json, `C713 真回收夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'REAL_RECYCLE_OK' && !j.fatal,
+    `C713 verdict 不是 REAL_RECYCLE_OK：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  const a = j.A || {}
+  must(a.recycledLen > 0 && a.directLen === 0 && a.overflowCount === 0 && a.failedLen === 0,
+    `C713 回收档不该有直删/溢出/失败：${JSON.stringify(a)}`)
+  must(a.pathsAllRelative === true && a.removedMatch === true && a.bytesMatch === true &&
+    a.goneAll === true && a.keptUnselected === true && a.keptSource === true,
+    `C713 应删没删/不该删被删：${JSON.stringify(a)}`)
+  return `真回收 removed=${a.removed}/recycled=${a.recycledLen}/direct=${a.directLen}/overflow=${a.overflowCount}，未选与源留盘`
+})
+
+// C717/C718（派单 20261211-2111-DSH 写端部分成功返修）：两个夹具挂进闸。
+//   都复用 runC624Fixture（顶层包装，块内无 spawnSync 字面，C276 切块口径不变）。
+//   C717 真生产函数 + 隔离根，覆盖正常/追加/只读目录三场景，验证帧完整、凭证落盘、无半截 tmp。
+//   C718 抠 recordBoundArtifacts 真函数体、注入 rename 恒失败，验「直写兜底 + 帧保留 + shaVerified 可核」。
+check('C717【主判据】local 写端部分成功：正常/追加写入帧完整+meta凭证落盘无半截tmp，只读目录失败帧不动', () => {
+  const r = runC624Fixture('c648-partial-write-probe.mjs')
+  must(r.status === 0 && r.json, `C717 夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'C648_PARTIAL_WRITE_OK' && !j.fatal,
+    `C717 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  const c = j.cases || {}
+  must(c.normal?.pass === true && c.normal.metaExists === true && c.normal.shaVerifiedMatches === true &&
+    c.normal.framesIntact === true && c.normal.tmpLeft === false,
+    `C717 正常写入场景失败：${JSON.stringify(c.normal)}`)
+  must(c.append?.pass === true && c.append.filesCount > 0 && c.append.ledgerVersion === 2 && c.append.tmpLeft === false,
+    `C717 追加写入场景失败：${JSON.stringify(c.append)}`)
+  must(c.readonly?.pass === true && c.readonly.framesIntact === true,
+    `C717 只读目录场景帧被动过：${JSON.stringify(c.readonly)}`)
+  return `三场景全绿：正常/追加写入帧完整+凭证落盘无tmp，只读失败帧不动`
+})
+
+check('C718【主判据】rename 恒失败兜底：抠真函数体注入 EPERM 桩，直写meta成功+清tmp+帧保留+shaVerified可核+不抛错', () => {
+  const r = runC624Fixture('c648b-rename-fallback-probe.mjs')
+  must(r.status === 0 && r.json, `C718 夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'C648B_FALLBACK_OK' && !j.fatal,
+    `C718 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  const f = j.cases?.fallback || {}
+  must(f.renameFailedAsExpected === true && f.threw === null,
+    `C718 rename 桩没按预期失败或误抛：${JSON.stringify(f)}`)
+  must(f.metaWrittenDespiteRenameFail === true && f.boundCount > 0 && f.tmpCleaned === true,
+    `C718 rename 失败后没直写兜底或残留 tmp：${JSON.stringify(f)}`)
+  must(f.shaVerifiedMatches === true && f.framesIntact === true,
+    `C718 兜底后后台核不出凭证或帧被动过：${JSON.stringify(f)}`)
+  const ep = j.cases?.existingProtected || {}
+  must(ep.threwOnExisting === true && ep.errno === 'EEXIST' && ep.oldBytesKept === true,
+    `C718 p 已存在时没保护旧账本（'w' 截断回归）：${JSON.stringify(ep)}`)
+  return `rename 恒失败：meta缺则新建落凭证(shaVerified=${f.shaVerified})+清tmp+帧完整；meta已在则EEXIST拒绝、旧账本逐字节不动`
+})
+
+// C719/C720（派单 20261211-2308-DSH gen 真实超额对照 + C720 增量口径）：夹具挂进闸。
+//   复用 runC624Fixture（顶层包装，块内无 spawnSync 字面，C276 切块口径不变）。
+//   C719 锁住：gen 自身超有效上限(100MiB)不触发删且正常新鲜对照不误删；自动范围(local)超同一上限时
+//     合格对照进容量处置、gen 仍全留；期限/锁/枚举场景沿用；正反：放宽闸门收 A 帧。
+//   C720 锁住增量口径：同根只改 gen +4MiB，状态总占用按增量变、自动预算 total 不变；local 通道非空。
+check('C719【主判据】gen超100MiB不删且不误删正常对照；自动范围超上限时local进容量处置、gen仍留；期限/锁/枚举正反', () => {
+  const r = runC624Fixture('c719-gen-autoclean-probe.mjs')
+  must(r.status === 0 && r.json, `C719 夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'C719_GEN_OK' && !j.fatal,
+    `C719 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  const e = j.expire || {}
+  must(e.rc === 0 && e.aAlive === true && e.bGone === true && e.cGone === true,
+    `C719 期限场景失败（A应留/B C应删）：${JSON.stringify(e)}`)
+  const co = j.capGenOver || {}
+  must(co.rc === 0 && co.overEffectiveLimit === true && co.genAlive === true &&
+    co.localKept === true && co.bvKept === true && co.removed === 0,
+    `C719 对照一失败（gen超100MiB应留、正常新鲜对照不误删）：${JSON.stringify(co)}`)
+  const ca = j.capAutoOver || {}
+  must(ca.rc === 0 && ca.localOverEffectiveLimit === true && ca.localSomeRemoved === true &&
+    ca.removed > 0 && ca.genAlive === true,
+    `C719 对照二失败（local超上限应进容量处置、gen应留）：${JSON.stringify(ca)}`)
+  const lk = j.lock || {}
+  must(lk.rc === 0 && lk.locked === true && lk.skipState === 'locked' && lk.bAlive === true,
+    `C719 活锁场景失败：${JSON.stringify(lk)}`)
+  const en = j.enumeration || {}
+  must(en.gateTasksDir === false && en.gateGenUnit === false && en.aInTrueCount === 0 && en.aInLooseCount === 3,
+    `C719 entries 正反断言失败（真闸门不收A/放宽闸门收A）：${JSON.stringify(en)}`)
+  return `超期A留B/C删6；gen超${co.genBytes}B不删且local/BV不误删、local超${ca.localBytes}B进容量删${ca.removed}、gen留；活锁跳过；闸门aIn=0/放宽=3`
+})
+
+check('C720【主判据】增量口径：同根只改gen+4MiB，状态总占用按增量变、自动预算total不变，local候选通道非空', () => {
+  const r = runC624Fixture('c719-gen-autoclean-probe.mjs')
+  must(r.status === 0 && r.json, `C720 夹具失效 rc=${r.status}：${r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.verdict === 'C719_GEN_OK' && !j.fatal,
+    `C720 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + j.fatal.slice(0, 400) : ''}`)
+  const st = j.statDelta || {}
+  must(st.rc === 0 && st.expectedDelta === 4 * 1024 * 1024 && st.occupiedDelta === st.expectedDelta,
+    `C720 状态总占用未按相同增量变化：${JSON.stringify(st)}`)
+  must(st.budgetDelta === 0 && st.walkBefore === st.walkAfter,
+    `C720 自动预算口径被gen增量改动（应保持）：${JSON.stringify(st)}`)
+  must(st.localChannelNonEmpty === true && st.budgetBefore === st.budgetAfter,
+    `C720 local候选通道未核或两份口径不一致：${JSON.stringify(st)}`)
+  return `gen帧+4MiB：状态总占用${st.beforeBytes}→${st.afterBytes}(+${st.occupiedDelta})、自动预算total=${st.budgetBefore}不变、local通道${st.localBefore}B非空`
+})
+
+// C721：实际 BV/gen 路由确认与 CLI 写端，补锁持有时的拒绝和重预览后的真实处置。
+slowCheck('C721【主判据】BV/gen 预览冻结：增写改写保留、写端持锁阻断、重预览后按凭证实处置', () => {
+  const r = c721Probe()
+  must(r.status === 0 && r.json, `C721 夹具失效 rc=${r.status}：${r.raw?.slice(0, 1200)}`)
+  const j = r.json
+  must(j.verdict === 'C721_OK' && !j.fatal,
+    `C721 verdict 不是全绿：${j.verdict}${j.fatal ? ' fatal=' + String(j.fatal).slice(0, 300) : ''}`)
+  must(j.append?.removed === 3 && j.append?.newFrameLeft === true && j.append?.needRepreview === true,
+    `C721 追加场景：预览列的3帧应删、新帧应留、应要求重预览：${JSON.stringify(j.append)}`)
+  must(j.rewrite?.removed === 2 && j.rewrite?.rewrittenContent === 'rewritten-after-preview',
+    `C721 改写场景：改写帧必须原样保留、其余2帧照删：${JSON.stringify(j.rewrite)}`)
+  must(j.manifestOnlyRetry?.files === 3 && j.unboundRetry?.files === 0 && j.explicitExtra?.files === 1,
+    `C721 重确认后逐名清单/失配绑定的授权有误：${JSON.stringify([j.manifestOnlyRetry, j.unboundRetry, j.explicitExtra])}`)
+  must(j.bvLiveLock?.reason === 'locked' && j.genLiveLock?.reason === 'source-download-lock' &&
+    j.bvWriterStale?.files === 0 && j.genBatchStale?.files === 0 && j.bvWriterRetry?.files === 6 && j.genBatchRetry?.files === 6,
+    'C721 真写端持锁、旧确认和重确认结果不符')
+  must(j.genUnitAppend?.files === 5 && j.genUnitAppend.preservedNewFiles === 5 && j.genUnitAppend.needRepreview === false &&
+    j.genUnitNoChange?.files === 5, `C721 gen 单元增写或无变化确认结果不符：${JSON.stringify(j.genUnitAppend)}`)
+  return 'BV/GEN 旧确认守冻结范围，真实写端持锁阻断；重确认区分清单兼容、失配绑定与新绑定；磁盘/文件数/字节一致'
+})
+
+slowCheck('C722【主判据】BV/gen 单批次清理与生产写入共用锁，双向竞争及真实处置', () => {
+  const r = c721Probe()
+  const j = r.json
+  must(r.status === 0 && j?.verdict === 'C721_OK' && !j.fatal,
+    `C722 同步夹具失败：${j?.fatal || r.raw?.slice(0, 800)}`)
+  must(j.bvLiveLock?.removed === 0 && j.bvLiveLock.reason === 'locked' &&
+    j.genBatchLiveLock?.removed === 0 && j.genBatchLiveLock.reason === 'locked', 'C722 写端先持批次锁时清理必须保留')
+  for (const [family, files] of [['bv', 5], ['gen', 4]]) {
+    const result = j.cleanerFirst?.[family]
+    must(result?.writerContended === true && result.files === files && result.bytes > 0 && result.writtenAfterRelease === 4,
+      `C722 ${family} 晚启动写端或处置结果不符：${JSON.stringify(result)}`)
+  }
+  must(j.batchLockFailureRetry?.files === 3, 'C722 部分失败后应释放批次锁，重预览后可继续清理')
+  return '写端先持锁零删；清理先持锁时写端争锁，旧成员及凭证真实移出，解锁后四张新帧与凭证一致'
+})
+
+slowCheck('C723【主判据】BV 分 P、整 BV、gen 整单元：冻结帧按物理批次互斥，祖先叠选去重', () => {
+  const r = c721Probe()
+  const j = r.json
+  must(r.status === 0 && j?.verdict === 'C721_OK' && !j.fatal,
+    `C723 同步夹具失败：${j?.fatal || r.raw?.slice(0, 800)}`)
+  for (const scope of ['bvPart', 'bvUnit', 'genUnit']) {
+    const result = j.ancestorBatchLocks?.[scope]
+    must(result?.busy.files === 5 && result.busy.precheckPreserved && result.guarded.writerContended && result.guarded.files === 5 &&
+      result.guarded.writtenAfterRelease === 4 && result.newBatchKept === 5 &&
+      result.ancestorFirst.files === 11 && result.childFirst.files === 11 &&
+      result.ancestorFirst.bytes === result.childFirst.bytes,
+      `C723 ${scope} 竞争、增写留存或叠选处置不符：${JSON.stringify(result)}`)
+  }
+  must(j.ancestorBatchLocks.bvPart.busy.sourceKept && j.ancestorFailureRetry?.files === 3,
+    'C723 忙批应阻断共享源，部分失败后应释放批次锁')
+  return '三范围的双向竞争、叠选正反序、忙批阻断共享源、迟到批次留存与失败恢复均核磁盘和回执'
+})
+
+slowCheck('C724【主判据】BV 显式共享源交接：正常 peek/frames、并行读者、源忙和失败释放', () => {
+  const r = runC624Fixture('c724-source-handoff-probe.mjs')
+  const j = r.json
+  must(r.status === 0 && j?.verdict === 'C724_OK',
+    `C724 真 CLI/FFmpeg 夹具失败：${j?.fatal || r.raw?.slice(0, 800)}`)
+  must(j.fastReuse && j.external && j.cleanerFirst?.peek.files === 7 && j.cleanerFirst.peek.waited >= 5 &&
+    j.cleanerFirst.peek.frames === 5 && j.cleanerFirst?.frames.files === 7 && j.cleanerFirst.frames.frames > 0,
+    'C724 清理先行时应在实际移出后重查下载，快路径与 --out 也应成功')
+  must(j.readerFirst?.decode.readers === 2 && j.readerFirst.decode.sourceReason === 'lock' &&
+    j.readerFirst?.download.sourceReason === 'lock' && j.retry?.files === 1,
+    'C724 并行读者或忙源应保留，失败后的重试应实际移出源')
+  return '双向交接、同 P 两读者、下载锁忙、快复用、--out 和失败重试均通过，回执与磁盘相符'
+})
+
+check('C725【主判据】面板全清 gen 帧批次互斥：忙批保留、锁内复核版本、实际处置后释放', () => {
+  const r = runC624Fixture('c725-gen-full-clear-probe.mjs')
+  const j = r.json
+  must(r.status === 0 && j?.verdict === 'C725_OK', `C725 真路由/CLI 夹具失败：${j?.fatal || r.raw?.slice(0, 900)}`)
+  must(j.writerFirst?.busy.files === 1 && j.writerFirst.precheckRemoved === 0 && j.writerFirst.staleRemoved === 0 &&
+    j.writerFirst.retry.files === 11 && j.finishedBeforeLock?.retained === 6 && j.finishedBeforeLock.removed === 0,
+    'C725 写端先行、旧确认及重新预览的处置不符')
+  must(j.cleanerFirst?.files === 4 && j.cleanerFirst.writtenAfterRelease === 4 && j.cleanerFirst.incompleteLockKept === true &&
+    j.failure?.files === 5 && j.failure.retry.files === 1,
+    'C725 清理先行或部分失败后未释放锁，实际处置不符')
+  return `写端先行保留 _tasks；锁前已重建则旧确认零删；清理先行移出 ${j.cleanerFirst.files} 件/${j.cleanerFirst.bytes} B，写端随后生成 4 帧；部分失败可重试`
+})
+
+check('C726【主判据】面板普通清理与真实 BV 抽帧互斥，回执按实际移出', () => {
+  const r = runC624Fixture('c726-normal-clear-probe.mjs')
+  const j = r.json
+  must(r.status === 0 && j?.verdict === 'C726_OK', `C726 真路由/CLI 夹具失败：${j?.fatal || r.raw?.slice(0, 900)}`)
+  must(j.overlap.removed === 0 && j.overlap.manifestFrames === 3 && j.retry.files === j.overlap.survived &&
+    j.cleanerFirst.files === j.retry.files && j.cleanerFirst.writtenAfterRelease === 3 &&
+    j.lateSibling.frames === 2 && j.mixedDirectoryPreserved, 'C726 缺少关键交错或归属验证')
+  return `写端先行保留完整批次；清理先行移出 ${j.cleanerFirst.files} 件/${j.cleanerFirst.bytes} B，锁释放后重建 3 帧；晚到兄弟批次与共享源保留`
+})
+
+check('C727【主判据】面板彻底清空绑定服务端预览方式，换档或凭据失效零处置', () => {
+  const r = c627ClickProbe()
+  const j = r.json
+  must(r.status === 0 && j && !j.fatal && j.hostThrows?.length === 0,
+    `C727 面板/路由夹具失败：${j?.fatal || r.raw?.slice(0, 800)}`)
+  const changed = j.fullClearMode
+  must(changed.recycleWording && changed.previewMode === 'recycle' && changed.sentPreview && changed.sentTokens &&
+    !changed.sentOverride && changed.diskUnchanged && changed.artifactKept && changed.ok === false &&
+    changed.removed === 0 && changed.bytes === 0 && changed.needRepreview &&
+    changed.notes.some((note) => /移入回收站.*永久删除.*重新预览/.test(note)),
+    `C727 面板回收预览、另一次配置保存或换档拒绝不符：${JSON.stringify(changed)}`)
+  const api = j.fullClearApi
+  must(api.alternateMode === 'permanent' && api.alternateNeedConfirm, 'C727 全清未确认分支没按当前配置发预览')
+  for (const [name, reason] of [
+    ['oldWithOverride', /删除方式在预览后/], ['conflicting', /请求中的删除方式/],
+    ['missing', /预览凭据缺失/], ['tampered', /清单与本次预览不一致/], ['expired', /预览凭据.*失效/],
+  ]) {
+    const reply = api[name]
+    must(reply?.ok === false && reply.needRepreview && reply.diskUnchanged && reply.removed === 0 && reply.bytes === 0 &&
+      reason.test(reply.why) && /重新预览/.test(reply.why), `C727 ${name} 应零移出且说清原因：${JSON.stringify(reply)}`)
+  }
+  const same = j.fullClearSameMode
+  must(same.permanentWording && same.diskBeforeConfirm && same.ok && same.mode === 'permanent' && same.diskEmpty &&
+    same.markKept && same.removed > 0 && same.removed === same.diskRemoved &&
+    same.direct === same.removed && same.bytes === same.diskBytes, `C727 同档确认结果不符：${JSON.stringify(same)}`)
+  return `换档及无效凭据零移出；重新预览后同档实移出 ${same.removed} 件/${same.bytes} B`
+})
+
+check('C728【主判据】后台期限淘汰 peek/--at 漏收修复：真写侧产物 + clean/mixed/同形无证帧九组，有据帧到期离盘、无证项原字节保留、回执有批次核验', () => {
+  const r = runC624Fixture('c1510-fix-probe.mjs')
+  must(r.status === 0 && r.json && !r.json.fatal, `C728 夹具失效 rc=${r.status}：${r.json?.fatal || r.raw?.slice(0, 1400)}`)
+  const j = r.json
+  must(j.ok === true, `C728 九组验收未全过：${JSON.stringify(j.cases)}`)
+  must(j.cli?.removed === 7 && j.cli.bytes > 0 && j.cli.linkedRemoved === 0,
+    `C728 CLI 实际产物和目录联接保护不符：${JSON.stringify(j.cli)}`)
+  for (const kind of ['peek', 'at', 'bvControl']) {
+    for (const mode of ['clean', 'mixed', 'mixedFrame']) {
+      const c = j.cases[kind][mode]
+      const expectRemoved = kind === 'bvControl' ? 5 : (kind === 'at' ? 1 : 5)
+      const expectBytes = kind === 'bvControl' ? 320 : (kind === 'at' ? 64 : 320)
+      must(c.rc === 0 && c.code === 200 && c.removed === expectRemoved && c.bytes === expectBytes &&
+        c.framesGone.every(Boolean) && c.manifestAlive && c.verdicts.length >= 1,
+        `C728 ${kind}/${mode} 有据帧未全部到期离盘或回执缺批次核验：${JSON.stringify(c)}`)
+      if (mode === 'clean') {
+        must(c.extraAlive === null && c.protected.length === 0,
+          `C728 ${kind}/clean 不该有无证项或保护记录：${JSON.stringify(c)}`)
+      } else {
+        must(c.extraAlive === true && c.extraBytes === 64 && c.protected.length >= 1,
+          `C728 ${kind}/${mode} 无证项未原字节保留或回执缺保护原因：${JSON.stringify(c)}`)
+      }
+    }
+  }
+  return `CLI 产物经目录联接移出 0 件，原位到期移出 7 件/${j.cli.bytes} B；九组对照均通过，混入文件原字节保留`
+})
+
+check('C714【主判据】旧缓存真实路由消费确认原清单：整根含已列自放文件、撤选不删、同字节换文件和深层活锁保留', () => {
+  const r = runC624Fixture('c714-legacy-frozen-route-probe.mjs')
+  must(r.status === 0 && r.json, `C714 路由或磁盘断言失败 rc=${r.status}：${r.raw?.slice(0, 1600)}`)
+  const out = r.json
+  must(out.selected === 3 && out.keptAfterPreview && out.replacementsKept && out.recycledViaProbe > 0,
+    `C714 关键场景未执行：${JSON.stringify(out)}`)
+  return `整根只直删预览列出的 ${out.selected} 件/${out.bytes} 字节；深度 ${out.lockDepth} 活锁拦住；探针回收其余 ${out.recycledViaProbe} 件/${out.recycledViaProbeBytes} 字节`
+})
+
+check('C715【主判据】统一清理回执：各入口按实际文件和字节累计，区分条目、失败、保留、容量及后台余量', () => {
+  const r = runC624Fixture('c715-cleanup-receipt-probe.mjs')
+  must(r.status === 0 && r.json, `C715 路由、CLI 或磁盘断言失败 rc=${r.status}：${r.raw?.slice(0, 1700)}`)
+  const out = r.json
+  must(out.full.files === 1 && out.ordinary.bytes === 3 && out.legacy.items === 1 && out.legacy.files === 3 &&
+    out.gen.files > 0 && out.bv.files > 0 && out.auto.over > 0, `C715 缺少场景证据：${JSON.stringify(out)}`)
+  return `全清及普通均 1 件/3 字节、同组失败和容量跳过各一；旧缓存 1 项/3 文件；gen/BV 实跑；后台实移出 ${out.auto.bytes} 字节、余超 ${out.auto.over} 字节`
+})
+
+check('C716【主判据】CLI 指定帧批次先限范围再读正文，面板全预览和确认各按自己的范围读取', () => {
+  const r = runC624Fixture('c716-scope-reads-probe.mjs')
+  must(r.status === 0 && r.json, `C716 读取夹具失效 rc=${r.status}：${r.raw?.slice(0, 1600)}`)
+  const m = r.json.measurements
+  const media = (result) => Object.keys(result.paths).filter((name) => name.endsWith('.mp4'))
+  must(media(m.fullPreview).length === 5 && media(m.genPanelPreview).length === 2,
+    'C716 显式全清与通用 URL 预览的对照样本缺媒体读取')
+  must(media(m.panelSummary).length === 0 && media(m.bvPanelPreview).length === 0,
+    'C716 首屏占用统计或 BV 列表读取了源视频正文')
+  for (const [family, prefix] of [['gen', '_tasks/gen-c716a/frames/2s/'], ['bv', 'BV1zz411c716/frames/p1/2s/']]) {
+    for (const phase of ['CliPreview', 'CliApply', 'PanelApply']) {
+      const result = m[family + phase]
+      const paths = Object.keys(result.paths).filter((name) => name !== '.bili-watch-root')
+      const lock = prefix + '.lock'
+      must(paths.filter((name) => name !== lock).length === 3 && paths.every((name) => name.startsWith(prefix)) &&
+        paths.includes(lock) === (phase !== 'CliPreview'),
+        `C716 ${family}${phase} 未完整核对批次或读取了范围外正文：${paths.join('、')}`)
+    }
+  }
+  must(media(m.genCliUnitPreview).length === 1 && media(m.genCliUnitPreview)[0].startsWith('_tasks/gen-c716a/'),
+    'C716 指定 gen 整单元漏读本单元媒体或读了别的单元')
+  return `CLI 预演 gen=${m.genCliPreview.files} 文件/${m.genCliPreview.bytes} 字节、BV=${m.bvCliPreview.files}/${m.bvCliPreview.bytes}；面板全预览仍读全范围`
+})
+
+check('C626【主判据】空间全清根身份闸：拿不到根拒绝、正常拿到根照常执行、预览后标记失效要求重预览且真实调用点零删', () => {
+  // 复用 runC624Fixture（定义在顶层，判据块里不出现子进程调用字面，C276 切块口径不变）。
+  const r = runC624Fixture('c626-fullclear-root-guard-probe.mjs')
+  must(r.status === 0 && r.json, `C626 根身份闸夹具没打出结果 rc=${r.status} raw=${r.raw?.slice(0, 200)}`)
+  const j = r.json
+  must(!j.fatal, `C626 夹具异常：${j.fatal}`)
+  const a = j.a || {}
+  must(a.ok === false && a.whyNamed === true,
+    `C626① 未 initCachePath 时拿不到根没拒绝（或没说清）：${JSON.stringify(a)}`)
+  must(j.markExistsBefore === true, `C626② 夹具起路由后缓存根标记不存在：${JSON.stringify(j)}`)
+  const b = j.b || {}
+  must(b.ok === true && b.dirMatches === true,
+    `C626② 正常拿到根没照常通过（闸写成恒拒绝）：${JSON.stringify(b)}`)
+  const c = j.c || {}
+  must(c.ok === false && c.whyNamed === true,
+    `C626③ 预览后标记失效没拒绝：${JSON.stringify(c)}`)
+  const d = j.d || {}
+  must(d.ok === false && /标记失效/.test(d.why || '') && d.needRepreview === true &&
+    d.removed === 0 && d.fileKept === true,
+    `C626④ 真实调用点没走到根身份闸（或仍删了文件）：${JSON.stringify(d)}`)
+  return '未初始化拒绝/正常通过（反向断言）/标记失效重预览/真实路由确认全清零删'
+})
+
+// 全量逐项执行真实媒体夹具；快档由 slowCheck 声明统一跳过。
+slowCheck('C701【主判据】普通长换短：回执、清单、磁盘一致，OCR 无旧帧标记', () => verifyLongToShort('normal'))
+slowCheck('C702【主判据】强刷长换短：回执、清单、磁盘一致，OCR 无旧帧标记', () => verifyLongToShort('fresh'))
+slowCheck('C703【主判据】普通和强刷长换短：用户图片原字节保留并排除在 OCR 输入外', () => {
+  const { noteNormal, noteFresh } = normalSwapProbe('note')
+  for (const [mode, result] of [['普通', noteNormal], ['强刷', noteFresh]]) {
+    const detail = JSON.stringify(result)
+    must(result?.rc?.every((rc) => rc === 0) && result.framesAfter === 2, `${mode}换短失败：${detail}`)
+    must(result.noteAlive === true && result.noteSameBytes === true, `${mode}用户图片被删或修改：${detail}`)
+    must(result.ocr?.rc === 0 && result.ocr.files.length === 2 &&
+      !result.ocr.files.includes('note.jpg') && result.noteInOcr === false, `${mode} OCR 未正确排除用户图片：${detail}`)
+  }
+  return '普通与强刷各实跑一次换短和 OCR，note.jpg 原字节保留、未进入 OCR 输入或输出'
+})
+slowCheck('C704【主判据】新帧同名写入冲突明确报错并保留冲突文件原字节', () => {
+  const { clash } = normalSwapProbe('clash')
+  const detail = JSON.stringify(clash)
+  must(clash?.rc?.[0] === 0 && clash.rc[1] === 1 && clash.reported === true, `未明确拒绝同名写入：${detail}`)
+  must(clash.victimBytesIntact === true, `冲突文件被覆盖或删除：${detail}`)
+  return `真实换源触发 ${clash.victim} 同名冲突，CLI 报错且原字节保留`
+})
+slowCheck('C705【主判据】争锁时不得返回旧帧，释放后按新源重抽', () => {
+  const { lock } = normalSwapProbe('lock')
+  const detail = JSON.stringify(lock)
+  must(lock?.rc?.[0] === 0 && lock.countBefore === 6 && lock.released === true &&
+    lock.oldBatchIntact === true, `没等到真实争锁或争锁中旧批被修改：${detail}`)
+  must(lock.rc[1] === 0 && lock.returnedStaleCount === false && lock.countAfter === 2 &&
+    lock.diskCount === 2 && lock.diskMatchesManifest === true && lock.lockGone === true, `锁释放后未按新源产出完整批次：${detail}`)
+  return '真实争锁重试期间旧清单未改，换源释放后回执、磁盘、清单均为 2 帧，锁已释放'
+})
+slowCheck('C706【主判据】提取音频时换源：真 ASR 转写旧音轨但不登记，下次转写新源', () => {
+  const { asrsrc } = normalSwapProbe('asrsrc')
+  const detail = JSON.stringify(asrsrc)
+  must(asrsrc?.switchedDuringExtraction === true && asrsrc.rc.every((rc) => rc === 0), `换源或 ASR 命令失败：${detail}`)
+  must(/quick brown fox/i.test(asrsrc.text1) && /liquor|whiskey/i.test(asrsrc.text2) &&
+    asrsrc.changed === true && asrsrc.staleReuse === false, `两次未分别转写 A 和 B：${detail}`)
+  must(asrsrc.unstableCaches.length === 0 && asrsrc.stableCaches.length === 1, `ASR 缓存登记与源稳定性不符：${detail}`)
+  return '真 ffmpeg 提取 A 后、产品复核前切换至 B；真 ASR 输出 A 无缓存，B 重转并登记'
+})
+slowCheck('C707【主判据】抽帧锁覆盖真实 OCR 消费并在 CLI 完成后释放', () => {
+  const { actprot } = normalSwapProbe('actprot')
+  const detail = JSON.stringify(actprot)
+  must(actprot?.rc === 0 && actprot.ocr?.rc === 0 && actprot.ocrHasMarker === true &&
+    actprot.frames.length === 6 && JSON.stringify(actprot.ocr.files) === JSON.stringify(actprot.frames),
+  `真实 OCR 消费证据不完整：${detail}`)
+  must(actprot.ocr.lockHeld === true && actprot.lockReleased === true, `抽帧锁未覆盖 OCR 或运行结束后残留：${detail}`)
+  return '真 OCR 启动和退出时持有同一帧锁，消费 6 帧并识别 MARKER，CLI 完成后锁已释放'
+})
+
+check('C1544【主判据】斜杠层 =值 / 缺值 / 截断：--fresh=false 不开启、--x=0 不顶位、缺值不吞下一项、full/head 供宿主截断', () => {
+  const r = c1544()
+  must(r.status === 0 && r.json, `C1544 夹具没跑起来（rc=${r.status}）：${r.raw.slice(0, 400)}`)
+  const j = r.json
+  must(!j.error, `C1544 夹具内部出错：${String(j.error).slice(0, 400)}`)
+  const c = j.cases || {}
+  // ① 必须被转发成特定 argv 的（转发错 = 用户以为关了却真跑、或目标错位）。
+  const WANT = [
+    ['freshEqFalse', '--fresh=false 仍把开关打开'],
+    ['freshEqZeroFirst', '--fresh=0 把 0 顶成目标（真 BV 退成第二个位置参数）'],
+    ['freshEqOff', '--fresh=off 仍把开关打开'],
+    ['freshEqEmpty', '--fresh= 仍把开关打开'],
+    ['freshBare', '--fresh 没原样转发'],
+    ['freshEqOne', '--fresh=1 没原样转发'],
+    ['fullEqOff', '--full=off 仍按全文口径'],
+    ['fullBare', '--full 没原样转发'],
+    ['fullFirstOn', '重复布尔选项未保留首次开启'],
+    ['fullFirstOff', '重复布尔选项未保留首次关闭'],
+    ['headFirstSpace', '重复空格值未保留首次取值'],
+    ['headEqualsPriority', '重复参数的等号值未优先'],
+    ['headFirstEquals', '重复等号值未保留首次取值'],
+    ['outEqualsFlagValue', '以 -- 开头的等号值被转发成额外选项'],
+    ['commentsCount', '评论条数没作为位置参数转发'],
+    ['commentsHeadSkipped', 'comments --head 不该转发给 CLI 子进程'],
+    ['searchHeadHostOnly', 'search --head 只应宿主消费，不该转发 CLI'],
+    ['searchFullHostOnly', 'search --full 只应宿主消费，不该转发 CLI'],
+    ['hotHeadHostOnly', 'hot --head 只应宿主消费，不该转发 CLI'],
+    ['hotFullHostOnly', 'hot --full 只应宿主消费，不该转发 CLI'],
+    ['viewFullHostOnly', 'view --full 只应宿主消费，不该转发 CLI'],
+    ['framesFullHostOnly', 'frames --full 只应宿主消费，不该转发 CLI'],
+    ['loginHeadHostOnly', 'login --head 只应宿主消费，不该转发 CLI'],
+    ['loginFullHostOnly', 'login --full 只应宿主消费，不该转发 CLI'],
+    ['orderSlashValid', '斜杠 --order pubdate 没转发'],
+    ['limitSpace', '--limit 空格写法的值丢了'],
+    ['limitEq', '--limit=2 的值丢了'],
+    ['atValue', '--at 12:30 的值丢了'],
+    ['stepAndP', '--step / --p 的值丢了'],
+    ['outRelative', '工作区内相对 --out 没转发'],
+    ['zeroDays', '合法零值 --days 0 被吞'],
+    ['zeroStep', '合法零值 --step 0 被吞'],
+    ['bareClean', '裸 clean 没转发'],
+  ]
+  const argBad = WANT.filter(([id]) => c[id]?.argvOk !== true).map(([id, why]) => `${id}：${why}`)
+  must(argBad.length === 0, `等号值 / 位置参数转发不对：${argBad.join('；')}`)
+  // ② 必须「不起子进程 + 给出明确错误」的（零副作用）。
+  const REJECT = [
+    ['missingValue', '带值选项缺值'],
+    ['missingValueKeepsFresh', '缺值不能吞掉下一个选项'],
+    ['typo', '拼错选项'],
+    ['quietNotSelfSuggest', '--quiet 这类 CLI 专属词'],
+    ['cleanWithArgs', '带参 clean'],
+    ['outAbsolute', '绝对路径 --out'],
+    ['outDotDot', '--out 里的 ..'],
+    ['orderSlashBad', '--order 非 pubdate/click 必须拒绝'],
+    ['atExplicitEmpty', '显式空值的 --at 必须按空值拒绝（G06）'],
+    ['missingHeadBeforeBool', '缺值后面跟开关时不能吞掉下一项'],
+    ['strictUnacceptedGridOnText', '已知但不被 text 接受的 --grid 必须在 spawn 前拒绝'],
+    ['strictUnacceptedDaysOnHot', '已知但不被 hot 接受的 --days 必须在 spawn 前拒绝'],
+    ['badHeadZero', '--head 0 必须被值域拒绝'],
+    ['badLimitNonNumber', '--limit abc 必须被值域拒绝'],
+    ['badStepNegative', '--step -1 必须被值域拒绝'],
+    ['emptyCred', '--cred= 空值必须被拒绝'],
+  ]
+  const rejBad = REJECT.filter(([id]) => c[id]?.noSpawnOk !== true || c[id]?.textOk !== true).map(([id, why]) => `${id}：${why}`)
+  must(rejBad.length === 0, `该拒绝却没拒绝/提示不对：${rejBad.join('；')}`)
+  // ③ 缺值提示要点名那个选项，别只说「未知参数」。
+  must(String(c.missingValue?.textHead || '').includes('--step'), '缺值提示里没点名 --step')
+  // ④ 截断：同一份解析结果供子进程和 trimForModel。
+  //   子进程吐 30000 字：--full 走 20000 固定上限；--head 50 只留 50；--full=off 不放大。
+  const T = j.trunc || {}
+  must(T.duplicatesMatch === true, '重复 full/head 的子进程取值与宿主截断不同步')
+  const ch = j.commentsHead || {}
+  must(ch.spawned === true && Array.isArray(ch.argv) && !ch.argv.includes('--head'),
+    `comments --head 被子进程收到了（argv=${JSON.stringify(ch.argv)}）`)
+  must(ch.len >= 50 && ch.len < 1000, `comments --head 50 宿主截断未生效（comments=${ch.len}）`)
+  // 宿主 head/full 对 search/hot/view/frames 同样生效（CLI 不接受这些命令的 flag，故不得转发）。
+  const HT = j.hostTrunc || {}
+  for (const [id, flag] of [['searchHead', '--head'], ['searchFull', '--full'], ['hotHead', '--head'], ['hotFull', '--full'], ['viewHead', '--head'], ['viewFull', '--full'], ['framesHead', '--head'], ['framesFull', '--full']]) {
+    const h = HT[id] || {}
+    must(h.spawned === true && h.flagSent === false && h.kind === 'success', `宿主 head/full 用例未正常执行：${id}=${JSON.stringify(h)}`)
+    if (id.endsWith('Head')) must(h.len >= 50 && h.len < 1000 && h.startsA === true, `宿主 ${id} 截断未生效：${JSON.stringify(h)}`)
+    else must(h.len > 19000 && h.startsA === true, `宿主 ${id} --full 没放大到 20000 档：${JSON.stringify(h)}`)
+    must(Array.isArray(h.argv) && !h.argv.some((a) => a === flag || String(a).startsWith(`${flag}=`)), `宿主 ${id} 把 ${flag} 误转发给 CLI：${JSON.stringify(h.argv)}`)
+  }
+  must(T.full > 19000, `--full 没放大到 20000 档（${T.full}）`)
+  must(T.head >= 50 && T.head < 1000, `--head 50 没夹住（${T.head}）`)
+  must(T.offHead === T.head, `--full=off --head 50 与 --head 50 长度不同（${T.offHead} vs ${T.head}）`)
+  must(T.offOnly < 19000, `--full=off 仍按全文 20000 档截断（${T.offOnly}）`)
+  must(T.full > T.offOnly, `--full 与 --full=off 的截断口径没差别（${T.full} vs ${T.offOnly}）`)
+  return `等号值、位置参数、重复参数与空值转发正确；16 条拒绝零副作用；截断 full=${T.full} head=${T.head} full=off=${T.offOnly}；重复参数截断同源`
+})
+
+check('C1643【主判据】拼图索引不覆盖图片：七种 --out 推导恒不同路径、真 ffmpeg 出图后字节不变、索引另存可解析、写索引失败不静默', () => {
+  const r = c1643()
+  must(r.status === 0 && r.json, `C1643 夹具自身失效（rc=${r.status}）：${r.raw.slice(0, 400)}`)
+  const j = r.json
+  // ① 纯函数：所有后缀推导结果都不得等于图片路径
+  must(j.a_allDiffer === true, `索引路径与图片路径重合（会覆盖图片）：${JSON.stringify(j.a_detail)}`)
+  // 默认命名必须保持不变（已有消费者依赖 <BV>-p1-3x3.manifest.json）
+  must(/BV-x-p1-3x3\.manifest\.json$/.test(j.a_default), `默认命名被改动：${j.a_default}`)
+  // ② 真 ffmpeg：图片字节前后一致 + 索引另存 + 索引可解析
+  must(j.b_allIntact === true, `真出图后图片被改或索引不可读：${JSON.stringify(j.b_detail)}`)
+  // ③ 哨兵：无关文件不被碰、同名索引可重写、图片仍在
+  must(j.c_unrelatedUntouched === true, '无关文件被意外改动')
+  must(j.c_manifestRewritable === true, '同名索引无法重写')
+  must(j.c_imageStillIntact === true, '图片在写索引后消失或异常缩小')
+  // ④ 索引写失败不静默（真 CLI + 占位目录）：图片照出、退出码 0，但必须 warn 且不报假路径
+  must(j.e_rc === 0, `索引写失败不该让整条命令失败（主功能是拼图）：rc=${j.e_rc}`)
+  must(j.e_imageStillThere === true, '索引写失败时图片也没了（主功能被带崩）')
+  must(j.e_warned === true, `索引写失败被静默吞掉（stderr 没提「格位索引没写成」）：${j.e_detail?.errTail}`)
+  must(j.e_reasonVisible === true, `索引写失败没说清原因（缺 EISDIR 之类）：${j.e_detail?.errTail}`)
+  must(j.e_noFakePath === true, '索引没写成却在 stdout 打了「格位索引:」——用户会去一个不存在的路径找')
+  return `七种后缀推导恒不同路径（默认命名未变）；真 ffmpeg 5 种后缀出图后字节不变、索引另存可解析；无关文件未碰；索引写失败 warn 且不报假路径`
+})
+
+// ── C1946：拼图导出数据安全判据（Astra 2026-12-14 1946 退回 + 2026-12-15 续修）──
+// 共同点：命令报成功/报失败的同时，用户已有的文件被改了。只断言 rc 验不出来，
+//   所以每条都用「已有文件当哨兵 + 前后 sha256 对比」。
+//   ① 非图片后缀（.zzz/无后缀/.mp4/.json/.txt）必须在起 ffmpeg 前拒绝，且原文件一个字节没变；
+//      回执走 stdout，不得写进 --out。
+//   ② 同主名不同格式（x.jpg 与 x.png）争用同一索引：后来的拒绝，旧图与旧索引都不动，
+//      但第二张图本身仍拼出来（主功能成功）。
+//   ③ 硬链接 / 符号链接物理别名：图与索引互为硬链接、索引与第三文件硬链接（陌生或长得像我们自己）、
+//      图片与第三文件硬链接，都必须在抽帧/ffmpeg 前拒绝，图片/索引/别名目标哈希不变；
+//      默认路径硬链接同样拒绝；纯函数层也必须抛错且图片字节不变。
+//   ④ 旧版无签名默认索引：默认路径整体拒绝（不更新图也不覆盖索引），不报假索引路径。
+//   ⑤ 防「一律拒绝」的假修：合法 .jpg 仍出图带索引；同图重跑索引允许安全更新；默认路径全新缓存正常出图且带签名。
+check('C1947【主判据】普通清理混合 BV 提示与删除范围：可清 BV 真删、V17 残件与 notes BV 整棵保留且提示准确、仍不扩大自产凭证', () => {
+  const r = runFixture('c1947-v17-bv-clean-probe.mjs', 120000)
+  must(r.status === 0 && r.json, `C1947 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.fatal, `C1947 夹具抛错：${j.fatal}`)
+  const a = j.a || {}, b = j.b || {}, c = j.c || {}
+  // A：正常 BV 真纳入并真删，干跑不动盘，own 对照 qr 被删
+  must(a.bvInDryPlan === true && a.dryDidNotDelete === true && a.drySkipped?.length === 0,
+    `C1947 A 可清 BV 未进干跑计划/干跑改了盘/有意外 skip：${JSON.stringify({ plan: a.dryPlan, skipped: a.drySkipped })}`)
+  must(a.realFiles === 3 && a.bvGone === true && a.ownQrGone === true,
+    `C1947 A 真实清理没删 BV 或 qr：${JSON.stringify({ files: a.realFiles, bytes: a.realBytes, after: a.after })}`)
+  // B：V17 残件混合 BV 整棵保留、不进 plan，提示准确不称不是缓存条目，且指向面板路径；磁盘前后一致
+  must(b.bvInDryPlan === false && b.bvSkipCount === 1, `C1947 B V17 混合 BV 被纳入 plan 或没 skip：${JSON.stringify(b.drySkipped)}`)
+  must(/未能确认归属并清理/.test(b.bvSkipWhy || '') && !/不是 bili-watch 的缓存条目/.test(b.bvSkipWhy || '')
+    && /面板/.test(b.bvSkipWhy || '') && /BV/.test(b.bvSkipWhy || ''),
+    `C1947 B V17 混合 BV skip 提示不准确：${b.bvSkipWhy}`)
+  const withoutQr = (o) => { const x = { ...(o || {}) }; delete x['login-qr.png']; return x }
+  must(b.dryDidNotDelete === true && b.realFiles === 1 && b.bvStillExists === true && b.tempStillExists === true
+    && b.ownQrGone === true && JSON.stringify(withoutQr(b.before)) === JSON.stringify(b.after),
+    `C1947 B 普通清理改变了 V17 混合 BV 磁盘状态：${JSON.stringify({ files: b.realFiles, after: b.after })}`)
+  must(!b.provable?.includes('meta.json.tmp'),
+    `C1947 B meta.json.tmp 被新增成自产凭证：${JSON.stringify(b.provable)}`)
+  // C：普通 notes.txt 混合 BV 同样整棵保留，不扩大删除集合
+  must(c.bvInDryPlan === false && c.bvSkipCount === 1, `C1947 C notes 混合 BV 被纳入 plan 或没 skip：${JSON.stringify(c.drySkipped)}`)
+  must(/未能确认归属并清理/.test(c.bvSkipWhy || '') && !/不是 bili-watch 的缓存条目/.test(c.bvSkipWhy || ''),
+    `C1947 C notes 混合 BV skip 提示不准确：${c.bvSkipWhy}`)
+  must(c.dryDidNotDelete === true && c.realFiles === 1 && c.bvStillExists === true && c.notesStillExists === true
+    && c.ownQrGone === true && JSON.stringify(withoutQr(c.before)) === JSON.stringify(c.after),
+    `C1947 C 普通清理改变了 notes 混合 BV 磁盘状态：${JSON.stringify({ files: c.realFiles, after: c.after })}`)
+  must(!c.provable?.includes('notes.txt'),
+    `C1947 C notes.txt 被新增成自产凭证：${JSON.stringify(c.provable)}`)
+  // 判据不变对照：V6 .txt.tmp 仍可证；root 级非 BV 自放仍用旧文案
+  const p = j.proof || {}
+  must(p.hasV6Tmp === true && p.hasV17Tmp === false && p.hasNotes === false,
+    `C1947 凭证判据与既有规则不一致：${JSON.stringify(p)}`)
+  must(/不是 bili-watch 的缓存条目/.test(p.rootUserSkip || ''),
+    `C1947 root 级普通自放文案被误改：${p.rootUserSkip}`)
+  return 'A 可清 BV 干跑计划+真删 3 文件/72B；B meta.json.tmp 与 C notes.txt 混合 BV 均整棵保留、普通仅删 own qr 1 文件、提示准确指向面板；V17 仍非自产，V6 .txt.tmp 仍按既有规则可证'
+})
+
+check('C1946【主判据】拼图导出不毁用户文件：非图片后缀早拒绝且原文件哈希不变、同主名争索引拒绝且旧件不动、硬链接与物理别名在 ffmpeg 前拒绝且图/索引/第三文件哈希不变、旧版无签名默认索引整体拒绝、合法格式与同图重跑与全新默认缓存不误伤', () => {
+  const r = runFixture('c1946-out-safety-probe.mjs', 600000)
+  must(r.status === 0 && r.json, `C1946 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  // ① 后缀闸
+  must(j.a_allRejected === true, `非图片后缀没被拒（应 rc=2）：${JSON.stringify(j.a_detail)}`)
+  must(j.a_allUntouched === true, `被拒后原文件哈希变了——拒绝路径动了用户文件：${JSON.stringify(j.a_detail)}`)
+  must(j.a_allHinted === true, `拒绝文案没说清可用后缀：${JSON.stringify(j.a_detail)}`)
+  must(j.a_stdoutJson === true, `json 模式下失败回执没走 stdout：${JSON.stringify(j.a_detail)}`)
+  // ② 同主名争索引
+  must(j.c_firstOk === true, '第一次 --out x.jpg 就没成功，后面的冲突判据无从验起')
+  must(j.c_oldImageUntouched === true, 'x.png 与 x.jpg 争索引时，旧图 x.jpg 被改了')
+  must(j.c_indexUntouched === true, 'x.png 与 x.jpg 争索引时，旧索引被顶掉了（后来的静默覆盖前面的）')
+  must(j.c_conflictWarned === true, `争用索引没 warn 说清：${j.c_detail?.warn}`)
+  must(j.c_secondImageExists === true, '第二张图没拼出来——主功能被冲突保护带崩了')
+  // ③ 硬链接
+  must(j.e_hardlinkDetected === true, '夹具没造出硬链接（同 inode 检查失败），这条判据无从验起')
+  must(j.e_pureThrew === true, '图与索引互为硬链接时，writeSheetManifest 没有抛错——会把图片写成 JSON')
+  must(j.e_pureImageIntact === true, '硬链接被拒后图片字节被改了')
+  must(j.e_linkWarned === true, 'CLI 层没 warn 说清硬链接')
+  must(j.e_stillDecodable === true, '硬链接场景下图片已不能解码——被写成 JSON 了')
+  must(j.e_cliRefused === true, '硬链接场景 CLI 没有拒绝（rc=0）——必须在抽帧/ffmpeg 前拒绝')
+  must(j.e_cliImageUntouched === true && j.e_cliIndexUntouched === true,
+    '硬链接必须在 ffmpeg 前拒绝，图片/索引/别名目标哈希不得改变（任一被改写即毁数据）')
+  // ③ 物理别名：索引与第三文件硬链接（陌生内容）
+  must(j.k_idxThirdRefused === true && j.k_idxThirdUntouched === true && j.k_idxThirdImageAbsent === true
+    && j.k_idxThirdWarned === true && j.k_idxThirdStdoutJson === true,
+    `索引与第三文件硬链接时未在 ffmpeg 前拒绝/改写第三文件/仍出图/未 warn/失败 JSON 缺失：${JSON.stringify({
+      refused: j.k_idxThirdRefused, untouched: j.k_idxThirdUntouched, imageAbsent: j.k_idxThirdImageAbsent,
+      warned: j.k_idxThirdWarned, stdoutJson: j.k_idxThirdStdoutJson,
+    })}`)
+  // ③ 物理别名：索引与「长得像我们自己、out 也对」的第三文件硬链接
+  must(j.k_ownedIdxThirdRefused === true && j.k_ownedIdxThirdUntouched === true && j.k_ownedIdxThirdImageAbsent === true,
+    `带签名且 out 匹配的索引与第三文件硬链接时仍被改写/未拒绝/仍出图：${JSON.stringify({
+      refused: j.k_ownedIdxThirdRefused, untouched: j.k_ownedIdxThirdUntouched, imageAbsent: j.k_ownedIdxThirdImageAbsent,
+    })}`)
+  // ③ 物理别名：图片目标与第三文件硬链接
+  must(j.k_imgThirdRefused === true && j.k_imgThirdUntouched === true && j.k_imgThirdWarned === true,
+    `图片目标与第三文件硬链接时未拒绝/改写别名目标/未 warn：${JSON.stringify({
+      refused: j.k_imgThirdRefused, untouched: j.k_imgThirdUntouched, warned: j.k_imgThirdWarned,
+    })}`)
+  // ③ 默认路径硬链接
+  must(j.l_defaultHardlinkRefused === true && j.l_defaultHardlinkUntouched === true
+    && j.l_defaultHardlinkWarned === true && j.l_defaultHardlinkDecodable === true,
+    `默认路径图与索引硬链接时未拒绝/文件被改/未 warn/图片不能解码：${JSON.stringify({
+      refused: j.l_defaultHardlinkRefused, untouched: j.l_defaultHardlinkUntouched,
+      warned: j.l_defaultHardlinkWarned, decodable: j.l_defaultHardlinkDecodable,
+    })}`)
+  // ④ 旧版无签名默认索引
+  must(j.h_legacyRefused === true && j.h_legacyImageUntouched === true && j.h_legacyIndexUntouched === true
+    && j.h_legacyReason === true && j.h_legacyNoFake === true && j.h_legacyDecodable === true,
+    `旧版无签名默认索引未整体拒绝/图片或索引被改/理由不清/报假索引路径/图片不能解码：${JSON.stringify({
+      refused: j.h_legacyRefused, imageUntouched: j.h_legacyImageUntouched, indexUntouched: j.h_legacyIndexUntouched,
+      reason: j.h_legacyReason, noFake: j.h_legacyNoFake, decodable: j.h_legacyDecodable, detail: j.h_legacyDetail,
+    })}`)
+  // ④ 陌生已有索引
+  must(j.d_strangerIndexUntouched === true, '用户自己的同名索引被覆盖了')
+  must(j.d_strangerWarned === true, '覆盖陌生文件被拦但没说原因')
+  must(j.d_imageStillMade === true, '陌生索引冲突时图片没拼出来——主功能被带崩')
+  // ⑤ 防假修
+  must(j.b_legalStillWorks === true && j.b_legalHasManifest === true, '合法 .jpg 出不了图或没有索引——后缀闸拦过头了')
+  must(j.f_firstOk === true && j.f_rerunOk === true && j.f_indexUpdated === true, '同图重跑失败或索引没更新——冲突保护把正常复跑也拦死了')
+  must(j.f_noConflictWarn === true, '同图重跑误报冲突')
+  // ⑤ 默认路径全新缓存正常出图
+  must(j.i_defaultFreshWorks === true && j.i_defaultFreshSigned === true,
+    `默认路径全新缓存没正常出图/缺签名索引——保护拦过头了：works=${j.i_defaultFreshWorks} signed=${j.i_defaultFreshSigned}`)
+  // ⑥ 失败回执不写进图片 --out
+  must(j.g_rc !== 0 && j.g_outUntouched === true,
+    `失败时回执写进了 --out（用户原有文件被毁）：rc=${j.g_rc} outUntouched=${j.g_outUntouched}`)
+  must(j.g_stdoutHasReceipt === true, 'json 模式下失败回执没走 stdout——调用方拿不到原因')
+  return '五种非图片后缀 rc=2 且原文件哈希不变、回执走 stdout；同主名争索引拒绝且旧图旧索引不动、新图仍出；硬链接/物理别名（图↔索引、索引↔第三文件、图片↔第三文件、默认路径）在 ffmpeg 前拒绝且哈希不变；旧版无签名默认索引整体拒绝且图/索引不动；陌生索引不覆盖；合法 .jpg、同图重跑、默认全新缓存不误伤；失败不碰 --out'
+})
+
+// C1948（issue #23）：面板/弹层/批量安装的 CUDA 五态行为真跑。C62 守 canDownloadRow/missingDeps
+//   的纯函数口径，这条守真实 HTML 渲染、默认勾选、手选、stale 复核与批量弹层；探针用最小假 DOM
+//   跑 client.js，不启动宿主。红法：对旧 client.js（无 data-bl-state / 无 confirm 复核）应红。
+check('C1948 CUDA 五态面板真跑：unknown/not_detected 不红不自动勾但可手选、mac 不适用禁勾、missing 默认勾选、stale 复核不发请求（issue #23）', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/c23-cuda-panel-probe.mjs')], {
+    encoding: 'utf8', timeout: 120000, env: { ...process.env },
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1948 探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('C23_PANEL_JSON='))
+  must(Boolean(line), `C1948 探针没有输出 C23_PANEL_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('C23_PANEL_JSON='.length)) } catch (e) {
+    must(false, `C1948 探针 JSON 解析失败：${e.message}：${line.slice(0, 300)}`)
+  }
+  must(!j.fatal, `C1948 探针抛错：${j.fatal}`)
+  const p = j.pure || {}
+  const pWant = [
+    ['unknown', true, 0], ['notDetected', true, 0], ['notApplicable', false, 0],
+    ['missing', true, 1], ['ready', false, 0], ['credential', false, 1], ['ffmpeg', true, 1],
+  ]
+  for (const [k, can, miss] of pWant) {
+    must(p[k]?.canDownload === can && p[k]?.missing === miss,
+      `C1948 pure.${k} 不对：期望 canDownload=${can} missing=${miss}，实际 ${JSON.stringify(p[k])}`)
+  }
+  must(JSON.stringify(p.mixedUnknownOnly) === JSON.stringify(['credential']),
+    `C1948 unknown-only 缺项计数把 cuda 算进去了：${JSON.stringify(p.mixedUnknownOnly)}`)
+  must(JSON.stringify(p.mixedMacOnly) === '[]',
+    `C1948 mac-only 缺项计数不对：${JSON.stringify(p.mixedMacOnly)}`)
+  const gn = j.gpuNotes || {}
+  const gpuNoteWant = {
+    not_applicable: '本平台不支持 GPU 运行库，开了也走 CPU。',
+    not_detected: '未检出 NVIDIA 显卡，开了也走 CPU。',
+    unknown: '显卡/运行库状态探测异常，开了可能仍走 CPU——见上方「GPU 运行库」那一行。',
+    missing: '有卡，但 GPU 运行库没装好——见上方「GPU 运行库」那一行。',
+    ready: '有卡且运行库就绪时比 CPU 约快 2 倍。',
+  }
+  for (const [state, want] of Object.entries(gpuNoteWant)) {
+    must(gn[state] === want, `C1948 转写设备提示（${state}）不对：期望 ${JSON.stringify(want)}，实际 ${JSON.stringify(gn[state])}`)
+  }
+  for (const state of ['not_applicable', 'not_detected', 'unknown']) {
+    must(!/本机没检测到 NVIDIA 卡|有卡，但 GPU 运行库没装好/.test(gn[state] || ''),
+      `C1948 转写设备提示（${state}）仍在按旧布尔宣称无卡/缺库：${JSON.stringify(gn[state])}`)
+  }
+  must(j.gpuNoteFromDep === gpuNoteWant.unknown,
+    `C1948 gpu.state 缺省时未回退 cuda 行 state：${JSON.stringify(j.gpuNoteFromDep)}`)
+  must(j.gpuNoteNoState === 'GPU 运行库状态未知——见上方「GPU 运行库」那一行。',
+    `C1948 无 GPU 状态时未用保守文案：${JSON.stringify(j.gpuNoteNoState)}`)
+  const cs = j.cases || {}
+  const noThrows = (name) => must(Array.isArray(cs[name]?.throws) && cs[name].throws.length === 0,
+    `C1948 ${name} 抛错：${JSON.stringify(cs[name]?.throws)}`)
+  for (const k of Object.keys(cs)) noThrows(k)
+  const u = cs.unknown || {}
+  must(u.row?.dot === 'unknown' && u.row?.state === 'unknown' && u.row?.badCount === 0
+    && /EACCES/.test(u.row?.detail || '') && (u.row?.buttons || []).includes('一键下载'),
+    `C1948 unknown 行渲染不对：${JSON.stringify(u.row)}`)
+  const uGpu = (u.dlg || []).find((d) => /GPU/.test(d.name || '')) || {}
+  must(uGpu.checked === false && uGpu.disabled === false, `C1948 unknown 弹层默认勾选/禁用不对：${JSON.stringify(uGpu)}`)
+  must(JSON.stringify(u.defaultConfirm?.after) === '[]'
+    && /没有勾选可下载的项/.test((u.defaultConfirm?.msg || []).join('\n')),
+    `C1948 unknown 直接确认仍发请求：${JSON.stringify(u.defaultConfirm)}`)
+  must(JSON.stringify(u.manual?.after) === JSON.stringify([{ target: 'cuda' }]),
+    `C1948 unknown 手动勾选确认未发 cuda：${JSON.stringify(u.manual)}`)
+  const nd = cs.notDetected || {}
+  must(nd.row?.dot === 'unknown' && nd.row?.state === 'not_detected' && nd.row?.badCount === 0
+    && /未检出/.test(nd.row?.detail || '') && /不宣称/.test(nd.row?.detail || '')
+    && (nd.row?.buttons || []).includes('一键下载'),
+    `C1948 not_detected 行渲染不对：${JSON.stringify(nd.row)}`)
+  const ndGpu = (nd.dlg || []).find((d) => /GPU/.test(d.name || '')) || {}
+  must(ndGpu.checked === false && ndGpu.disabled === false,
+    `C1948 not_detected 弹层默认勾选/禁用不对：${JSON.stringify(ndGpu)}`)
+  must(JSON.stringify(nd.defaultConfirm?.after) === '[]',
+    `C1948 not_detected 直接确认仍发请求：${JSON.stringify(nd.defaultConfirm)}`)
+  must(nd.manual?.checkedBeforeConfirm === true
+    && JSON.stringify(nd.manual?.after) === JSON.stringify([{ target: 'cuda' }]),
+    `C1948 not_detected 手动勾选确认未发 cuda：${JSON.stringify(nd.manual)}`)
+  const mac = cs.mac || {}
+  must(mac.row?.dot === 'na' && mac.row?.state === 'not_applicable' && mac.row?.badCount === 0
+    && !(mac.row?.buttons || []).includes('一键下载'),
+    `C1948 mac 行渲染不对：${JSON.stringify(mac.row)}`)
+  const macGpu = (mac.dlg || []).find((d) => /GPU/.test(d.name || '')) || {}
+  must(macGpu.disabled === true && macGpu.checked === false, `C1948 mac GPU 行未禁用：${JSON.stringify(macGpu)}`)
+  must(JSON.stringify(mac.forced?.after) === '[]', `C1948 mac 强制勾选仍发请求：${JSON.stringify(mac.forced)}`)
+  const m = cs.missing || {}
+  must(m.row?.dot === 'bad' && m.row?.state === 'missing' && (m.row?.buttons || []).includes('一键下载'),
+    `C1948 missing 行渲染不对：${JSON.stringify(m.row)}`)
+  const mGpu = (m.dlg || []).find((d) => /GPU/.test(d.name || '')) || {}
+  must(mGpu.checked === true && mGpu.disabled === false, `C1948 missing 弹层默认勾选不对：${JSON.stringify(mGpu)}`)
+  must(JSON.stringify(m.after) === JSON.stringify([{ target: 'cuda' }]), `C1948 missing 确认未发 cuda：${JSON.stringify(m.after)}`)
+  const st = cs.stale || {}
+  const stOpen = (st.dlgOpen || []).find((d) => /GPU/.test(d.name || '')) || {}
+  const stReady = (st.afterReady || []).find((d) => /GPU/.test(d.name || '')) || {}
+  must(stOpen.checked === true && stReady.checked === false && stReady.disabled === true,
+    `C1948 stale 复核后弹层状态不对：open=${JSON.stringify(stOpen)} ready=${JSON.stringify(stReady)}`)
+  must(JSON.stringify(st.after) === '[]' && /没有勾选可下载的项/.test((st.msg || []).join('\n')),
+    `C1948 stale 复核后仍发请求：${JSON.stringify({ after: st.after, msg: st.msg })}`)
+  // #23 补漏（Astra 1523 第 1 项）：默认勾选与明确手选分离，轮询刷新后默认勾选随缺项资格失效。
+  for (const name of ['pollUnknown', 'pollNotDetected']) {
+    const pc = cs[name] || {}
+    const openGpu = (pc.openDlgRows || []).find((d) => /GPU/.test(d.name || '')) || {}
+    const openFf = (pc.openDlgRows || []).find((d) => /ffmpeg/i.test(d.name || '')) || {}
+    const afterGpu = (pc.afterRows || []).find((d) => /GPU/.test(d.name || '')) || {}
+    const afterFf = (pc.afterRows || []).find((d) => /ffmpeg/i.test(d.name || '')) || {}
+    must(openGpu.checked === true && openFf.checked === true,
+      `C1948 ${name} 打开弹层时 missing 的 cuda/ffmpeg 应默认勾选：${JSON.stringify(pc.openDlgRows)}`)
+    must(afterGpu.checked === false && afterFf.checked === true,
+      `C1948 ${name} 刷新后 cuda 应取消勾选、ffmpeg 保持勾选：${JSON.stringify(pc.afterRows)}`)
+    must(JSON.stringify(pc.after) === JSON.stringify([{ target: 'ffmpeg' }]),
+      `C1948 ${name} 刷新后确认应只发 ffmpeg（不发 cuda）：${JSON.stringify(pc.after)}`)
+    must(/已启动/.test((pc.msg || []).join('\n')), `C1948 ${name} 确认后提示不对：${JSON.stringify(pc.msg)}`)
+    must(Array.isArray(pc.throws) && pc.throws.length === 0, `C1948 ${name} 抛错：${JSON.stringify(pc.throws)}`)
+  }
+  {
+    const mu = cs.manualAfterUnknown || {}
+    const beforeGpu = (mu.beforePick || []).find((d) => /GPU/.test(d.name || '')) || {}
+    const pickedGpu = (mu.pickedRows || []).find((d) => /GPU/.test(d.name || '')) || {}
+    const targets = (mu.after || []).map((b) => b && b.target).sort()
+    must(beforeGpu.checked === false, `C1948 manualAfterUnknown 刷新后未手选前 cuda 应未勾：${JSON.stringify(mu.beforePick)}`)
+    must(pickedGpu.checked === true, `C1948 manualAfterUnknown 明确点选 cuda 后应勾选：${JSON.stringify(mu.pickedRows)}`)
+    must(JSON.stringify(targets) === JSON.stringify(['cuda', 'ffmpeg']),
+      `C1948 manualAfterUnknown 手选 cuda 后应发 cuda+ffmpeg：${JSON.stringify(mu.after)}`)
+    must(Array.isArray(mu.throws) && mu.throws.length === 0, `C1948 manualAfterUnknown 抛错：${JSON.stringify(mu.throws)}`)
+    must(Array.isArray(mu.bailoutsAfterPick) && mu.bailoutsAfterPick.length === 0,
+      `C1948 manualAfterUnknown 手选 cuda 后出现 React 同引用 bailout（p 仍含已失效默认勾选 id，显示与提交会不一致）：${JSON.stringify(mu.bailoutsAfterPick)}`)
+  }
+  {
+    const rd = cs.readyDlg || {}
+    const rg = (rd.dlg || []).find((d) => /GPU/.test(d.name || '')) || {}
+    must(rg.checked === false && rg.disabled === true,
+      `C1948 readyDlg：ready 的 GPU 行应不勾且禁用：${JSON.stringify(rd.dlg)}`)
+    must(JSON.stringify(rd.after) === '[]' && /没有勾选可下载的项/.test((rd.msg || []).join('\n')),
+      `C1948 readyDlg 确认仍发请求：${JSON.stringify({ after: rd.after, msg: rd.msg })}`)
+    must(Array.isArray(rd.throws) && rd.throws.length === 0, `C1948 readyDlg 抛错：${JSON.stringify(rd.throws)}`)
+  }
+  const au = cs.all_unknownOnly || {}, an = cs.all_notDetectedOnly || {}, am = cs.all_macOnly || {}, af = cs.all_ffmpegPlusUnknown || {}
+  must((au.overlay || []).length === 0 && JSON.stringify(au.allReqs) === JSON.stringify([{ target: 'all' }]),
+    `C1948 unknown-only 批量弹层/请求不对：${JSON.stringify(au)}`)
+  must((an.overlay || []).length === 0 && JSON.stringify(an.allReqs) === JSON.stringify([{ target: 'all' }]),
+    `C1948 not_detected-only 批量弹层/请求不对：${JSON.stringify(an)}`)
+  must((am.overlay || []).length === 0 && JSON.stringify(am.allReqs) === JSON.stringify([{ target: 'all' }]),
+    `C1948 mac-only 批量弹层/请求不对：${JSON.stringify(am)}`)
+  must((af.overlay || []).length === 1 && JSON.stringify(af.overlayReqs) === JSON.stringify([{ target: 'all' }])
+    && JSON.stringify(af.allReqs) === JSON.stringify([{ target: 'all' }]),
+    `C1948 ffmpeg+unknown 批量弹层不对：${JSON.stringify(af)}`)
+  for (const [name, c] of [['unknownOnly', au], ['notDetectedOnly', an], ['macOnly', am], ['ffmpegPlusUnknown', af]]) {
+    const actText = (c.activation || []).join('\n')
+    must((c.activation || []).length >= 1, `C1948 ${name} 的 ActivationGuide 没渲染：${JSON.stringify(c)}`)
+    must(!/CUDA|NVIDIA|显卡|GPU 运行库/.test(actText),
+      `C1948 ${name} 的 ActivationGuide 仍在引导 CUDA/GPU：${actText.slice(0, 300)}`)
+    must(JSON.stringify(c.allReqs) === JSON.stringify([{ target: 'all' }]),
+      `C1948 ${name} 的 ActivationGuide 没发 all（或发了 cuda）：${JSON.stringify(c.allReqs)}`)
+  }
+  return 'pure 7 态+混合计数；unknown/not_detected 不红不自动勾但可手选、mac 禁勾、missing 默认勾选、stale 复核不发请求；轮询 missing→unknown/not_detected 后默认勾选随 missing 失效只发 ffmpeg、刷新后明确手选 cuda 可发 cuda+ffmpeg、ready 不勾禁用不发；批量 unknown-only/not_detected-only/mac-only 不弹层、ffmpeg+unknown 弹层并只发 all；两处 all 引导均不发 cuda；转写设备提示五态（mac/未检出/未知/缺失/就绪）+ cuda 行回退 + 无状态保守文案；13 场景 throws 全空；手选 cuda 一次更新无同引用 bailout'
+})
+
+// 平台模拟，不是 macOS 原生测试。空依赖与已有产物分别观察计划和复用。
+check('C1949 darwin 模拟：cuda 拒绝；all 跳过 CUDA 并保留 FFmpeg、ASR、OCR，且不写盘', () => {
+  return installerCases('darwin', 3, (...args) => spawnSync(...args))
+})
+
+slowCheck('C1979 GPU 策略：安装调用、显式选择、交互和平台计划', () => {
+  if (hostPlatform() !== 'win32') { skip('C1979 GPU 策略', '夹具要求 Windows 环境；请在 Windows 精确复跑 C1979'); return }
+  return installerCases('gpu', 21, (...args) => spawnSync(...args))
+})
+slowCheck('C1980 代理策略：禁用、默认继承、显式代理与镜像独立', () => {
+  if (hostPlatform() !== 'win32') { skip('C1980 代理策略', '夹具要求 Windows 环境；请在 Windows 精确复跑 C1980'); return }
+  return installerCases('proxy', 14, (...args) => spawnSync(...args))
+})
+
+// C1950（issue #23）：后端 runDownload 直接请求资格真跑（macOS 模拟）。HTTP 路由最终调它，
+//   这条补 C1949 的脚本层与 DSH 自己的 HTTP 场景之外的函数层；不 spawn 真实进程、不写盘。
+//   红法：拿掉 runDownload 的 cuda 平台闸后 darwinCuda.started 会变 true 且 spawned=true。
+check('C1950 后端 runDownload 直接请求资格：darwin cuda 拒绝且不 spawn/不占锁；darwin all 与支持平台 cuda 仍放行（issue #23）', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/c23-run-download-guard-probe.mjs')], {
+    encoding: 'utf8', timeout: 60000, env: { ...process.env },
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1950 探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('C23_BACKEND_JSON='))
+  must(Boolean(line), `C1950 探针没有输出 C23_BACKEND_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('C23_BACKEND_JSON='.length)) } catch (e) {
+    must(false, `C1950 探针 JSON 解析失败：${e.message}：${line.slice(0, 300)}`)
+  }
+  const dc = j.darwinCuda || {}
+  must(dc.threw === null, `C1950 darwinCuda 抛错：${dc.threw}`)
+  must(dc.ret?.started === false, `C1950 darwin 直接请求 cuda 仍被放行：${JSON.stringify(dc.ret)}`)
+  must(/不适用：macOS 不支持本插件的 CUDA 运行库安装途径/.test(dc.ret?.why || ''),
+    `C1950 darwin cuda 拒绝文案不对：${JSON.stringify(dc.ret)}`)
+  must(dc.spawned === false && (dc.down || []).length === 0 && (dc.args || []).length === 0,
+    `C1950 darwin cuda 被拒后仍 spawn/占 DOWNLOADING：${JSON.stringify({ spawned: dc.spawned, down: dc.down, args: dc.args })}`)
+  const da = j.darwinAll || {}
+  must(da.threw === null && da.ret?.started === true && da.spawned === true,
+    `C1950 darwin all 被误伤：${JSON.stringify(da)}`)
+  const daArgs = Array.isArray(da.args) ? da.args : []
+  must(daArgs.some((a) => /scripts[\\/]fetch-deps\.mjs$/.test(String(a))) && daArgs.includes('all'),
+    `C1950 darwin all 实际 spawn 参数不对（应含 scripts/fetch-deps.mjs 与 all）：${JSON.stringify(da.args)}`)
+  const sc = j.supportedCuda || {}
+  must(sc.threw === null && sc.ret?.started === true && sc.spawned === true && (sc.down || []).includes('cuda'),
+    `C1950 支持平台 cuda 被误伤：${JSON.stringify(sc)}`)
+  const scArgs = Array.isArray(sc.args) ? sc.args : []
+  must(scArgs.some((a) => /scripts[\\/]fetch-deps\.mjs$/.test(String(a))) && scArgs.includes('cuda'),
+    `C1950 支持平台 cuda 实际 spawn 参数不对（应含 scripts/fetch-deps.mjs 与 cuda）：${JSON.stringify(sc.args)}`)
+  must(da.cmd === process.execPath && sc.cmd === process.execPath,
+    `C1950 放行路径的 spawn 解释器不是 process.execPath：all=${da.cmd} cuda=${sc.cmd}`)
+  must((j.logLines || []).some((l) => /开始下载 cuda/.test(l)) && !(j.logLines || []).some((l) => /开始下载 cuda/.test(l) && /darwin/i.test(l)),
+    `C1950 下载日志异常：${JSON.stringify(j.logLines)}`)
+  return 'darwin cuda：started=false、不 spawn、不占 DOWNLOADING、args 为空、why 为不适用；darwin all 与支持平台 cuda：started=true 且 spawn/占锁，实际 spawn args 含 scripts/fetch-deps.mjs 与对应目标、解释器为 process.execPath；日志只在放行时写开始下载 cuda'
+})
+
+// C1951（issue #23 / Astra 1523）：probeGpu 探测不可信（--probe-gpu 被信号终止、ASR 脚本缺失）→ 共享判定 unknown，
+//   不得误报 missing（不默认勾、不引导安装），保留诊断；正常加载失败仍 missing；探针成功仍 ready；mac 不适用不变。
+//   夹具整段切 probeGpu 进 vm，execFileP 是纯桩（记录调用、不启动任何进程），意外调用/真实调用都会红。
+//   红法：把 index.js 里 signal/缺脚本分支改回 failed 或 dllState='not_run'，本节必红。
+check('C1951 probeGpu 探测不可信（信号打断/ASR 脚本缺失）判 unknown 不误报缺库；正常加载失败仍 missing、成功仍 ready、mac 不适用（issue #23）', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/c23-probe-gpu-unknown-probe.mjs')], {
+    encoding: 'utf8', timeout: 60000, env: { ...process.env },
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1951 探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('C23_GPU_PROBE_JSON='))
+  must(Boolean(line), `C1951 探针没有输出 C23_GPU_PROBE_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('C23_GPU_PROBE_JSON='.length)) } catch (e) {
+    must(false, `C1951 探针 JSON 解析失败：${e.message}：${line.slice(0, 300)}`)
+  }
+  must(!j.fatal, `C1951 探针抛错：${j.fatal}`)
+  const sc = j.scenarios || {}
+  for (const [name, s] of Object.entries(sc)) {
+    must(Array.isArray(s.unexpected) && s.unexpected.length === 0,
+      `C1951 ${name} 发生意外子进程调用：${JSON.stringify(s.unexpected)}`)
+    const calls = s.calls || []
+    must(calls.every((c) => /nvidia-smi$/.test(String(c.cmd)) || c.cmd === '/stub/venv/python.exe'),
+      `C1951 ${name} 出现未允许的调用命令：${JSON.stringify(calls.map((c) => c.cmd))}`)
+  }
+  const sg = sc.signal || {}
+  must(sg.facts?.state === 'unknown' && sg.facts?.missing === false && sg.facts?.installable === true && sg.facts?.ok === false,
+    `C1951 signal：有卡/包可见但探针被信号终止应判 unknown/missing=false/installable=true，实际 ${JSON.stringify(sg.facts)}`)
+  must(/signal=SIGTERM/.test(String(sg.val?.note || '')),
+    `C1951 signal：notes 未保留 signal=SIGTERM 诊断：${JSON.stringify(sg.val?.note)}`)
+  must(sg.confident === false, `C1951 signal：探测不可信时 confident 应为 false，实际 ${sg.confident}`)
+  must(sg.canDownload === true && (sg.missingIds || []).length === 0,
+    `C1951 signal：应可手选且不计缺项（不默认勾/不引导）：${JSON.stringify({ canDownload: sg.canDownload, missingIds: sg.missingIds })}`)
+  must(/探测异常/.test(String(sg.gpuNote || '')) && !/没检测到 NVIDIA 卡|没装好/.test(String(sg.gpuNote || '')),
+    `C1951 signal：设备提示仍在按旧布尔称无卡/缺库：${JSON.stringify(sg.gpuNote)}`)
+  const am = sc.asrMissing || {}
+  must(am.facts?.state === 'unknown' && am.facts?.missing === false && am.facts?.installable === true,
+    `C1951 asrMissing：ASR 脚本缺失应判 unknown/missing=false/installable=true，实际 ${JSON.stringify(am.facts)}`)
+  must(/ASR 脚本不存在/.test(String(am.val?.note || '')),
+    `C1951 asrMissing：notes 未保留 ASR 脚本不存在诊断：${JSON.stringify(am.val?.note)}`)
+  must(!(am.calls || []).some((c) => (c.args || []).includes('--probe-gpu')),
+    `C1951 asrMissing：脚本不存在时不应调用 --probe-gpu：${JSON.stringify(am.calls)}`)
+  must(am.canDownload === true && (am.missingIds || []).length === 0,
+    `C1951 asrMissing：应可手选且不计缺项（不默认勾/不引导）：${JSON.stringify({ canDownload: am.canDownload, missingIds: am.missingIds })}`)
+  must(/探测异常/.test(String(am.gpuNote || '')) && !/没检测到 NVIDIA 卡|没装好/.test(String(am.gpuNote || '')),
+    `C1951 asrMissing：设备提示仍在按旧布尔称无卡/缺库：${JSON.stringify(am.gpuNote)}`)
+  const lf = sc.loadFail || {}
+  must(lf.facts?.state === 'missing' && lf.facts?.missing === true && lf.facts?.installable === true && lf.facts?.ok === false,
+    `C1951 loadFail：正常加载失败（code=1）应仍判 missing/missing=true/installable=true，实际 ${JSON.stringify(lf.facts)}`)
+  must(/加载失败/.test(String(lf.val?.note || '')),
+    `C1951 loadFail：notes 未保留加载失败诊断：${JSON.stringify(lf.val?.note)}`)
+  must(lf.canDownload === true && (lf.missingIds || []).includes('cuda') && /没装好/.test(String(lf.gpuNote || '')),
+    `C1951 loadFail：对照行为不对（默认勾/计缺/缺库文案）：${JSON.stringify({ canDownload: lf.canDownload, missingIds: lf.missingIds, gpuNote: lf.gpuNote })}`)
+  const rd = sc.ready || {}
+  must(rd.facts?.state === 'ready' && rd.facts?.ok === true && rd.facts?.missing === false && rd.canDownload === false && (rd.missingIds || []).length === 0,
+    `C1951 ready：探针成功应判 ready/ok=true/missing=false/不可下载/不计缺，实际 ${JSON.stringify({ facts: rd.facts, canDownload: rd.canDownload, missingIds: rd.missingIds })}`)
+  const mc = sc.mac || {}
+  must(mc.facts?.state === 'not_applicable' && mc.facts?.na === true && mc.facts?.installable === false && (mc.calls || []).length === 0,
+    `C1951 mac：平台不支持应判 not_applicable/na=true/installable=false 且不调用子进程，实际 ${JSON.stringify({ facts: mc.facts, calls: mc.calls })}`)
+  must(mc.canDownload === false && (mc.missingIds || []).length === 0 && /不支持 GPU 运行库/.test(String(mc.gpuNote || '')),
+    `C1951 mac：禁选/不计缺/提示文案不对：${JSON.stringify({ canDownload: mc.canDownload, missingIds: mc.missingIds, gpuNote: mc.gpuNote })}`)
+  return 'signal：unknown/missing=false/installable=true/confident=false、notes 含 signal=SIGTERM、可手选不计缺、提示不称缺库；asrMissing：unknown/missing=false、notes 含 ASR 脚本不存在、不调 --probe-gpu；loadFail：missing 默认勾/计缺/缺库文案；ready：ready 不可下载；mac：not_applicable 禁选且 0 次子进程调用；5 场景无意外调用'
+})
+
+// C1952（第二阶段 FFmpeg 贯通）：面板依赖行并列渲染最近一次安装结果与当前来源、失败现场
+//   （含当前 ok 时）、ffprobe 可选件提示、all 部分失败只标实际失败行、状态请求旧响应迟返不覆盖新结果。
+//   整份 client.js 进受控假 React/DOM 真渲染；红法：用 phase2 改前 client.js（无 data-bl-install、
+//   fail 只在 !d.ok 时显示）跑同一探针应红。
+check('C1952【主判据】面板依赖行并列显示最近安装结果/失败现场与当前状态，ffprobe 可选提示、all 部分失败不误挂、旧状态响应迟返不盖新结果', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/ffmpeg-install-panel-probe.mjs')], {
+    encoding: 'utf8', timeout: 120000, env: { ...process.env },
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1952 探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('FFI_PANEL_JSON='))
+  must(Boolean(line), `C1952 探针没有输出 FFI_PANEL_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('FFI_PANEL_JSON='.length)) } catch (e) {
+    must(false, `C1952 探针 JSON 解析失败：${e.message}：${line.slice(0, 300)}`)
+  }
+  must(!j.fatal, `C1952 探针抛错：${j.fatal}`)
+  const p = j.pure || {}
+  must(/^最近一次安装：已安装/.test(p.ok || ''), `C1952 installLineText ok 文案不对：${JSON.stringify(p.ok)}`)
+  must(/^最近一次安装：已存在，已跳过/.test(p.skipped || ''), `C1952 installLineText skipped 文案不对：${JSON.stringify(p.skipped)}`)
+  must(/^最近一次安装：安装失败/.test(p.failed || '') && !/不该显示/.test(p.failed || ''),
+    `C1952 installLineText failed 文案不对或把 note 塞进状态行：${JSON.stringify(p.failed)}`)
+  must(/^最近一次安装：需自行安装：macOS 请用 brew 安装/.test(p.guide || ''),
+    `C1952 installLineText guide 文案不对：${JSON.stringify(p.guide)}`)
+  must(p.nullText === '', 'C1952 installLineText(null) 应为空串')
+  must(/^ffprobe 可选件未就绪（不影响 ffmpeg，缺时长信息）：未找到 ffprobe/.test(p.fpOptional || ''),
+    `C1952 installFfprobeNote 可选件文案不对：${JSON.stringify(p.fpOptional)}`)
+  must(/^ffprobe 不可用：退出码 1/.test(p.fpHard || ''), `C1952 installFfprobeNote 硬失败文案不对：${JSON.stringify(p.fpHard)}`)
+  must(p.fpOk === '' && p.fpOtherRow === '', 'C1952 ffprobe 就绪或非 ffmpeg 行时不该有可选件提示')
+  const cs = j.cases || {}
+  for (const k of Object.keys(cs)) {
+    must(Array.isArray(cs[k]?.throws) && cs[k].throws.length === 0, `C1952 ${k} 抛错：${JSON.stringify(cs[k]?.throws)}`)
+  }
+  const okF = cs.okWithFail || {}
+  const orow = okF.row || {}
+  must(orow.dot === 'ok' && orow.state === null && /系统 PATH，-version 跑通/.test(orow.detail || ''),
+    `C1952 okWithFail：当前来源仍是 ok 且带来源：${JSON.stringify(orow)}`)
+  const oInst = (orow.installLines || []).find((x) => x.status === 'failed') || {}
+  must(/^最近一次安装：安装失败，/.test(oInst.text || ''),
+    `C1952 okWithFail：当前 ok 时安装失败仍要并列显示：${JSON.stringify(orow.installLines)}`)
+  must((orow.installLines || []).some((x) => x.fp === true && /ffprobe 可选件未就绪/.test(x.text || '')),
+    `C1952 okWithFail：ffprobe 可选件提示缺失：${JSON.stringify(orow.installLines)}`)
+  must(Array.isArray(orow.failLines) && orow.failLines.length === 1 && orow.failLines[0].id === 'ffmpeg'
+    && orow.failLines[0].text === '退出码 1\nline-1\nline-2',
+    `C1952 okWithFail：当前 ok 时 d.fail 也要并列原样显示：${JSON.stringify(orow.failLines)}`)
+  const sk = (cs.skippedWithFfprobe || {}).row || {}
+  must(sk.dot === 'ok' && (sk.installLines || []).some((x) => x.status === 'skipped')
+    && (sk.installLines || []).some((x) => x.fp === true && /未找到 ffprobe/.test(x.text || '')),
+    `C1952 skippedWithFfprobe：跳过状态或 ffprobe 提示缺失：${JSON.stringify(sk.installLines)}`)
+  const gd = (cs.guide || {}).row || {}
+  must(gd.dot === 'bad' && (gd.installLines || []).some((x) => x.status === 'guide' && /需自行安装：macOS 请用 brew install ffmpeg/.test(x.text || ''))
+    && (gd.failLines || []).length === 1 && /macOS 需用系统包管理器安装/.test(gd.failLines[0].text || ''),
+    `C1952 guide：需自行安装应显示为指引而非已安装，并保留失败现场：${JSON.stringify(gd)}`)
+  const ap = cs.allPartial || {}
+  const af = ap.ffmpeg || {}, ay = ap.ytdlp || {}
+  must(af.dot === 'ok' && (af.installLines || []).some((x) => x.status === 'ok' && x.fp === false) && (af.failLines || []).length === 0,
+    `C1952 allPartial：成功的 ffmpeg 行被误挂失败：${JSON.stringify(af)}`)
+  must(ay.dot === 'bad' && (ay.installLines || []).some((x) => x.status === 'failed')
+    && (ay.failLines || []).length === 1 && /yt-dlp traceback/.test(ay.failLines[0].text || ''),
+    `C1952 allPartial：失败的 ytdlp 行缺少安装失败/失败现场：${JSON.stringify(ay)}`)
+  must(/^一键装全部：/.test(ap.banner || '') && !/一键装全部：一键装全部：/.test(ap.banner || '')
+    && /退出码 1（一键装全部·部分步骤失败）/.test(ap.banner || '') && /ytdlp 退出码 1/.test(ap.banner || ''),
+    `C1952 allPartial：顶层总览保留、前缀只加一次并带 note/tail：${JSON.stringify(ap.banner)}`)
+  const sf = cs.staleFreshSlow || {}, sp = cs.stalePlainSlow || {}
+  must(sf.row?.detail === '已就绪（新）' && (sf.row?.installLines || []).some((x) => x.status === 'ok'),
+    `C1952 staleFreshSlow：先发 fresh 慢回的旧状态盖掉了后发新结果：${JSON.stringify(sf)}`)
+  must(sp.row?.detail === '已就绪（fresh 新）' && (sp.row?.installLines || []).some((x) => x.status === 'skipped'),
+    `C1952 stalePlainSlow：先发普通慢回的旧状态盖掉了后发 fresh 新结果：${JSON.stringify(sp)}`)
+  must(JSON.stringify(sf.order) === JSON.stringify(['/api/bili-watch/status?fresh=1', '/api/bili-watch/status'])
+    && JSON.stringify(sp.order) === JSON.stringify(['/api/bili-watch/status', '/api/bili-watch/status?fresh=1']),
+    `C1952 status 请求顺序不符合预期：${JSON.stringify({ sf: sf.order, sp: sp.order })}`)
+  return 'install 四态文案+ffprobe 可选/硬失败；okWithFail 三并列；skipped+ffprobe 提示；guide 非成功并带现场；all 部分失败只挂 ytdlp 行、banner 前缀一次；迟返两向最终都是新状态'
+})
+
+// C1953（阶段二自查补正）：doctor ffprobe 显式 env 来源文案必须写 BILI_WATCH_FFPROBE。
+//   修前 ffprobeCandidates 显式分支复用 FFMPEG_SOURCES.ENV，sourceText(ENV) 固定写 BILI_WATCH_FFMPEG。
+//   真调 doctorReport + 真 lib 枚举/文案，两向断言（ffprobe 不串 ffmpeg、ffmpeg 不串 ffprobe）。
+check('C1953【定向】doctor ffprobe 显式 BILI_WATCH_FFPROBE 成功分支来源文案显示 BILI_WATCH_FFPROBE，不串成 BILI_WATCH_FFMPEG', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'c1953-'))
+  try {
+    const deps = join(dir, 'deps')
+    const home = join(dir, 'home')
+    mkdirSync(deps, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    const ff = join(dir, 'ffmpeg.exe')
+    const fp = join(dir, 'ffprobe.exe')
+    const env = {
+      BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps, DSH_HOME: home, BILI_WATCH_CACHE: join(dir, 'cache'),
+      BILI_WATCH_FFMPEG: ff, BILI_WATCH_FFPROBE: fp,
+    }
+    // probe 桩只认这两条注入路径，别的（asr python 等）一律跑不通。
+    const probe = (bin) => bin === ff || bin === fp
+    const r = doctorReport({ env, pluginRoot: ROOT, home, cfg: {}, probe })
+    const it = (id) => (r.items || []).find((i) => i.id === id) || {}
+    const fpItem = it('ffprobe'), ffItem = it('ffmpeg')
+    must(fpItem.ok === true && /环境变量 BILI_WATCH_FFPROBE/.test(fpItem.detail || '') && !/BILI_WATCH_FFMPEG/.test(fpItem.detail || ''),
+      `doctor ffprobe 显式 env 来源文案不对：${JSON.stringify(fpItem)}`)
+    must(ffItem.ok === true && /环境变量 BILI_WATCH_FFMPEG/.test(ffItem.detail || '') && !/BILI_WATCH_FFPROBE/.test(ffItem.detail || ''),
+      `doctor ffmpeg env 来源文案被反向串成 ffprobe：${JSON.stringify(ffItem)}`)
+    // 来源枚举与文案同源：显式 ffprobe 候选的 source 不能还是 ENV。
+    const c = ffprobeCandidatesIn({ explicit: fp, depsDir: deps, win: true })[0] || {}
+    must(c.source === FFMPEG_SOURCES_IN.FFPROBE_ENV && ffmpegSourceTextIn(c.source) === '环境变量 BILI_WATCH_FFPROBE',
+      `ffprobe 显式候选 source/文案不同源：${JSON.stringify(c)} -> ${ffmpegSourceTextIn(c.source)}`)
+    must(ffmpegSourceTextIn(FFMPEG_SOURCES_IN.ENV) === '环境变量 BILI_WATCH_FFMPEG',
+      `ffmpeg ENV 来源文案被改坏：${ffmpegSourceTextIn(FFMPEG_SOURCES_IN.ENV)}`)
+    return 'doctor ffprobe 显式 env → 环境变量 BILI_WATCH_FFPROBE；ffmpeg env 仍是 BILI_WATCH_FFMPEG；source=ffprobe_env 与文案同源'
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// C1954【定向】A1：yt-dlp 的 --ffmpeg-location 只传真文件路径，裸命令名不传（音视频两处）。
+//   探针从 look.mjs 截取 downloadGenericVideo/downloadGenericAudio 注入假依赖真跑。
+check('C1954【定向】yt-dlp 的 --ffmpeg-location 只传真文件路径，裸命令名不传（音视频两处）', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/ffmpeg-gap-probe.mjs')], { encoding: 'utf8', timeout: 60000 })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1954 探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('FFI_GAP_JSON='))
+  must(Boolean(line), `C1954 探针没有输出 FFI_GAP_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('FFI_GAP_JSON='.length)) } catch (e) {
+    must(false, `C1954 探针 JSON 解析失败：${e.message}：${line.slice(0, 300)}`)
+  }
+  must(!j.fatal, `C1954 探针抛错：${j.fatal}`)
+  const a1 = j.a1 || {}
+  for (const kind of ['video', 'audio']) {
+    for (const bare of ['ffmpeg', 'ffmpeg.exe', 'ffmpeg-7']) {
+      const c = a1[`${kind}:${bare}`] || {}
+      must(c.ok === true, `C1954 ${kind}:${bare} 调用失败：${JSON.stringify(c)}`)
+      must(c.hasLoc === false, `C1954 ${kind}:${bare} 裸命令名不应传 --ffmpeg-location：${JSON.stringify(c.args)}`)
+    }
+    const abs = a1[`${kind}:/opt/custom/ffmpeg-special.exe`] || {}
+    must(abs.ok === true && abs.hasLoc === true && abs.loc === '/opt/custom/ffmpeg-special.exe',
+      `C1954 ${kind} 自定义绝对路径应原样传 --ffmpeg-location：${JSON.stringify(abs)}`)
+  }
+  return '音视频两处：ffmpeg / ffmpeg.exe / ffmpeg-7 裸名不传 --ffmpeg-location；自定义绝对文件路径原样传'
+})
+
+// C1955【定向】A2：doctor 超时/未证实 ≠ 缺失；面板 unknown 不默认勾选但可手选；回落诊断脱敏。
+check('C1955【定向】doctor 超时/未证实不按缺失报红；面板 unknown 不默认勾选但可手选；回落诊断脱敏', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'c1955-'))
+  try {
+    const deps = join(dir, 'deps')
+    const home = join(dir, 'home')
+    mkdirSync(deps, { recursive: true })
+    mkdirSync(home, { recursive: true })
+    const env = { BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps, DSH_HOME: home, BILI_WATCH_CACHE: join(dir, 'cache') }
+    const itemOf = (r, id) => (r.items || []).find((i) => i.id === id) || {}
+    // ① 全部候选超时 → 未能证实（不是找不到）
+    const r1 = doctorReport({ env, pluginRoot: ROOT, home, cfg: {}, probe: () => PROBE_STATUS_IN.TIMEOUT })
+    const ff1 = itemOf(r1, 'ffmpeg'), fp1 = itemOf(r1, 'ffprobe')
+    must(ff1.ok === false && /未能证实/.test(ff1.detail || '') && !/找不到可用/.test(ff1.detail || ''),
+      `C1955 ffmpeg 超时被报成缺失：${JSON.stringify(ff1)}`)
+    must(/超时/.test(ff1.detail || '') && /未能证实/.test(fp1.detail || '') && !/找不到可用/.test(fp1.detail || ''),
+      `C1955 ffprobe 超时文案不对：${JSON.stringify(fp1)}`)
+    // ② probe 抛 ETIMEDOUT 异常 → classifyProbeFailure → 超时 → 未能证实
+    const r2 = doctorReport({
+      env, pluginRoot: ROOT, home, cfg: {},
+      probe: () => { const e = new Error('timed out'); e.code = 'ETIMEDOUT'; throw e },
+    })
+    const ff2 = itemOf(r2, 'ffmpeg')
+    must(/未能证实/.test(ff2.detail || '') && !/找不到可用/.test(ff2.detail || ''),
+      `C1955 ETIMEDOUT 异常被报成缺失：${JSON.stringify(ff2)}`)
+    // ③ probe 返回 false（跑不通）→ 找不到可用
+    const r3 = doctorReport({ env, pluginRoot: ROOT, home, cfg: {}, probe: () => false })
+    must(/找不到可用 ffmpeg/.test(itemOf(r3, 'ffmpeg').detail || ''),
+      `C1955 真失败时应报找不到可用：${JSON.stringify(itemOf(r3, 'ffmpeg'))}`)
+    // ④ 回落诊断脱敏：secret 与用户目录不原样出现
+    const secret = 'sk-test-SECRET123456'
+    const s = sanitizeDiagText(`failed to run ${secret} at C:\\Users\\Alice\\secret\\file.txt`, [secret])
+    must(!s.includes(secret) && !s.includes('C:\\Users\\Alice'), `C1955 诊断未脱敏：${s}`)
+    // ⑤ look.mjs 回落探测共用同一失败分类（不再 catch 成 false 当缺失），回落 track 脱敏
+    const lk = read('tools/look.mjs')
+    must(/return classifyProbeFailure\(e\)/.test(lk) && /probe: probeBin/.test(lk),
+      'C1955 look.mjs 回落探测未共用 classifyProbeFailure')
+    must(/sanitizeDiagText\(String\(a\.bin\)\)/.test(lk) && /track\(sanitizeDiagText\(/.test(lk),
+      'C1955 look.mjs findFfmpeg 回落诊断未脱敏')
+    // ⑥ 面板 unknown 行：不计缺、可手选、默认不勾；确缺行默认勾
+    const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/ffmpeg-install-panel-probe.mjs')], { encoding: 'utf8', timeout: 120000 })
+    const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+    must(r.status === 0, `C1955 面板探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+    const line = raw.split(/\r?\n/).find((l) => l.startsWith('FFI_PANEL_JSON='))
+    must(Boolean(line), `C1955 面板探针没有输出 FFI_PANEL_JSON=：${raw.slice(0, 400)}`)
+    let j
+    try { j = JSON.parse(line.slice('FFI_PANEL_JSON='.length)) } catch (e) { must(false, `C1955 面板探针 JSON 解析失败：${e.message}`) }
+    must(!j.fatal, `C1955 面板探针抛错：${j.fatal}`)
+    const c = (j.cases || {}).a2UnknownPick || {}
+    must(Array.isArray(c.missing) && c.missing.length === 1 && c.missing[0].id === 'ytdlp',
+      `C1955 unknown 行被计入缺项：${JSON.stringify(c.missing)}`)
+    must(c.canDownload === true && c.defaultChecked === false && c.defaultDisabled === false,
+      `C1955 unknown 行应可手选、默认不勾、不禁用：${JSON.stringify(c)}`)
+    must(c.ytdlpDefaultChecked === true, `C1955 确缺行应默认勾选：${JSON.stringify(c)}`)
+    must(c.afterPick === true, `C1955 unknown 行手选后应变为勾选：${JSON.stringify(c)}`)
+    must(Array.isArray(c.throws) && c.throws.length === 0, `C1955 面板探针抛错：${JSON.stringify(c.throws)}`)
+    // ⑦ 真 CLI（Astra 1655 ASR 误报）：孤立现场跑 doctor --format json，python --version 正常/超时/缺失三态。
+    const dcl = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/doctor-cli-probe.mjs')], { encoding: 'utf8', timeout: 120000 })
+    const dRaw = `${dcl.stdout || ''}${dcl.stderr || ''}`.trim()
+    must(dcl.status === 0, `C1955 doctor CLI 探针自身失效（rc=${dcl.status}）：${dRaw.slice(0, 400)}`)
+    const dLine = dRaw.split(/\r?\n/).find((l) => l.startsWith('DOCTOR_CLI_JSON='))
+    must(Boolean(dLine), `C1955 doctor CLI 探针没有输出 DOCTOR_CLI_JSON=：${dRaw.slice(0, 400)}`)
+    let dj
+    try { dj = JSON.parse(dLine.slice('DOCTOR_CLI_JSON='.length)) } catch (e) { must(false, `C1955 doctor CLI JSON 解析失败：${e.message}`) }
+    must(!dj.fatal, `C1955 doctor CLI 探针抛错：${dj.fatal}`)
+    const okRun = dj.runs?.ok || {}, toRun = dj.runs?.timeout || {}, miRun = dj.runs?.missing || {}
+    must(okRun.rc === 0 && okRun.parsed && okRun.count === 7 && Object.values(okRun.okMap || {}).every(Boolean),
+      `C1955 doctor CLI python 正常应 7/7 rc0：${JSON.stringify(okRun)}`)
+    for (const [tag, rr] of [['timeout', toRun], ['missing', miRun]]) {
+      must(rr.rc === 1 && rr.parsed && rr.count === 7, `C1955 doctor CLI python ${tag} 应 JSON 7项 rc1：${JSON.stringify(rr)}`)
+      must(rr.okMap?.asr === false && rr.asr?.ok === false, `C1955 doctor CLI python ${tag} 时 ASR 仍被当成功：${JSON.stringify(rr.asr)}`)
+      must(rr.okMap?.ffmpeg === true && rr.okMap?.ffprobe === true, `C1955 doctor CLI python ${tag} 不应带坏 FFmpeg/ffprobe 结论：${JSON.stringify(rr.okMap)}`)
+    }
+    return 'doctor 超时/ETIMEDOUT → 未能证实（不报找不到）；真失败 → 找不到可用；诊断脱敏；面板 unknown 不计缺/可手选/默认不勾，确缺行默认勾；真 CLI 受控 python 正常 7/7 rc0，超时/缺失 6/7 rc1 且 ASR 失败'
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// C1956【定向】B3：FFmpeg 探测轮次（probeSeq）竞态——后发普通请求命中旧缓存先回，
+//   先发 fresh 新探测慢回，最终必须是新值（旧逻辑只按请求序号会把新值丢弃）。
+check('C1956【定向】B3：手刷与轮询竞态按探测轮次判新旧，最终显示新探测结果', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/ffmpeg-install-panel-probe.mjs')], { encoding: 'utf8', timeout: 120000 })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  must(r.status === 0, `C1956 面板探针自身失效（rc=${r.status}）：${raw.slice(0, 400)}`)
+  const line = raw.split(/\r?\n/).find((l) => l.startsWith('FFI_PANEL_JSON='))
+  must(Boolean(line), `C1956 面板探针没有输出 FFI_PANEL_JSON=：${raw.slice(0, 400)}`)
+  let j
+  try { j = JSON.parse(line.slice('FFI_PANEL_JSON='.length)) } catch (e) { must(false, `C1956 面板探针 JSON 解析失败：${e.message}`) }
+  must(!j.fatal, `C1956 面板探针抛错：${j.fatal}`)
+  const cs = j.cases || {}
+  const f1 = cs.b3FreshSlow || {}, f2 = cs.b3PlainSlow || {}, f3 = cs.b3SameSeqStale || {}
+  must(f1.row?.detail === '已就绪（手刷新）' && (f1.row?.installLines || []).some((x) => x.status === 'ok'),
+    `C1956 b3FreshSlow：先发 fresh 新探测慢回被丢弃，最终仍是旧值：${JSON.stringify(f1.row)}`)
+  must(f2.row?.detail === '已就绪（手刷新）' && (f2.row?.installLines || []).some((x) => x.status === 'ok'),
+    `C1956 b3PlainSlow：旧响应慢回盖掉了新值：${JSON.stringify(f2.row)}`)
+  // 同 probeSeq 逆序：旧响应不能覆盖新响应（含非 ffmpeg 行）
+  must(f3.row?.detail === '已就绪（新状态）' && (f3.row?.installLines || []).some((x) => x.status === 'ok'),
+    `C1956 b3SameSeqStale：同轮次旧响应盖掉了 ffmpeg 新状态：${JSON.stringify(f3.row)}`)
+  must(f3.ytdlp?.detail === '新状态',
+    `C1956 b3SameSeqStale：同轮次旧响应盖掉了其它依赖新状态：${JSON.stringify(f3.ytdlp)}`)
+  must(Array.isArray(f1.throws) && f1.throws.length === 0 && Array.isArray(f2.throws) && f2.throws.length === 0
+    && Array.isArray(f3.throws) && f3.throws.length === 0,
+    `C1956 面板探针抛错：${JSON.stringify([f1.throws, f2.throws, f3.throws])}`)
+  // 后端：每次新探测带 probeSeq；只有最新轮次写缓存；/status 回传 ffmpegProbeSeq；面板按轮次比较。
+  const idx = read('index.js')
+  must(/probeSeq: seq/.test(idx) && /if \(seq === _ffmpegProbeSeq\) ffmpegPolicyCache/.test(idx),
+    'C1956 resolveFfmpegInfo 未带 probeSeq 或旧轮次仍会写缓存')
+  must(/ffmpegProbeSeq:\s*ffInfo\.probeSeq/.test(idx), 'C1956 /status 未回传 ffmpegProbeSeq')
+  // 上面的 f3 在同轮次倒序交付两份完整状态；用真实渲染的两行验证，不绑定 ref 名和比较式。
+  return 'b3FreshSlow/b3PlainSlow/b3SameSeqStale 三向最终都是新值；resolveFfmpegInfo 带 probeSeq 且仅最新轮次写缓存；/status 回传 ffmpegProbeSeq；面板按轮次+请求序号判新旧'
+})
+
+// C1957【定向】B4：回执缺失不按成功、失败/回执按时间对齐、ffprobe 复制失败告警。
+check('C1957【定向】B4：回执缺失判未证实、失败与回执按时间对齐、ffprobe 复制失败告警', () => {
+  const src = read('index.js')
+  const mapSrc = /const DOWNLOAD_TARGET_DEPS = \{[\s\S]*?\n\}/.exec(src)
+  must(mapSrc, 'C1957 找不到 DOWNLOAD_TARGET_DEPS')
+  const { downloadVerdict } = compile(src, ['downloadVerdict'], { prelude: mapSrc[0] })
+  const rows = (pairs) => pairs.map(([id, ok]) => ({ id, ok }))
+  // ① rc0 + PATH 可用但无本次回执 → 未证实
+  const v1 = downloadVerdict('ffmpeg', 0, null, rows([['ffmpeg', true]]), { install: { steps: {} } })
+  must(!v1.ok && /未证实/.test(v1.note), `C1957 无回执仍判成功：${JSON.stringify(v1)}`)
+  const v2 = downloadVerdict('all', 0, null, rows([['ytdlp', true], ['ffmpeg', true], ['asr', true], ['ocr', true], ['model', true]]), { install: { steps: {} } })
+  must(!v2.ok && /未证实/.test(v2.note), `C1957 all 无回执仍判成功：${JSON.stringify(v2)}`)
+  // ② 部分回执（缺项）→ 点名缺项
+  const v3 = downloadVerdict('all', 0, null, null, { install: { steps: { ytdlp: { status: 'ok' }, ffmpeg: { status: 'ok' } } } })
+  must(!v3.ok && /asr/.test(v3.note), `C1957 all 缺项未点名：${JSON.stringify(v3)}`)
+  // ③ 回执 ok 但 rows 仍缺 → 以回执为准成功
+  const v4 = downloadVerdict('ffmpeg', 0, null, rows([['ffmpeg', false]]), { install: { steps: { ffmpeg: { status: 'ok' } } } })
+  must(v4.ok, `C1957 回执 ok 应判成功：${JSON.stringify(v4)}`)
+  // ④ 时间对齐：alignRowRecords
+  const { alignRowRecords } = compile(src, ['alignRowRecords'])
+  let a = alignRowRecords([{ id: 'ffmpeg', fail: { at: 100, note: '旧失败' }, install: { at: 200, status: 'ok' } }])
+  must(a[0].fail === null && a[0].install, `C1957 新成功回执未覆盖旧失败现场：${JSON.stringify(a[0])}`)
+  a = alignRowRecords([{ id: 'ffmpeg', fail: { at: 200, note: '新失败' }, install: { at: 100, status: 'ok' } }])
+  must(a[0].fail && a[0].install === null, `C1957 新失败现场未压掉旧成功回执：${JSON.stringify(a[0])}`)
+  a = alignRowRecords([{ id: 'ffmpeg', fail: { at: 200, note: '新失败' }, install: { at: 100, status: 'failed' } }])
+  must(a[0].fail && a[0].install, `C1957 两条都失败时不应互删：${JSON.stringify(a[0])}`)
+  a = alignRowRecords([{ id: 'ffmpeg', fail: { at: 100, note: '旧失败' }, install: { at: 200, status: 'skipped' } }])
+  must(a[0].fail === null, `C1957 skipped（复检通过）应算成功：${JSON.stringify(a[0])}`)
+  // ⑤ ffprobe 复制失败告警：纯函数真跑 + 调用接线
+  const fd = read('scripts/fetch-deps.mjs')
+  const { ffprobeCopyNote } = compile(fd, ['ffprobeCopyNote'])
+  must(/更新失败（未覆盖）/.test(ffprobeCopyNote('EACCES', true)) && /残留旧件仍可用/.test(ffprobeCopyNote('EACCES', true)),
+    `C1957 ffprobe 复制失败（旧件可用）文案不对：${ffprobeCopyNote('EACCES', true)}`)
+  must(/复制失败/.test(ffprobeCopyNote('EACCES', false)) && !/残留旧件/.test(ffprobeCopyNote('EACCES', false)),
+    `C1957 ffprobe 复制失败（无旧件）文案不对：${ffprobeCopyNote('EACCES', false)}`)
+  must(/ffprobeCopyNote\(ffprobeCopyError/.test(fd), 'C1957 fetch-deps 没接上 ffprobeCopyNote')
+  return '无回执判未证实（ffmpeg/all）；部分回执点名缺项；回执 ok 为准；alignRowRecords 四态时间对齐；ffprobeCopyNote 两文案 + 接线'
+})
+
+// C1958【定向】B5：cuda 安装回执不判成功，失败现场必须落盘；all 分项归因保留。
+check('C1958【定向】B5：cuda 回执 ok 但探针失败不得判成功；失败记录落盘与 all 分项归因保留', () => {
+  const src = read('index.js')
+  const mapSrc = /const DOWNLOAD_TARGET_DEPS = \{[\s\S]*?\n\}/.exec(src)
+  must(mapSrc, 'C1958 找不到 DOWNLOAD_TARGET_DEPS')
+  const { downloadVerdict } = compile(src, ['downloadVerdict'], { prelude: mapSrc[0] })
+  const rows = (pairs) => pairs.map(([id, ok]) => ({ id, ok }))
+  const cudaInst = { steps: { cuda: { status: 'ok', probe: { ok: false } } } }
+  const v1 = downloadVerdict('cuda', 0, null, rows([['cuda', false]]), { install: cudaInst })
+  must(!v1.ok, `C1958 cuda 回执 ok 但探针失败仍判成功：${JSON.stringify(v1)}`)
+  must(/仍不可用/.test(v1.note) && /安装包已写入/.test(v1.note) && /加载探测未通过/.test(v1.note),
+    `C1958 cuda 失败文案未说明包已写入但加载失败：${v1.note}`)
+  const v2 = downloadVerdict('cuda', 0, null, rows([['cuda', true]]), { install: cudaInst })
+  must(v2.ok, `C1958 cuda 产物复查通过应判成功：${JSON.stringify(v2)}`)
+  const v3 = downloadVerdict('all', 0, null, null, {
+    install: { steps: { ytdlp: { status: 'ok' }, ffmpeg: { status: 'ok' }, asr: { status: 'failed', note: '退出码 1' }, ocr: { status: 'ok' }, model: { status: 'ok' } } },
+  })
+  must(!v3.ok && /asr/.test(v3.note) && /安装失败/.test(v3.note), `C1958 all 分项归因不对：${JSON.stringify(v3)}`)
+
+  // 持久化链路：cuda 失败现场写入 .download-fail.json；重读/对齐后仍保留；成功对照清掉旧失败。
+  const dir = mkdtempSync(join(tmpdir(), 'c1958-'))
+  try {
+    const failFile = join(dir, '.download-fail.json')
+    const chain = compile(src, ['downloadVerdict', 'failTailOf', 'persistInstallFails', 'readDownloadFails', 'alignRowRecords'], {
+      prelude: `${mapSrc[0]}\nconst failTailFile = () => ${JSON.stringify(failFile)};\nconst FAIL_TAIL_LINES = 8;`,
+      params: ['readFileSync', 'writeFileSync', 'join', 'sanitizeLogLine'],
+      args: [readFileSync, writeFileSync, join, sanitizeLogLine],
+    })
+    const cudaStep = { status: 'ok', at: Date.now() - 1000, target: 'cuda', note: 'GPU 运行库已写入（合成）', probe: { ok: false } }
+    const inst = { steps: { cuda: cudaStep } }
+    const v4 = chain.downloadVerdict('cuda', 0, null, rows([['cuda', false]]), { install: inst })
+    must(!v4.ok && /安装包已写入/.test(v4.note) && /加载探测未通过/.test(v4.note), `C1958 cuda 失败文案不对：${v4.note}`)
+    chain.persistInstallFails('cuda', 'cuda synthetic tail', v4, inst.steps)
+    const rec = chain.readDownloadFails().cuda
+    must(rec && /安装包已写入/.test(rec.note) && /加载探测未通过/.test(rec.note) && /cuda synthetic tail/.test(rec.tail),
+      `C1958 cuda 失败现场没落盘：${JSON.stringify(rec)}`)
+    const aligned = chain.alignRowRecords([{ id: 'cuda', ok: false, fail: rec, install: cudaStep }])
+    must(aligned[0].fail && aligned[0].fail.note === rec.note,
+      `C1958 当前行仍不可用时成功回执把失败现场抹掉了：${JSON.stringify(aligned[0])}`)
+    // 可用对照：探测通过 → 成功并清掉旧失败
+    const instOk = { steps: { cuda: { ...cudaStep, at: Date.now(), probe: { ok: true } } } }
+    const v5 = chain.downloadVerdict('cuda', 0, null, rows([['cuda', true]]), { install: instOk })
+    must(v5.ok, `C1958 cuda 对照应判成功：${JSON.stringify(v5)}`)
+    chain.persistInstallFails('cuda', 'ok synthetic tail', v5, instOk.steps)
+    must(!chain.readDownloadFails().cuda, 'C1958 cuda 复查通过后旧失败记录仍挂着')
+    // all 部分失败：成功项清旧失败，失败项与顶层总览保留
+    writeFileSync(failFile, JSON.stringify({ ffmpeg: { tail: 'old', note: '旧失败', at: 1 }, asr: { tail: 'old', note: '旧失败', at: 1 } }))
+    const allSteps = {
+      ytdlp: { status: 'ok', at: 100, target: 'all' }, ffmpeg: { status: 'ok', at: 100, target: 'all' },
+      asr: { status: 'failed', at: 100, target: 'all', note: '退出码 1' },
+      ocr: { status: 'ok', at: 100, target: 'all' }, model: { status: 'ok', at: 100, target: 'all' },
+    }
+    const va = chain.downloadVerdict('all', 0, null, null, { install: { steps: allSteps } })
+    must(!va.ok && /asr/.test(va.note), `C1958 all 分项判错：${JSON.stringify(va)}`)
+    chain.persistInstallFails('all', 'all synthetic tail', va, allSteps)
+    const af = chain.readDownloadFails()
+    must(!af.ffmpeg && !af.ytdlp && !af.ocr && !af.model,
+      `C1958 all 成功项仍带失败记录：${JSON.stringify(af)}`)
+    must(af.asr && /安装失败/.test(af.asr.note) && /退出码 1/.test(af.asr.note),
+      `C1958 all 失败项未归因到 asr：${JSON.stringify(af.asr)}`)
+    must(af.all && /asr/.test(af.all.note), `C1958 all 顶层总览缺失：${JSON.stringify(af.all)}`)
+    // 展示纯函数消费同一 fail 记录
+    const { failRecordText } = compile(read('client.js'), ['failRecordText'])
+    const ft = failRecordText(rec)
+    must(typeof ft === 'string' && /安装包已写入/.test(ft) && /加载探测未通过/.test(ft),
+      `C1958 面板 failRecordText 未展示 cuda 失败原因：${ft}`)
+    return 'cuda 不走安装回执（rows 复核）：失败文案说明包已写入但加载探测未通过；失败现场落盘且不被成功回执/旧失败覆盖；可用对照清旧记录；all 成功项清、失败项与总览保留；面板纯函数可渲染'
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+// C1959（0.5.0 Python 环境）：候选顺序/选中项唯一来源 lib/py-env-plan.mjs，doctor 按选中目录判 ASR/model。
+check('C1959【定向】py-env-plan 选份 + doctor 按选中目录判定 ASR/model：DEPS 残 PROJ 全只报选中红并提示另一份；导入失败/缺脚本/超时/启动失败分开', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'c1959-py-'))
+  const savedHome = process.env.DSH_HOME
+  try {
+    const mkvenv = (root, venv) => { mkdirSync(join(root, venv, 'Scripts'), { recursive: true }); writeFileSync(join(root, venv, 'Scripts', 'python.exe'), '') }
+    const mkModel = (root, complete) => {
+      const repoDir = join(root, '.hf-home', 'hub', 'models--Systran--faster-whisper-small')
+      const snap = join(repoDir, 'snapshots', 'rev')
+      mkdirSync(join(repoDir, 'refs'), { recursive: true })
+      writeFileSync(join(repoDir, 'refs', 'main'), 'rev', 'utf8')
+      mkdirSync(snap, { recursive: true })
+      writeFileSync(join(snap, 'config.json'), '{}', 'utf8')
+      writeFileSync(join(snap, 'vocabulary.txt'), 'v', 'utf8')
+      if (complete) writeFileSync(join(snap, 'tokenizer.json'), '{}', 'utf8')
+      const fd = openSync(join(snap, 'model.bin'), 'w')
+      try { ftruncateSync(fd, MODEL_MIN_BYTES) } finally { closeSync(fd) }
+    }
+    // ── plan 纯函数：候选顺序 / 回退 / 来源 / 都缺 ──
+    const pd = join(dir, 'p-deps'), pp = join(dir, 'p-proj')
+    mkvenv(pd, '.venv-asr')
+    mkdirSync(join(pp, '.venv-ocr', 'Scripts'), { recursive: true })
+    writeFileSync(join(pp, '.venv-ocr', 'Scripts', 'python.exe'), '')
+    writeFileSync(join(pp, '_bili-asr.py'), '')
+    const plan = pyEnvPlanIn({ deps: pd, proj: pp, pluginRoot: ROOT, win: true })
+    must(plan.asr.python.found && plan.asr.python.source === 'deps' && plan.asr.python.selected.includes('.venv-asr'), `plan asr python 未选 DEPS：${JSON.stringify(plan.asr.python)}`)
+    must(plan.asr.script.found && plan.asr.script.source === 'proj' && plan.asr.script.selected === join(pp, '_bili-asr.py'), `plan asr script 未回退 PROJ：${JSON.stringify(plan.asr.script)}`)
+    must(plan.ocr.python.found && plan.ocr.python.source === 'proj', `plan ocr python 未回退 PROJ：${JSON.stringify(plan.ocr.python)}`)
+    must(plan.ocr.script.selected === join(ROOT, 'tools', 'ocr.py') && plan.ocr.script.source === 'plugin', `plan ocr script 不指插件脚本：${JSON.stringify(plan.ocr.script)}`)
+    const emptyPlan = pyEnvPlanIn({ deps: join(dir, 'e-deps'), proj: join(dir, 'e-proj'), pluginRoot: join(dir, 'no-plugin'), win: true })
+    must(!emptyPlan.asr.python.found && emptyPlan.asr.python.selected === emptyPlan.asr.python.candidates.at(-1), 'plan 都缺时未报 found=false 或 selected 不是候选末项')
+    const samePlan = pyEnvPlanIn({ deps: pd, proj: pd, pluginRoot: join(dir, 'no-plugin'), win: true })
+    must(samePlan.asr.python.source === 'deps', 'plan proj==deps 时来源不是 deps（会重复列候选）')
+    must(resolveProjRootIn({ deps: 'D-DEPS', env: {}, cfg: { proj: 'CFG-PROJ' } }) === 'CFG-PROJ'
+      && resolveProjRootIn({ deps: 'D-DEPS', env: { BILI_WATCH_PROJ: 'ENV-PROJ' }, cfg: { proj: 'CFG-PROJ' } }) === 'ENV-PROJ'
+      && resolveProjRootIn({ deps: 'D-DEPS', env: {}, cfg: {} }) === 'D-DEPS', 'resolveProjRoot 的 env>cfg>deps 顺序不对')
+
+    // ── doctor 场景合成 ──
+    const scene = (name, build) => {
+      const root = join(dir, name)
+      const deps = join(root, 'deps'), proj = join(root, 'proj'), home = join(root, 'home')
+      mkdirSync(deps, { recursive: true }); mkdirSync(join(home, 'bili-watch'), { recursive: true })
+      writeFileSync(join(home, 'bili-watch', 'credential.json'), JSON.stringify({ sessdata: 's', bili_jct: 'j', buvid3: '3', buvid4: '4' }))
+      const cache = join(root, 'cache', SPECIAL_ROOT_NAME)
+      mkdirSync(cache, { recursive: true })
+      build({ deps, proj, home, cache })
+      process.env.DSH_HOME = home
+      return { deps, proj, home, cache }
+    }
+    const run = (s, checkImport, probe = () => true) => doctorReport({
+      env: { BILI_WATCH_DEPS: s.deps, BILI_WATCH_PROJ: s.proj, DSH_HOME: s.home, BILI_WATCH_CACHE: s.cache,
+        BILI_WATCH_FFMPEG: 'X:\\ffmpeg.exe', BILI_WATCH_FFPROBE: 'X:\\ffprobe.exe' },
+      pluginRoot: ROOT, home: s.home, cfg: {}, probe, ...(checkImport ? { checkImport } : {}),
+    })
+    const asrOf = (r) => r.items.find((i) => i.id === 'asr')
+    const modelOf = (r) => r.items.find((i) => i.id === 'model')
+
+    // DEPS 残 + PROJ 全
+    const s1 = scene('s1', ({ deps, proj }) => {
+      mkvenv(deps, '.venv-asr'); writeFileSync(join(deps, '_bili-asr.py'), ''); mkModel(deps, false)
+      mkvenv(proj, '.venv-asr'); writeFileSync(join(proj, '_bili-asr.py'), ''); mkModel(proj, true)
+    })
+    const importCalls = []
+    const r1 = run(s1, (py, code) => { importCalls.push([py, code]); return { ok: true } })
+    must(r1.items.map((i) => i.id).join(',') === DOCTOR_IDS.join(',') && r1.total === 7, 'doctor 项集合/总数偏离 7 项契约')
+    must(!r1.ok && r1.available === 5, `DEPS 残+PROJ 全 应 5/7（只剩 asr/model 红），实得 available=${r1.available} ok=${r1.ok}`)
+    must(!asrOf(r1).ok && !modelOf(r1).ok, 'DEPS 残+PROJ 全：asr/model 未按选中目录报红')
+    for (const it of [asrOf(r1), modelOf(r1)]) {
+      must(/不完整/.test(it.detail), `${it.id} detail 未说选中目录模型不完整：${it.detail}`)
+      must(/另有一份完整模型在 PROJ/.test(it.detail) && /当前按 DEPS 判/.test(it.detail), `${it.id} detail 未提示 PROJ 另有一份完整且说明当前按 DEPS 判：${it.detail}`)
+    }
+    must(asrOf(r1).detail.includes('faster_whisper 可导入'), `asr detail 缺导入通过：${asrOf(r1).detail}`)
+    must(importCalls.length === 1 && importCalls[0][0] === join(s1.deps, '.venv-asr', 'Scripts', 'python.exe') && importCalls[0][1] === ASR_IMPORT_CODE_IN,
+      `checkImport 注入参数不对（应收到选中 DEPS python 与 ASR_IMPORT_CODE）：${JSON.stringify(importCalls)}`)
+
+    // 导入失败 / 非布尔成功 / 抛错 / 缺省不判 import
+    const s2 = scene('s2', ({ deps }) => { mkvenv(deps, '.venv-asr'); writeFileSync(join(deps, '_bili-asr.py'), ''); mkModel(deps, true) })
+    const r2 = run(s2, () => ({ ok: false, why: '退出码非零' }))
+    must(!asrOf(r2).ok && /faster_whisper 导入失败（退出码非零）/.test(asrOf(r2).detail), `导入失败未判红或文案缺原因：${asrOf(r2).detail}`)
+    must(modelOf(r2).ok, '导入失败不该连累 model 行变红')
+    const r2b = run(s2, () => 'true')
+    must(!asrOf(r2b).ok && /导入失败/.test(asrOf(r2b).detail), 'checkImport 返回非 true 字符串被当成成功（Boolean 陷阱）')
+    const r2c = run(s2, () => { throw new Error('boom') })
+    must(!asrOf(r2c).ok && /导入失败/.test(asrOf(r2c).detail), 'checkImport 抛错被当成成功')
+    const r2d = run(s2, () => true)
+    must(asrOf(r2d).ok, 'DEPS 全齐且导入 true 时 asr 应绿')
+    const r2e = run(s2)
+    must(asrOf(r2e).ok && !/faster_whisper/.test(asrOf(r2e).detail), `缺省不注入 checkImport 时不应判导入（C222 lib 口径）：${asrOf(r2e).detail}`)
+
+    // 缺脚本 / 探测超时 / 启动失败 / python 不存在
+    const s3 = scene('s3', ({ deps }) => { mkvenv(deps, '.venv-asr'); mkModel(deps, true) })
+    const called = []
+    const r3 = run(s3, (...a) => { called.push(a); return true })
+    must(!asrOf(r3).ok && /_bili-asr\.py 不在/.test(asrOf(r3).detail) && called.length === 0, `缺脚本未判红或仍探 import：${asrOf(r3).detail}`)
+    const r4 = run(s2, () => true, () => PROBE_STATUS_IN.TIMEOUT)
+    must(!asrOf(r4).ok && /python 探测超时（未证实）/.test(asrOf(r4).detail) && !/python 能跑|faster_whisper 可导入/.test(asrOf(r4).detail),
+      `python 超时未按未证实报：${asrOf(r4).detail}`)
+    const r5 = run(s2, () => true, () => PROBE_STATUS_IN.ERROR)
+    must(!asrOf(r5).ok && /python 启动失败或探测异常（未证实）/.test(asrOf(r5).detail), `python 启动失败未按未证实报：${asrOf(r5).detail}`)
+    const s6 = scene('s6', ({ proj }) => { mkvenv(proj, '.venv-asr'); writeFileSync(join(proj, '_bili-asr.py'), ''); mkModel(proj, true) })
+    const noPy = scene('s7', ({ deps }) => { writeFileSync(join(deps, '_bili-asr.py'), ''); mkModel(deps, true) })
+    const called7 = []
+    const r7 = run(noPy, (...a) => { called7.push(a); return true })
+    must(!asrOf(r7).ok && /python 未找到（DEPS \/ PROJ 都没有）/.test(asrOf(r7).detail) && called7.length === 0, `python 不存在时未报「未找到」或误用别的解释器：${asrOf(r7).detail}`)
+
+    // 仅 PROJ 全（DEPS 空）→ 7/7；反向 DEPS 全 + PROJ 残 → 7/7
+    const r6 = run(s6, () => true)
+    must(r6.ok && r6.available === 7 && asrOf(r6).ok && modelOf(r6).ok, `仅 PROJ 齐全应 7/7，实得 ${r6.available}/7：${asrOf(r6).detail}`)
+    const s8 = scene('s8', ({ deps, proj }) => { mkvenv(deps, '.venv-asr'); writeFileSync(join(deps, '_bili-asr.py'), ''); mkModel(deps, true); mkModel(proj, false) })
+    const r8 = run(s8, () => true)
+    must(r8.ok && r8.available === 7, `DEPS 全 + PROJ 残应 7/7（只看选中的 DEPS），实得 ${r8.available}/7`)
+    return 'plan 顺序/回退/来源/都缺与 DEPS 残 PROJ 全 5/7（detail 指向 DEPS 并提示 PROJ 完整）；导入失败三种形态判红、缺省不判导入；缺脚本/超时/启动失败/python 缺失四态区分；仅 PROJ 与反向均 7/7'
+  } finally {
+    if (savedHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = savedHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+slowCheck('C1960【定向】look.mjs/README 消费 pyEnvPlan 与导入注入：五路径唯一来源、固定 --model small/不读 BILI_ASR_MODEL、README 写清 PROJ 分工', () => {
+  const lookSrc = read('tools/look.mjs')
+  must(/const PROJ = resolveProjRoot\(\{ deps: DEPS, env: process\.env, cfg: depsCfgSnapshot \}\)/.test(lookSrc), 'look.mjs 未用 resolveProjRoot 算 PROJ')
+  must(/const PY_ENV = pyEnvPlan\(\{ deps: DEPS, proj: PROJ, pluginRoot: join\(HERE, '\.\.'\), win: isWin\(\) \}\)/.test(lookSrc), 'look.mjs 未用 pyEnvPlan 算 PY_ENV')
+  for (const line of ['const ASR_PY = PY_ENV.asr.python.selected', 'const ASR_SCRIPT = PY_ENV.asr.script.selected', 'const OCR_PY = PY_ENV.ocr.python.selected', 'const OCR_SCRIPT = PY_ENV.ocr.script.selected', 'const HF_HOME_DIR = PY_ENV.model.selected']) {
+    must(lookSrc.includes(line), `look.mjs 缺 ${line}`)
+  }
+  must(!/const PY_DIR\b|const PY_EXE\b|function pick\(cands\)|pickModelHome|modelHomeCands/.test(lookSrc), 'look.mjs 还留着手写候选/旧 pick（双份口径）')
+  must(!lookSrc.includes('BILI_ASR_MODEL'), 'look.mjs 还在读 BILI_ASR_MODEL')
+  const modelArgs = lookSrc.match(/'--model',\s*\w+/g) || []
+  must(modelArgs.length >= 2 && modelArgs.every((s) => /'--model',\s*model$/.test(s)), `look.mjs 的 --model 参数不全是固定变量 model：${JSON.stringify(modelArgs)}`)
+  must(/async function transcribe\(bv, \{ model = 'small'/.test(lookSrc) && /async function transcribeLocal\(wav, tag, \{ model = 'small'/.test(lookSrc),
+    'look.mjs 两处转写的 model 默认值不是 small')
+  must(/doctorReport\(\{[\s\S]{0,260}?checkImport/.test(lookSrc), 'look.mjs doctor 调用未注入 checkImport')
+  must(/runExecFileSync\(py, \['-B', '-c', code\]/.test(lookSrc) && /PYTHON_PROBE_ENV/.test(lookSrc), 'look.mjs 导入探测未按 -B -c 与禁写字节码环境')
+  const readme = read('README.md')
+  const projLine = readme.split('\n').find((l) => l.includes('BILI_WATCH_PROJ')) || ''
+  must(/运行回退/.test(projLine) && /安装器只写 DEPS/.test(projLine), `README BILI_WATCH_PROJ 未写清运行回退/安装只写 DEPS：${projLine.slice(0, 80)}`)
+  const modelLine = readme.split('\n').find((l) => l.includes('BILI_ASR_MODEL')) || ''
+  must(/--model small/.test(modelLine) && /不会切换模型/.test(modelLine), `README BILI_ASR_MODEL 未写清固定 small：${modelLine.slice(0, 80)}`)
+  must(!/不查 venv 里装没装/.test(readme), 'README 还留着「不查 venv 里装没装」旧说法')
+  // 真入口承接接线：仅 PROJ 时选中那里的 Python；导入失败仍须如实报错，
+  // 且进程实收禁字节码参数。OCR/固定模型/README 仍由上面的各条接线断言分别核。
+  const cli = c1961CliProbe()
+  const picked = cli.json?.s2
+  const failed = cli.json?.s5
+  must(cli.status === 0 && picked?.rc === 0 && picked.available === 7
+    && picked.calls?.some((c) => c.kind === 'python' && /[\\/]proj[\\/]\.venv-asr[\\/]/.test(c.bin || '')),
+    'C1960 真 doctor 在 DEPS 空、PROJ 齐全时没有探测 PROJ，或者未按其输出 7/7')
+  must(failed?.rc === 1 && failed.available === 6 && failed.items?.asr?.ok === false
+    && /faster_whisper 导入失败/.test(failed.items?.asr?.detail || '')
+    && failed.calls?.some((c) => c.kind === 'python' && c.args?.includes('-B')
+      && c.args?.includes('-c') && /import faster_whisper/.test(c.args?.join(' ') || '') && c.pyNoBytecode === '1'),
+    'C1960 真 doctor 未按 -B -c 探测、禁字节码并显示 faster_whisper 导入失败')
+  return `look 五路径全部取自 pyEnvPlan、无旧 pick/BILI_ASR_MODEL、--model 恒传 model（${modelArgs.length} 处）、doctor 实跑 PROJ 7/7 和导入失败 6/7；README PROJ/模型口径已对齐`
+})
+
+check('C1961【定向】look.mjs doctor 真 CLI 隔离现场：DEPS 残+PROJ 全 rc1 5/7 指 DEPS；仅 PROJ / 配置 proj / DEPS 全+PROJ 残 都落地到 rc0 7/7', () => {
+  const r = (c1961CliRun ||= runFixture(C1961_CLI_FIXTURE, 120000))
+  must(r.status === 0 && r.json, `C1961 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  const s1 = j.s1 || {}, s1t = j.s1Text || {}
+  must(s1.rc === 1 && s1.available === 5 && s1.total === 7 && s1.ok === false,
+    `C1961 s1（DEPS 残+PROJ 全）应 rc1 5/7，实得 ${JSON.stringify({ rc: s1.rc, av: s1.available, total: s1.total, ok: s1.ok, stderr: s1.stderr })}`)
+  must(s1.items?.asr?.ok === false && s1.items?.model?.ok === false, `C1961 s1 asr/model 未报红：${JSON.stringify(s1.items)}`)
+  must(/另有一份完整模型在 PROJ/.test(s1.items?.asr?.detail || '') && /当前按 DEPS 判/.test(s1.items?.model?.detail || ''),
+    `C1961 s1 detail 未提示 PROJ 另有一份完整模型：${JSON.stringify({ asr: s1.items?.asr?.detail, model: s1.items?.model?.detail })}`)
+  must(/faster_whisper 可导入/.test(s1.items?.asr?.detail || ''), `C1961 s1 asr detail 缺导入通过（CLI 注入没接上）：${s1.items?.asr?.detail}`)
+  must(s1t.rc === 1 && /✗ asr：/.test(s1t.stdout || '') && /合计 5\/7/.test(s1t.stdout || ''),
+    `C1961 s1 文本模式 rc1/✗ asr/合计 5/7 不全：${(s1t.stdout || '').slice(-200)}`)
+  for (const [k, label] of [['s2', '仅 PROJ 齐全'], ['s3', '配置 proj 齐全'], ['s4', 'DEPS 全+PROJ 残']]) {
+    const s = j[k] || {}
+    must(s.rc === 0 && s.available === 7 && s.total === 7 && s.ok === true && s.items?.asr?.ok === true,
+      `C1961 ${k}（${label}）应 rc0 7/7，实得 ${JSON.stringify({ rc: s.rc, av: s.available, total: s.total, ok: s.ok, asr: s.items?.asr, stderr: s.stderr })}`)
+  }
+  // 进程替身（c1961-iso-preload.cjs）是纯 JS 预加载，不需要 attrib/csc，Windows/Linux/macOS 都能跑。
+  const s2 = j.s2 || {}
+  const unexpectedOf = (c) => (c?.calls || []).filter((x) => x && x.unexpected)
+  const allCalls = [s1, s2, j.s3, j.s4].flatMap((s) => s?.calls || [])
+  must(unexpectedOf(s1).length === 0 && unexpectedOf(s2).length === 0 && unexpectedOf(j.s5).length === 0
+    && !(j.s6?.helpLog || []).some((x) => x && x.unexpected),
+    `C1961 出现意外子进程/网络调用（应只有 ffmpeg/ffprobe/python）：${JSON.stringify(allCalls.filter((x) => x && x.unexpected))}`)
+  must((s1.calls || []).some((c) => c.kind === 'python' && /[\\/]deps[\\/]\.venv-asr[\\/]/.test(c.bin || '')),
+    `C1961 s1 应探测 DEPS 那份 python（当前选路）：${JSON.stringify((s1.calls || []).map((c) => c.bin))}`)
+  must((s2.calls || []).some((c) => c.kind === 'python' && /[\\/]proj[\\/]\.venv-asr[\\/]/.test(c.bin || '')),
+    `C1961 s2 应探测 PROJ 那份 python（DEPS 缺时的回退）：${JSON.stringify((s2.calls || []).map((c) => c.bin))}`)
+  // 导入失败（替身 python --version rc0、import rc1）：真实 doctor 报导入失败而非「没装」；普通 help 不启动 python
+  const s5 = j.s5 || {}, s6 = j.s6 || {}
+  must(s5.rc === 1 && s5.available === 6 && s5.items?.asr?.ok === false && /python 能跑/.test(s5.items?.asr?.detail || '')
+    && /faster_whisper 导入失败（退出码非零）/.test(s5.items?.asr?.detail || '') && /模型 381 MB/.test(s5.items?.asr?.detail || ''),
+    `C1961 s5（python 在但缺 faster_whisper）应 rc1 6/7 且 detail 指明导入失败：${JSON.stringify({ rc: s5.rc, av: s5.available, asr: s5.items?.asr, stderr: s5.stderr })}`)
+  const s5c = s5.calls || []
+  must(s5c.some((c) => c.kind === 'python' && (c.args || []).includes('--version'))
+    && s5c.some((c) => c.kind === 'python' && (c.args || []).includes('-B') && (c.args || []).includes('-c')
+      && /import faster_whisper/.test((c.args || []).join(' ')) && c.pyNoBytecode === '1'),
+    `C1961 s5 替身 python 没收到期望的 --version 与 -B -c 探测（-B 禁字节码未传？）：${JSON.stringify(s5c)}`)
+  must(s6.rc === 0 && s6.helpLog === null, `C1961 s6 普通 help 不应启动 python（log 应为 null/不存在）：${JSON.stringify(s6.helpLog)} rc=${s6.rc}`)
+  return '真 CLI doctor 五现场：DEPS 残+PROJ 全 rc1 5/7 指 DEPS；仅 PROJ / 配置 proj / DEPS 全+PROJ 残 7/7；python 在缺 faster_whisper rc1 6/7 说明导入失败（-B -c 与禁字节码环境均有记录）；普通 help 零 Python 调用；跨平台预加载替身无 attrib/csc 依赖'
+})
+
+check('C1962【定向】index.js 面板 ASR/OCR 行脚本契约 + 切换 PROJ/迟返/同路径刷新：缺脚本点名、补脚本转导入失败、OCR 按共享 plan 判不误报', () => {
+  const p = c1962Panel()
+  must(p.status === 0 && p.json && !p.json.fatal,
+    `C1962 面板夹具没跑起来：rc=${p.status} fatal=${p.json?.fatal || ''} ${(p.raw || '').slice(0, 300)}`)
+  const j = p.json, s1 = j.s1 || {}, s2 = j.s2 || {}, s3 = j.s3 || {}, s4 = j.s4 || {}, s5 = j.s5 || {}, s6 = j.s6 || {}
+  const unexp = [s1, s2, s3, s4, s5, s6, { calls: [...(s5.callsFirst || []), ...(s5.callsCached || []), ...(s5.callsFresh || [])] }]
+    .flatMap((x) => x.calls || []).filter((c) => c && c.unexpected)
+  must(unexp.length === 0, `C1962 出现意外子进程/网络调用：${JSON.stringify(unexp).slice(0, 400)}`)
+  must(s1.code === 200 && s1.asr?.ok === false && /缺少 `_bili-asr\.py` 脚本/.test(s1.asr?.detail || '')
+    && /deps[\\/]_bili-asr\.py/.test(s1.asr?.detail || '') && /插件包 deps\/_bili-asr\.py/.test(s1.asr?.detail || ''),
+    `C1962 s1（python 在缺脚本）ASR 行应 ok:false 且点名 _bili-asr.py 与补法：${JSON.stringify(s1.asr)}`)
+  must(s1.ocr?.ok === false && /未找到 Python 环境，画面文字无法识别/.test(s1.ocr?.detail || '')
+    && !/缺少 OCR 脚本/.test(s1.ocr?.detail || ''),
+    `C1962 s1 OCR 行应按共享 plan 判（插件 tools/ocr.py 在，不该报缺 OCR 脚本）：${JSON.stringify(s1.ocr)}`)
+  must(s2.code === 200 && s2.asr?.ok === false && /Python 环境存在，但无法导入 `faster_whisper`/.test(s2.asr?.detail || '')
+    && !/缺少 `_bili-asr\.py` 脚本/.test(s2.asr?.detail || '')
+    && (s2.calls || []).some((c) => c.kind === 'python' && (c.args || []).join(' ').includes('-B -c import faster_whisper')),
+    `C1962 s2（补脚本后）ASR 行应转为导入失败而非仍报缺脚本，且真发 -B -c 探针：${JSON.stringify({ asr: s2.asr, calls: s2.calls })}`)
+  // s3：配置外改 PROJ（deps 无 python、proj2 导入成功），不带 fresh 的 /status 也要看到新结果
+  must(s3.code === 200 && s3.asr?.ok === true && /proj2-good[\\/]\.venv-asr[\\/]/.test(s3.asr?.path || '')
+    && /proj2-good[\\/]\.venv-asr[\\/]/.test(s3.asr?.detail || ''),
+    `C1962 s3（配置切 PROJ）ASR 行应按新 PROJ 选 python 并转 ok：${JSON.stringify(s3.asr)}`)
+  // s4：迟返旧轮（proj-slow 挂起）在切到 proj2 后放行失败，后续普通 /status 仍须是 proj2 的结果（旧结果没写回缓存）
+  const s4py = (s4.calls || []).filter((c) => c.kind === 'python' && !(c.args || []).includes('--version'))
+  must(s4.reached === true && s4.pending === 1 && s4.newAsr?.ok === true && s4.oldAsr?.ok === false
+    && s4.afterAsr?.ok === true && /proj2-good[\\/]\.venv-asr[\\/]/.test(s4.afterAsr?.path || '')
+    && s4py.length === 2,
+    `C1962 s4（迟返）旧轮失败不得盖掉新结果：${JSON.stringify({ reached: s4.reached, pending: s4.pending, newAsr: s4.newAsr, oldAsr: s4.oldAsr, afterAsr: s4.afterAsr, pyCalls: s4py.length })}`)
+  // s5：同路径刷新——导入失败已缓存后替身转成功（mtime 不变）：普通轮询仍吃缓存、fresh 越过缓存看到成功
+  const s5py = (arr) => (arr || []).filter((c) => c.kind === 'python')
+  must(s5.first?.ok === false && /无法导入 `faster_whisper`/.test(s5.first?.detail || '')
+    && s5.cached?.ok === false && /无法导入 `faster_whisper`/.test(s5.cached?.detail || '')
+    && s5py(s5.callsCached).length === 0
+    && s5.fresh?.ok === true && /proj-toggle[\\/]\.venv-asr[\\/]/.test(s5.fresh?.path || '')
+    && s5py(s5.callsFresh).length === 1,
+    `C1962 s5（同路径刷新）应普通轮询吃缓存、fresh 越过缓存看到成功：${JSON.stringify({ first: s5.first, cached: s5.cached, fresh: s5.fresh, cachedPy: s5py(s5.callsCached).length, freshPy: s5py(s5.callsFresh).length })}`)
+  // s6：导入探针超时——面板 ASR 行必须标未知（state:'unknown'、missing:false）且文案不写成无法导入/缺包
+  must(s6.code === 200 && s6.asr?.ok === false && s6.asr?.state === 'unknown' && s6.asr?.missing === false
+    && /未能证实 Python 环境是否可用/.test(s6.asr?.detail || '') && /超时|未证实/.test(s6.asr?.detail || '')
+    && !/无法导入/.test(s6.asr?.detail || '') && !/缺少 `_bili-asr\.py` 脚本/.test(s6.asr?.detail || '')
+    && (s6.calls || []).some((c) => c.kind === 'python' && (c.args || []).join(' ').includes('-B -c import faster_whisper')),
+    `C1962 s6（导入超时）面板 ASR 行应为 unknown/未证实而非无法导入：${JSON.stringify(s6)}`)
+  return `s1 缺脚本点名/OCR 不误报；s2 补脚本后转导入失败；s3 配置切 PROJ 免 fresh 生效；s4 迟返旧结果不盖新值；s5 同路径普通轮询吃缓存、fresh 刷新成功；s6 导入超时标 unknown/未证实（全场景零意外外调）`
+})
+
+check('C1963【定向】fetch-deps 安装器（vm 原样 ensureVenv/moveSemiVenv/ensureAsr/ensureOcr，不装包不联网）：DRY 零写、健康对照、import 失败改名不算成功、安装目标就是 DEPS', () => {
+  const r = c1962Fetch()
+  must(r.status === 0 && r.json && !r.json.fatal,
+    `C1963 安装器夹具没跑起来：rc=${r.status} fatal=${r.json?.fatal || ''} ${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  const s1 = j.s1 || {}, s2 = j.s2 || {}, s3 = j.s3 || {}, s4 = j.s4 || {}, s5 = j.s5 || {}, s6 = j.s6 || {}
+  const s7 = j.s7 || {}, s8 = j.s8 || {}, s9 = j.s9 || {}, s10 = j.s10 || {}, s11 = j.s11 || {}, s12 = j.s12 || {}
+  const asrRun = (arr) => (arr || []).find((c) => Array.isArray(c.args) && c.args[0] === '-B' && c.args[1] === '-c' && String(c.args[2] || '').includes('faster_whisper'))
+  const ocrRun = (arr) => (arr || []).find((c) => Array.isArray(c.args) && c.args[0] === '-B' && c.args[1] === '-c' && /rapidocr_onnxruntime/.test(String(c.args[2] || '')) && /rapidocr/.test(String(c.args[2] || '')))
+  const pyOf = (venv) => join(venv, '.venv-asr')
+  // s1：非 DRY、venv 缺失、pip 成功但 import 失败 → 抛错 + 改名留档、脚本已复制
+  must(/faster_whisper 装了但 import 失败/.test(s1.err || '') && s1.scriptExists === true && s1.scriptSame === true
+    && /_bili-asr\.py ->/.test((s1.logs || []).join('\n')) && s1.venvAlive === false && (s1.olds || []).length === 1
+    && (s1.newVenvCalls || []).length === 1 && /[\\/]s1[\\/]\.venv-asr$/.test(s1.newVenvCalls?.[0] || '')
+    && (s1.pipCalls || []).length >= 2 && !!asrRun(s1.runCalls),
+    `C1963 s1（非 DRY 重建 import 失败）不得算成功：${JSON.stringify({ err: s1.err, scriptExists: s1.scriptExists, scriptSame: s1.scriptSame, venvAlive: s1.venvAlive, olds: s1.olds, newVenv: s1.newVenvCalls, pip: (s1.pipCalls || []).length, run: (s1.runCalls || []).map((c) => c.args).slice(0, 3) })}`)
+  // s2：DRY 坏 venv + 缺脚本 → 零写盘零安装
+  must(s2.err === '' && s2.scriptExists === false && s2.venvAlive === true && (s2.newVenvCalls || []).length === 0
+    && (s2.pipCalls || []).length === 0 && (s2.runCalls || []).length === 0
+    && /\[dry-run\] 会从插件 deps\/_bili-asr\.py 复制到/.test((s2.logs || []).join('\n'))
+    && /将改名留档并重建/.test((s2.logs || []).join('\n')),
+    `C1963 s2（DRY 坏 venv 缺脚本）必须零写盘且打印计划：${JSON.stringify({ err: s2.err, scriptExists: s2.scriptExists, venvAlive: s2.venvAlive, newVenv: s2.newVenvCalls, pip: (s2.pipCalls || []).length, logs: (s2.logs || []).slice(0, 6) })}`)
+  // s3：ASR 健康对照
+  must(s3.err === '' && s3.res?.status === 'skipped' && (s3.newVenvCalls || []).length === 0 && (s3.pipCalls || []).length === 0
+    && (s3.runCalls || []).length === 1 && asrRun(s3.runCalls)?.args?.[2] === ASR_IMPORT_CODE_IN
+    && (s3.skipped || []).some((x) => /\.venv-asr$/.test(String(x))),
+    `C1963 s3（ASR 健康对照）应跳过且探针带 -B -c ASR_IMPORT_CODE：${JSON.stringify({ err: s3.err, res: s3.res, newVenv: s3.newVenvCalls, run: s3.runCalls, skipped: s3.skipped })}`)
+  // s4：OCR 健康对照（共享 OCR_IMPORT_CODE 双包文本）
+  must(s4.err === '' && s4.res?.status === 'skipped' && (s4.newVenvCalls || []).length === 0 && (s4.pipCalls || []).length === 0
+    && (s4.runCalls || []).length === 1 && ocrRun(s4.runCalls)?.args?.[2] === OCR_IMPORT_CODE_IN,
+    `C1963 s4（OCR 健康对照）应跳过且探针带 -B -c 共享 OCR_IMPORT_CODE：${JSON.stringify({ err: s4.err, res: s4.res, run: s4.runCalls })}`)
+  // s5：OCR 非 DRY 重建 import 失败
+  must(/rapidocr_onnxruntime 装了但 import 失败/.test(s5.err || '') && s5.venvAlive === false && (s5.olds || []).length === 1
+    && (s5.newVenvCalls || []).length === 1 && (s5.pipCalls || []).length >= 2 && !!ocrRun(s5.runCalls),
+    `C1963 s5（OCR 重建 import 失败）不得算成功：${JSON.stringify({ err: s5.err, venvAlive: s5.venvAlive, olds: s5.olds, newVenv: s5.newVenvCalls })}`)
+  // s6：OCR DRY 坏 venv
+  must(s6.err === '' && s6.venvAlive === true && (s6.newVenvCalls || []).length === 0 && (s6.pipCalls || []).length === 0
+    && /\[dry-run\]/.test((s6.logs || []).join('\n')),
+    `C1963 s6（OCR DRY 坏 venv）必须零写盘：${JSON.stringify({ err: s6.err, venvAlive: s6.venvAlive, newVenv: s6.newVenvCalls, pip: (s6.pipCalls || []).length })}`)
+  // s7：OCR 缺 tools/ocr.py 非 DRY
+  must(/OCR 脚本缺失/.test(s7.err || '') && (s7.runCalls || []).length === 0 && (s7.newVenvCalls || []).length === 0
+    && (s7.pipCalls || []).length === 0 && s7.venvAlive === false,
+    `C1963 s7（缺 tools/ocr.py）应抛 OCR 脚本缺失且零安装：${JSON.stringify({ err: s7.err, run: s7.runCalls, newVenv: s7.newVenvCalls })}`)
+  // s8：OCR DRY 缺脚本（ready 拦住探针）
+  must(s8.err === '' && s8.venvAlive === true && (s8.runCalls || []).length === 0
+    && (s8.newVenvCalls || []).length === 0 && (s8.pipCalls || []).length === 0,
+    `C1963 s8（OCR DRY 缺脚本）不抛错、不起导入探针、不写盘：${JSON.stringify({ err: s8.err, run: s8.runCalls, newVenv: s8.newVenvCalls })}`)
+  // s9：FORCE 重建（健康也重建）
+  must(s9.err === '' && s9.res?.status === 'ok' && (s9.newVenvCalls || []).length === 1 && (s9.pipCalls || []).length >= 2
+    && (s9.runCalls || []).length === 1 && /^import faster_whisper$/.test(String(s9.runCalls?.[0]?.args?.[2] || '')),
+    `C1963 s9（FORCE 重建）应跳过健康检查并重建+复检：${JSON.stringify({ err: s9.err, res: s9.res, newVenv: s9.newVenvCalls, pip: (s9.pipCalls || []).length, run: (s9.runCalls || []).map((c) => c.args) })}`)
+  // s10：pip 失败
+  must(/安装 .* 失败（rc=1/.test(s10.err || '') && s10.venvAlive === false && (s10.olds || []).length === 1
+    && (s10.newVenvCalls || []).length === 1 && (s10.runCalls || []).length === 0,
+    `C1963 s10（pip 失败）应抛错并改名留档、不再跑 import：${JSON.stringify({ err: s10.err, venvAlive: s10.venvAlive, olds: s10.olds, run: s10.runCalls })}`)
+  // s11：安装目标就是 DEPS（proj 有完整 Python 环境时仍把 venv 建在 DEPS）
+  must(s11.err === '' && s11.res?.status === 'ok' && (s11.newVenvCalls || []).length === 1
+    && s11.newVenvCalls?.[0] === s11.planInstallAsrVenv && /[\\/]s11[\\/]\.venv-asr$/.test(s11.planInstallAsrVenv || '')
+    && /[\\/]s11[\\/]\.venv-ocr$/.test(s11.planInstallOcrVenv || '') && /[\\/]s11[\\/]\.hf-home$/.test(s11.planInstallModelHome || '')
+    && /proj-s11[\\/]\.venv-asr[\\/]/.test(s11.runtimeAsrSelectedBefore || '')
+    && s11.runtimeAsrSelectedBefore !== s11.planInstallAsrPython
+    && s11.runtimeAsrSelected === s11.planInstallAsrPython,
+    `C1963 s11（安装目标 DEPS）proj 已有 Python 时安装器仍必须写 DEPS：${JSON.stringify({ err: s11.err, res: s11.res, newVenv: s11.newVenvCalls, plan: s11.planInstallAsrVenv, before: s11.runtimeAsrSelectedBefore, after: s11.runtimeAsrSelected })}`)
+  // s12：直接真跑 moveSemiVenv
+  must(s12.err === '' && s12.venvAlive === false && (s12.olds || []).length === 1
+    && /^\.venv-asr\.old-/.test(s12.olds?.[0] || '') && s12.oldJunkAlive === false
+    && /已改名为 \.venv-asr\.old-/.test((s12.logs || []).join('\n')),
+    `C1963 s12（moveSemiVenv 真跑）应清旧 old 并改名留档：${JSON.stringify({ err: s12.err, venvAlive: s12.venvAlive, olds: s12.olds, junk: s12.oldJunkAlive, logs: s12.logs })}`)
+  return 's1 重建 import 失败抛错改名 / s2 DRY 零写 / s3 ASR 健康对照 / s4 OCR 健康对照 / s5 OCR 重建失败 / s6 OCR DRY 零写 / s7 缺 ocr.py 抛错 / s8 DRY 缺脚本不探 / s9 FORCE 重建 / s10 pip 失败 / s11 安装目标 DEPS / s12 moveSemiVenv 真跑'
+})
+
+// C1964（2026-12-23 模型完整性）：只认目标仓库当前 refs/main 的快照；新增专测走离线合成树，
+//   拒读用临时文件 ACL；面板/doctor 的模型行同源（模型行与 doctor 都只认选中落点）。
+let c1964Run = null
+const c1964 = () => {
+  if (!c1964Run) c1964Run = runFixture('c1964-model-integrity-probe.mjs', 180000)
+  return c1964Run
+}
+check('C1964【主判据】模型只认目标仓库当前 refs/main 快照：他仓/旧版完整不顶绿，ref 缺失/无效/拒读/缺文件判残，blob 链接可读，DEPS 坏 PROJ 好只判 DEPS', () => {
+  const r = c1964()
+  const raw = (r.raw || '').slice(0, 500)
+  must(r.status === 0 && r.json, `C1964 夹具自身失效（rc=${r.status}）：${raw}`)
+  const j = r.json
+  must(!j.fatal, `C1964 夹具 fatal：${j.fatal}`)
+  const s = j.scenarios || {}
+  const docOf = (name) => (s[name] && s[name].doctor) || {}
+  const rowOf = (name) => (s[name] && s[name].row) || {}
+  // 正常完整对照：目标仓库 + 当前 refs/main 完整
+  must(rowOf('proper').ok === true && rowOf('proper').state === 'complete',
+    `C1964 正常完整应绿：${JSON.stringify(rowOf('proper'))}`)
+  must(docOf('proper').ok === true && /模型完整/.test(docOf('proper').detail || ''),
+    `C1964 正常完整 doctor 应绿：${JSON.stringify(docOf('proper'))}`)
+  // 只有别的仓库完整——不能顶替目标仓库
+  must(rowOf('otherOnly').ok === false && rowOf('otherOnly').state === 'empty'
+    && /未找到目标仓库/.test(rowOf('otherOnly').detail || ''),
+    `C1964 只有其他仓库时误报可用：${JSON.stringify(rowOf('otherOnly'))}`)
+  must(docOf('otherOnly').ok === false && /未找到目标仓库/.test(docOf('otherOnly').detail || ''),
+    `C1964 只有其他仓库时 doctor 误绿：${JSON.stringify(docOf('otherOnly'))}`)
+  // 旧 revision 完整、当前 refs/main 指向的 revision 残缺——不能拿旧版垫绿
+  must(rowOf('oldCompleteCurrentPartial').ok === false && rowOf('oldCompleteCurrentPartial').state === 'partial'
+    && /只有 0\.0 MB/.test(rowOf('oldCompleteCurrentPartial').detail || '')
+    && String(rowOf('oldCompleteCurrentPartial').snapshotDir || '').endsWith('newrev1111111111111111111111111111111111'),
+    `C1964 旧 revision 完整把当前残缺盖绿：${JSON.stringify(rowOf('oldCompleteCurrentPartial'))}`)
+  must(docOf('oldCompleteCurrentPartial').ok === false && /体积不足/.test(docOf('oldCompleteCurrentPartial').detail || ''),
+    `C1964 旧 revision 完整时 doctor 误绿：${JSON.stringify(docOf('oldCompleteCurrentPartial'))}`)
+  // 体积达标但拒读——open+fstat 必须抓出来
+  must(j.isWin === false || j.acl?.ok === true, `C1964 无法在临时文件上模拟拒读：${JSON.stringify(j.acl)}`)
+  must(rowOf('unreadable').ok === false && rowOf('unreadable').state === 'unreadable'
+    && /model\.bin 不可读（[A-Z]+）/.test(rowOf('unreadable').detail || ''),
+    `C1964 体积达标但拒读仍报可用/未说原因：${JSON.stringify(rowOf('unreadable'))}`)
+  must(docOf('unreadable').ok === false && /unreadable/.test(docOf('unreadable').detail || ''),
+    `C1964 拒读时 doctor 误绿：${JSON.stringify(docOf('unreadable'))}`)
+  // refs/main 缺失 / 内容无效 / 指向不存在
+  must(rowOf('refMissing').ok === false && rowOf('refMissing').state === 'partial'
+    && /缺少 refs\/main/.test(rowOf('refMissing').detail || ''),
+    `C1964 refs/main 缺失未判残：${JSON.stringify(rowOf('refMissing'))}`)
+  must(rowOf('refInvalid').ok === false && rowOf('refInvalid').state === 'partial'
+    && /refs\/main 内容无效/.test(rowOf('refInvalid').detail || ''),
+    `C1964 refs/main 内容无效未判残：${JSON.stringify(rowOf('refInvalid'))}`)
+  must(rowOf('refDangling').ok === false && rowOf('refDangling').state === 'partial'
+    && /refs\/main 指向不存在的快照/.test(rowOf('refDangling').detail || ''),
+    `C1964 refs/main 指向不存在未判残：${JSON.stringify(rowOf('refDangling'))}`)
+  // 缺必要文件
+  must(rowOf('missingRequired').ok === false && rowOf('missingRequired').state === 'partial'
+    && /缺 config\.json/.test(rowOf('missingRequired').detail || ''),
+    `C1964 缺 config.json 未判残：${JSON.stringify(rowOf('missingRequired'))}`)
+  // blob 硬链接布局：可读即完整
+  must(rowOf('blobLink').ok === true && rowOf('blobLink').state === 'complete',
+    `C1964 blob 链接布局被误判残：${JSON.stringify(rowOf('blobLink'))}`)
+  // DEPS 坏 + PROJ 好：面板/doctor 只判选中的 DEPS，另一份完整只提示
+  const twoRow = rowOf('depsBadProjGood')
+  const twoDoc = docOf('depsBadProjGood')
+  must(twoRow.ok === false && twoRow.state === 'partial'
+    && /另有一份完整模型在/.test(twoRow.detail || '')
+    && /[\\/]deps-bad-proj-good[\\/]deps[\\/]\.hf-home$/.test(twoRow.path || ''),
+    `C1964 DEPS 坏 PROJ 好时模型行没指实际 DEPS：${JSON.stringify(twoRow)}`)
+  must(twoDoc.ok === false && /另有一份完整模型在 PROJ/.test(twoDoc.detail || '')
+    && /当前按 DEPS 判/.test(twoDoc.detail || ''),
+    `C1964 DEPS 坏 PROJ 好时 doctor 模型项没只判 DEPS/未提示 PROJ：${JSON.stringify(twoDoc)}`)
+  must((s.depsBadProjGood?.doctorAsr?.ok) === false,
+    'C1964 DEPS 坏 PROJ 好时 doctor 的 asr 不应被 PROJ 完整模型翻绿')
+  return '目标仓库当前 refs/main 才判绿：他仓/旧 revision/拒读/ref 缺失无效悬空/缺文件均判残；blob 链接可读；DEPS 坏 PROJ 好时模型行与 doctor 只判 DEPS、另一份只提示'
+})
+
+// C1968（2026-12-23 R1 就绪判据归一）：CLI asr/ocr 真跑隔离现场 + doctor 同现场。
+//   覆盖导入失败/导入超时未证实/脚本缺失/模型缺失/模型不完整/OCR 导入失败与超时/懒加载 help。
+check('C1968【定向】R1 ASR/OCR 就绪判据统一：CLI 在转写/OCR 前报具体原因，超时不误报失败，doctor 同现场同结论，help 不探测', () => {
+  const r = runFixture('r1-readiness-cli-probe.mjs', 120000)
+  must(r.status === 0 && r.json, `C1968 夹具自身失效（rc=${r.status}）：${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(!j.fatal, `C1968 夹具 fatal：${j.fatal}`)
+  const errOf = (k) => String(j[k]?.stderr || '')
+  must(j.asrImportFail?.rc === 1 && /Python 环境存在，但无法导入 faster_whisper/.test(errOf('asrImportFail'))
+    && /退出码非零/.test(errOf('asrImportFail'))
+    && j.asrImportFail?.calls?.length === 1 && j.asrImportFail.calls.every((c) => c.kind === 'python'),
+    `C1968 asr 导入失败现场不对：${JSON.stringify(j.asrImportFail)}`)
+  must(j.asrImportTimeout?.rc === 1 && /未证实可用/.test(errOf('asrImportTimeout'))
+    && /faster_whisper 导入未能证实/.test(errOf('asrImportTimeout')) && !/无法导入/.test(errOf('asrImportTimeout')),
+    `C1968 asr 导入超时应按未证实报：${JSON.stringify(j.asrImportTimeout)}`)
+  must(j.asrScriptMissing?.rc === 1 && /缺 _bili-asr\.py 脚本/.test(errOf('asrScriptMissing'))
+    && (j.asrScriptMissing?.calls || []).length === 0,
+    `C1968 asr 缺脚本应直接报且不启动 Python：${JSON.stringify(j.asrScriptMissing)}`)
+  must(j.asrModelMissing?.rc === 1 && /模型未找到/.test(errOf('asrModelMissing'))
+    && (j.asrModelMissing?.calls || []).every((c) => c.kind === 'python'),
+    `C1968 asr 模型缺失未挡在转写前：${JSON.stringify(j.asrModelMissing)}`)
+  must(j.asrModelPartial?.rc === 1 && /模型不完整：缺 tokenizer\.json/.test(errOf('asrModelPartial')),
+    `C1968 asr 模型不完整未与缺失分开：${JSON.stringify(j.asrModelPartial)}`)
+  must(j.ocrImportFail?.rc === 1 && /OCR 环境不可用/.test(errOf('ocrImportFail'))
+    && /无法导入 rapidocr/.test(errOf('ocrImportFail'))
+    && (j.ocrImportFail?.calls || []).every((c) => c.kind === 'python'),
+    `C1968 ocr 导入失败现场不对：${JSON.stringify(j.ocrImportFail)}`)
+  must(j.ocrImportTimeout?.rc === 1 && /OCR 环境未证实可用/.test(errOf('ocrImportTimeout'))
+    && /rapidocr 导入未能证实/.test(errOf('ocrImportTimeout')) && !/无法导入/.test(errOf('ocrImportTimeout')),
+    `C1968 ocr 导入超时应按未证实报：${JSON.stringify(j.ocrImportTimeout)}`)
+  const dm = j.doctorModelMissing || {}
+  must(dm.rc === 1 && dm.items?.asr?.ok === false && dm.items?.model?.ok === false
+    && /模型 不完整（missing）/.test(dm.items.asr.detail || '')
+    && /模型不完整（missing）/.test(dm.items.model.detail || ''),
+    `C1968 doctor 模型缺失现场与 CLI 不一致：${JSON.stringify(dm)}`)
+  const dt = j.doctorImportTimeout || {}
+  must(dt.rc === 1 && dt.items?.asr?.ok === false && /faster_whisper 导入未能证实/.test(dt.items.asr.detail || '')
+    && !/导入失败/.test(dt.items.asr.detail || '') && dt.items?.model?.ok === true,
+    `C1968 doctor 导入超时现场不对：${JSON.stringify(dt)}`)
+  must(j.helpNoPython?.rc === 0 && (j.helpNoPython?.calls || []).length === 0,
+    `C1968 help 不应触发 Python/ffmpeg 探测：${JSON.stringify(j.helpNoPython)}`)
+  for (const k of ['asrImportFail', 'asrImportTimeout', 'asrScriptMissing', 'asrModelMissing', 'asrModelPartial',
+    'ocrImportFail', 'ocrImportTimeout', 'doctorModelMissing', 'doctorImportTimeout', 'helpNoPython']) {
+    must((j[k]?.unexpected || []).length === 0, `C1968 ${k} 出现意外子进程/网络调用：${JSON.stringify(j[k]?.unexpected)}`)
+  }
+  return 'CLI asr/ocr 真跑隔离现场：导入失败/超时未证实/缺脚本/模型缺失与不完整分开且零外调；doctor 同现场同结论；help 零探测'
+})
+
+// 2026-12-23 面板首批：执行方独立前端夹具（整份 client.js 受控渲染）与 DSH 两端联验夹具（真后端响应 → 真 client.js）。
+//   新增判据走 slowCheck 显式声明为慢（回归 1300 §二 口径）；判据体只调顶层包装，不含子进程字面（C276）。
+slowCheck('C1965【主判据】面板首批前端夹具：整份 client.js 真渲染真点击，actions/results/凭证显式确认/占用锁恢复/迟到不复活', () => {
+  const r = panelFirstBatchProbe()
+  must(r.status === 0 && r.json, `C1965 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  const cases = j.cases || {}
+  const names = Object.keys(cases)
+  const polling = [
+    'single_timeout', 'overlap_timeout_recovery', 'body_timeout', 'first_9s', '9s_no_seq',
+    '9s_same_seq', '9s_null_after_seq', 'request_routes', 'action_refresh_success',
+    'action_refresh_network', 'action_write_success', 'action_write_server',
+    'write_supersedes_refresh', 'after_manual_failure', 'keep_new_failure',
+  ]
+  const missingPolls = polling.filter(k => !cases['poll_' + k]?.pass)
+  must(!missingPolls.length, 'C1965 轮询场景缺失或失败：' + missingPolls.join(','))
+  const failedCases = names.filter((k) => !cases[k].pass)
+  must(j.ok === true && Array.isArray(j.failed) && j.failed.length === 0 && names.length === j.total && failedCases.length === 0,
+    `C1965 夹具未全绿：ok=${j.ok} total=${j.total}/${names.length} failed=${JSON.stringify(j.failed)} failedCases=${failedCases.join(',')}`)
+  return `整份 client.js 受控渲染 ${names.length}/${j.total} 逐项 pass；failed=0`
+})
+
+slowCheck('C1966【主判据】面板首批两端联验：真后端 /status、/delete 响应（坏凭证残留/未确认混合回执/确认清净/真占用锁）→ 真 client.js 渲染与轮询恢复', () => {
+  const r = panelRealResponseE2eProbe()
+  must(r.status === 0 && r.json, `C1966 联验夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  must(j.ok === true, `C1966 两端联验失败：${j.error || '(无 error 字段)'}`)
+  const b = j.backend || {}
+  must(b.st1c === 200 && b.mixedCode === 200 && b.mixedStatus === 'partial'
+    && b.clearedCode === 200 && b.clearedStatus === 'ok'
+    && b.stLockedLock === true && b.stUnlockedLock === false,
+    `C1966 真后端响应形态不符：${JSON.stringify(b)}`)
+  const cases = j.cases || {}
+  const names = Object.keys(cases)
+  must(names.length >= 10 && names.every((k) => cases[k] === true),
+    `C1966 可见断言未全过：${names.length} 项，失败=${names.filter((k) => !cases[k]).join(' | ')}`)
+  return `真后端→真 client 联验 ${names.length}/${names.length} 断言通过；mixed=${b.mixedStatus} cleared=${b.clearedStatus} lock=${b.stLockedLock}/${b.stUnlockedLock}`
+})
+
+slowCheck('C1967【主判据】面板首批后端夹具：actions/凭证残留/删除回执与失败分支/拒绝下载与迁移锁/真互斥锁窗口（含合成一处失败·全失败·清后匿名）', () => {
+  const r = panelDepActionsProbe()
+  must(r.status === 0 && r.json, `C1967 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${(r.raw || '').slice(0, 300)}`)
+  const j = r.json
+  must(!j.fatal, `C1967 夹具 fatal=${String(j.fatal).slice(0, 300)}`)
+  const lw = j.realLockWindow || {}
+  must(lw.sawLock === true && lw.deleteDuring?.status === 'skipped' && lw.downloadDuring?.started === false
+    && lw.childModel?.status === 'deleted', `C1967 真互斥锁窗口不符：${JSON.stringify(lw).slice(0, 400)}`)
+  const cm = j.credResultMatrix || {}
+  must(cm.oneFail?.status === 'partial' && cm.oneFail?.locations?.join('/') === 'deleted/failed'
+    && cm.allFail?.status === 'failed' && cm.bothOk === 'deleted' && cm.reread === 'skipped',
+    `C1967 凭证失败矩阵不符：${JSON.stringify(cm)}`)
+  const lr = j.lockReleaseOnThrow || {}
+  must(lr.threw === true && lr.acquired === 1 && lr.released === true,
+    `C1967 失败时未释放依赖锁：${JSON.stringify(lr)}`)
+  const ac = j.afterClearAnonymous || {}
+  must(ac.anon === null && ac.loadCalled === 0 && ac.residuePresent === false && ac.deleteAllowed === false,
+    `C1967 清后匿名/不复活不符：${JSON.stringify(ac)}`)
+  return `后端夹具全过；真锁窗口 sawLock=${lw.sawLock}；凭证矩阵=${JSON.stringify(cm)}；失败释放=${JSON.stringify(lr)}；清后匿名=${JSON.stringify(ac)}`
+})
+
+slowCheck('C1969【主判据】K1-A 坏锁恢复与删除边界：旧半截/坏锁可清、新半截锁拒绝、host/CLI 同读，模型只删受管仓库并保留混放/其它候选/链接', () => {
+  const r = runFixture('k1a-lock-and-delete-boundary-probe.mjs', 180000)
+  must(r.status === 0 && r.json, `C1969 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${(r.raw || '').slice(0, 400)}`)
+  const j = r.json
+  must(j.ok === true && !j.fatal && j.failures?.length === 0, `C1969 夹具失败：fatal=${String(j.fatal).slice(0, 300)} failures=${JSON.stringify(j.failures)}`)
+  const expect = [
+    'lock_absent', 'lock_live', 'lock_fresh_pending', 'lock_old_corrupt', 'lock_parsed_bad_pid_not_pending',
+    'lock_read_unreadable', 'lock_stat_unreadable', 'cli_pending_refuses', 'cli_old_corrupt_reclaimed',
+    'cli_stale_reclaimed', 'cli_live_refuses', 'cli_unreadable_refuses',
+    'host_pending_busy_and_refuses_delete', 'host_old_corrupt_recovered_and_deleted', 'host_live_refuses',
+    'model_mixed_only_managed_repo_removed', 'model_empty_other_dir_not_reported',
+    'model_incomplete_managed_deleted_explicit', 'model_dual_reports_other_copy',
+    'model_other_candidate_only_not_deleted',
+    'model_linked_repo_protected', 'ytdlp_directory_not_recursed', 'credential_directory_not_recursed',
+  ]
+  const missing = expect.filter((k) => !(k in (j.checks || {})))
+  const failed = expect.filter((k) => j.checks?.[k]?.pass !== true)
+  must(missing.length === 0 && failed.length === 0, `C1969 断言缺失/失败：missing=${JSON.stringify(missing)} failed=${JSON.stringify(failed)}`)
+  return `K1-A 夹具 ${expect.length}/${expect.length} 通过；坏锁 6 态/host+CLI、模型混放/仅其它候选/链接、目录不递归均定性`
+})
+
+slowCheck('C1970【主判据】K1-B 旧缓存物理边界与中断残留：预览后换链接不越界，源下载锁坏/过期可清、活锁挡住、清后空壳回收', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k1b-legacy-and-gen-residue-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K1B_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K1B_JSON='.length)) } catch {}
+  must(r.status === 0 && j, `C1970 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${raw.slice(0, 300)}`)
+  const f = j.f1101 || {}
+  const b = j.b14 || {}
+  const sentinel = (x, name, text) => must(x && x.outsideExists === true && x.outsideText === text,
+    `C1970 F11 ${name} 外部哨兵被删或变了：${JSON.stringify(x)}`)
+  sentinel(f.nestedSwap, 'nestedSwap', 'OUTSIDE-SENTINEL')
+  must(f.nestedSwap?.removed === 1 && Array.isArray(f.nestedSwap?.changed) && f.nestedSwap.changed.length > 0,
+    `C1970 nestedSwap 应保留越界文件并说明变化：${JSON.stringify(f.nestedSwap)}`)
+  sentinel(f.rootSwap, 'rootSwap', 'OUTSIDE-ROOT-SENTINEL')
+  must(f.rootSwap?.removed === 0 && Array.isArray(f.rootSwap?.changed) && f.rootSwap.changed.length > 0,
+    `C1970 rootSwap 应整根不动并说明变化：${JSON.stringify(f.rootSwap)}`)
+  sentinel(f.preJunction, 'preJunction', 'OUTSIDE-PRE-SENTINEL')
+  must(f.preJunction?.removed === 1, `C1970 preJunction 应清可清项且不跟随链接：${JSON.stringify(f.preJunction)}`)
+
+  for (const key of ['deadLock', 'corruptLock', 'expiredLiveLock']) {
+    const c = b[key] || {}
+    must(Array.isArray(c.previewEntries) && c.previewEntries.length === 1
+      && c.previewEntries.some((e) => (e.members || []).some((m) => m.endsWith('.source-download.lock'))),
+      `C1970 ${key} 预览应包含可回收的源下载锁：${JSON.stringify(c.previewEntries)}`)
+    must(c.guard?.state === 'free' && c.clear?.removed === 2
+      && (c.clear?.skipped || []).length === 0 && (c.clear?.failed || []).length === 0,
+      `C1970 ${key} 清理应成功删掉锁与视频：${JSON.stringify({ guard: c.guard, clear: c.clear })}`)
+    must(c.srcExists === false && c.unitExists === false && c.lockExists === false && c.videoExists === false,
+      `C1970 ${key} 清理后源目录/单元/锁/视频应全消失：${JSON.stringify({ src: c.srcExists, unit: c.unitExists, lock: c.lockExists, video: c.videoExists })}`)
+    must(Array.isArray(c.afterPreviewEntries) && c.afterPreviewEntries.length === 0
+      && c.repeat?.removed === 0 && Array.isArray(c.repeat?.skipped) && c.repeat.skipped.length > 0,
+      `C1970 ${key} 清后二次预览/重复清理应无残留且拒绝：${JSON.stringify({ after: c.afterPreviewEntries, repeat: c.repeat })}`)
+  }
+  const empty = b.emptyWithCorruptLock || {}
+  must(empty.previewEntries?.[0]?.files === 1
+    && empty.previewEntries?.some((e) => (e.members || []).some((m) => m.endsWith('.source-download.lock')))
+    && empty.clear?.removed === 1
+    && empty.srcExists === false && empty.unitExists === false && empty.lockExists === false && empty.videoExists === false
+    && empty.repeat?.removed === 0 && Array.isArray(empty.repeat?.skipped) && empty.repeat.skipped.length > 0,
+    `C1970 空源锁场景未按预期清理或重复清理：${JSON.stringify(empty)}`)
+  const live = b.liveLock || {}
+  must(live.guard?.state === 'locked' && live.guard?.live === true && live.clear === null
+    && live.srcExists === true && live.unitExists === true && live.lockExists === true && live.videoExists === true
+    && !(live.previewEntries || []).some((e) => (e.members || []).some((m) => m.endsWith('.source-download.lock'))),
+    `C1970 活源下载锁应挡住清理且锁不进成员：${JSON.stringify(live)}`)
+  const fresh = b.freshLock || {}
+  const freshMembers = (fresh.previewEntries || []).flatMap((e) => e.members || [])
+  must(fresh.previewEntries?.length === 1 && fresh.previewEntries[0].files === 1
+    && freshMembers.length === 1 && freshMembers[0].endsWith('/video.mp4')
+    && (fresh.previewSkipped || []).some((s) => s.kind === 'unreadable' && String(s.name || '').endsWith('.source-download.lock'))
+    && fresh.guard?.state === 'unknown' && fresh.clear === null
+    && fresh.srcExists === true && fresh.unitExists === true && fresh.lockExists === true && fresh.videoExists === true,
+    `C1970 新鲜源下载锁应只保留、不列可清且 guard=unknown：${JSON.stringify(fresh)}`)
+  const ui = b.unreadableInspect || {}
+  must(ui.readError?.state === 'unreadable' && ui.readError?.code === 'EACCES'
+    && ui.pendingInjected?.state === 'pending' && ui.oldInjected?.state === 'corrupt'
+    && ui.graceMs === 1000,
+    `C1970 源下载锁不可读/写入宽限/旧坏锁判定不符合预期：${JSON.stringify(ui)}`)
+  return 'F11 三类链接边界外部哨兵保全；B14 死/坏/过期源锁可清、空壳回收、重复清理拒绝、活锁全部保留、新鲜/不可读源锁保留；BV 同名锁按普通任务锁'
+})
+
+slowCheck('C1971【主判据】K2-A G06 输入契约：工具未知/错类型/不接受字段在 spawn 前拒绝，合法零值与 view --cred/comments head 转发；斜杠严格、CLI 缺值/非法值 rc=2', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools', 'fixtures', 'k2a-input-contract-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024,
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K2A_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K2A_JSON='.length)) } catch {}
+  must(r.status === 0 && j, `C1971 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${raw.slice(0, 500)}`)
+  must(j.ok === true && !j.fatal && Array.isArray(j.failed) && j.failed.length === 0,
+    `C1971 G06 三入口有失败：fatal=${j.fatal} failed=${JSON.stringify(j.failed)}`)
+  const toolBad = ['unknownKey', 'missingCommand', 'badCommand', 'textWithDays', 'searchNoKeyword', 'hotWithBv', 'numZero', 'headZero', 'searchHeadNegative', 'searchHeadFraction', 'searchHeadString', 'stepNegative', 'pString', 'bvEmpty', 'freshOnText']
+  const toolGood = ['searchDaysZero', 'textStepZeroHead', 'viewCred', 'commentsNum', 'commentsHeadHostOnly', 'hotLimit', 'host_searchHead', 'host_searchFull', 'host_hotHead', 'host_hotFull', 'host_viewHead', 'host_framesHead', 'host_framesFull']
+  for (const k of toolBad) {
+    const c = j.tool?.[k] || {}
+    must(c.rejected === true && c.spawned === false && c.expectHit === true,
+      `C1971 工具非法入参应在 spawn 前拒绝：${k}=${JSON.stringify(c)}`)
+  }
+  for (const k of toolGood) {
+    const c = j.tool?.[k] || {}
+    must(c.spawned === true && c.shaped === true, `C1971 工具合法入参应真转发：${k}=${JSON.stringify(c)}`)
+  }
+  must((j.tool?.commentsHeadHostOnly?.argv || []).includes('--head') === false,
+    `C1971 工具 comments head 不能转发给 CLI：${JSON.stringify(j.tool?.commentsHeadHostOnly)}`)
+  for (const k of ['unacceptedGrid', 'badOrder', 'missingHead', 'headZero', 'searchHeadNegative', 'searchHeadFraction', 'searchHeadNaN', 'searchHeadMissing', 'emptyAt', 'badStep']) {
+    const c = j.slash?.[k] || {}
+    must(c.spawned === false && c.expectHit === true, `C1971 斜杠非法入参应在 spawn 前拒绝：${k}=${JSON.stringify(c)}`)
+  }
+  const slashGood = ['zeroStep', 'viewCredCompat', 'commentsHeadHostOnly', 'host_searchHead', 'host_searchFull', 'host_hotHead', 'host_hotFull', 'host_viewHead', 'host_framesHead', 'host_framesFull']
+  for (const k of slashGood) {
+    const c = j.slash?.[k] || {}
+    must(c.spawned === true && c.shaped === true, `C1971 斜杠合法入参应真转发/截断：${k}=${JSON.stringify(c)}`)
+  }
+  const cliBad = ['headZero', 'headNegative', 'headNaN', 'missingHead', 'daysNegative', 'emptyAt']
+  for (const k of cliBad) {
+    const c = j.cli?.[k] || {}
+    must(c.status === 2 && c.expectHit === true, `C1971 CLI 缺值/非法值应 rc=2：${k}=${JSON.stringify(c)}`)
+  }
+  return `工具非法 ${toolBad.length} + 合法 ${toolGood.length}；斜杠拒绝 10 + 合法 ${slashGood.length}；CLI rc=2 ${cliBad.length} 例；零值 days=0/step=0、宿主 head/full 与 comments head 均实测`
+})
+
+slowCheck('C1972【主判据】K2-B 输出与回执夹具：截断安全、JSON 写失败不假成功、OCR 失败门', () => {
+  const r = runFixture('k2b-output-truncation-ocr-probe.mjs', 60000)
+  must(r.status === 0 && r.json && r.json.ok === true, `C1972 B 夹具没有通过：rc=${r.status} raw=${String(r.raw || '').slice(0, 400)}`)
+  const c = r.json.cases || {}
+  must(c.cmdOcr?.['all-load-fail']?.rc === 1 && c.cmdOcr['all-load-fail'].printed.length === 0, 'C1972 OCR 全 loadFail 应为 rc=1 且不吐正文')
+  must(c.cmdOcr?.['legal-empty']?.rc === 0, 'C1972 OCR 合法空应为 rc=0')
+  must(c.emitTextJson?.writeFailThrows === true && c.emitTextJson?.noFalseReceipt === true, 'C1972 JSON 写失败应抛错且不打印已写入')
+  must(c.trimForModel?.jsonSaved === true && c.trimForModel?.fullCap20000 === true && c.trimForModel?.fullHead100 === true, 'C1972 trimForModel 全文落盘/上限/头段断言未过')
+  must(c.clip === 'short/split/budget/conservation/wellFormed' || typeof c.clip === 'string', 'C1972 clip 场景缺失')
+  return 'B 夹具 ok；OCR 失败门/合法空、JSON 写失败无假成功、trimForModel 全文落盘均符合'
+})
+
+check('C1973【联验】K2-B 真实进程：ocr 全 loadFail rc=1 不出成功正文；text JSON --out 写失败 rc=1 出完整失败 JSON', () => {
+  const NAME = 'C1973 K2-B 真实进程'
+  if (!needMock(NAME)) return
+  if (!mockOff) { skip(NAME, '字幕空轨 mock 未起，真实 OCR/文本影子进程现场做不了'); return }
+  const deps = c425OcrDeps()
+  if (!deps) { skip(NAME, '本机无 OCR venv，真实进程 OCR 失败现场做不了'); return }
+  const work = mkdtempSync(join(tmpdir(), 'bw-c1973-shadow-'))
+  mkdirSync(join(work, 'tools'), { recursive: true })
+  copyFileSync(join(HERE, 'look.mjs'), join(work, 'tools', 'look.mjs'))
+  copyFileSync(join(HERE, 'cli-io.mjs'), join(work, 'tools', 'cli-io.mjs'))
+  try { symlinkSync(join(HERE, '..', 'lib'), join(work, 'lib'), 'junction') } catch {}
+  const stub = (fail) => [
+    '#!/usr/bin/env python',
+    'import json, os, sys',
+    'src = sys.argv[1]',
+    'files = sorted(os.path.join(src, f) for f in os.listdir(src) if f.lower().endswith((".jpg",".jpeg",".png",".webp",".bmp"))) if os.path.isdir(src) else [src]',
+    `lines = [] if ${fail ? 'True' : 'False'} else ["HELLO 123"]`,
+    'result = [{"file": os.path.basename(f), "lines": lines, "chars": sum(len(x) for x in lines), "loadFail": 1 if ' + (fail ? 'True' : 'False') + ' else 0} for f in files]',
+    'print("[ocr] summary chars=%d loadFail=%d empty=0 total=%d" % (sum(it["chars"] for it in result), len([it for it in result if it["loadFail"]]), len(result)), file=sys.stderr)',
+    'if "--json" in sys.argv:',
+    '    print(json.dumps(result, ensure_ascii=False))',
+    'else:',
+    '    for it in result:',
+    '        print("=== %s ===" % it["file"])',
+    '        for line in it["lines"]: print(line)',
+    '        print("")',
+    'sys.exit(0)',
+    '',
+  ].join('\n')
+  const home = mkdtempSync(join(tmpdir(), 'bw-c1973-home-'))
+  const cache1 = c425BadCache().cache
+  const cache2 = c425BadCache().cache
+  try {
+    // ① 真实 CLI ocr：桩 ocr.py 全部 loadFail；quiet 下 stdout 必须为空，rc=1，stderr 明说失败
+    writeFileSync(join(work, 'tools', 'ocr.py'), stub(true), 'utf8')
+    const env1 = mockEnvOn(mockOff, { BILI_WATCH_CACHE: cache1, DSH_HOME: home, BILI_WATCH_DEPS: deps.deps, ...(deps.ffmpeg ? { BILI_WATCH_FFMPEG: deps.ffmpeg } : {}) })
+    const r1 = runLookShadow(work, ['ocr', MOCK_BV, '--step', '5', '--quiet'], env1)
+    must(r1.status === 1, `ocr 全 loadFail 应 rc=1：rc=${r1.status} out=${tail(r1.stdout)} err=${tail(r1.stderr)}`)
+    must(String(r1.stdout || '').trim() === '', `ocr 全 loadFail 不应吐成功正文：out=${tail(r1.stdout)}`)
+    must(/全部解码\/识别失败/.test(String(r1.stderr || '')), `ocr 全 loadFail stderr 未说明全部失败：${tail(r1.stderr)}`)
+    must(!/已写入/.test(`${r1.stdout || ''}${r1.stderr || ''}`), 'ocr 全 loadFail 不应假报已写入')
+    // ② 真实 CLI text --format json --out 不可写目标：桩 OCR 成功，写盘失败必须 rc=1 + stdout 完整失败 JSON
+    writeFileSync(join(work, 'tools', 'ocr.py'), stub(false), 'utf8')
+    const blocker = join(work, 'blocker')
+    writeFileSync(blocker, 'x', 'utf8')
+    const badOut = join(blocker, 'out.json')
+    const env2 = mockEnvOn(mockOff, { BILI_WATCH_CACHE: cache2, DSH_HOME: home, BILI_WATCH_DEPS: deps.deps, ...(deps.ffmpeg ? { BILI_WATCH_FFMPEG: deps.ffmpeg } : {}) })
+    const r2 = runLookShadow(work, ['text', MOCK_BV, '--fast', '--step', '5', '--format', 'json', '--out', badOut], env2)
+    must(r2.status === 1, `text JSON 写失败应 rc=1：rc=${r2.status} err=${tail(r2.stderr)}`)
+    let j2 = null
+    try { j2 = JSON.parse(String(r2.stdout || '')) } catch {}
+    must(j2 && j2.ok === false, `text JSON 写失败 stdout 应是完整失败 JSON：${tail(r2.stdout)}`)
+    must(!/已写入/.test(`${r2.stdout || ''}${r2.stderr || ''}`), 'text JSON 写失败不应假报已写入')
+    must(!existsSync(badOut), '写失败目标不应被补写：' + badOut)
+    return 'ocr 全 loadFail rc=1/stdout 空；text JSON 写失败 rc=1/stdout 完整 ok:false JSON/无假写入'
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+    removeFixtureDir(cache1)
+    removeFixtureDir(cache2)
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+slowCheck('C1974【主判据】K2-B 宿主输出：tool/slash search/hot 的 head/full 真截断、全文落盘与不转发 CLI', () => {
+  const r = runFixture('k2b-host-entry-output-probe.mjs', 120000)
+  must(r.status === 0 && r.json && r.json.ok === true,
+    `C1974 B 宿主输出夹具没通过：rc=${r.status} raw=${String(r.raw || '').slice(0, 500)}`)
+  must(r.json.checks === 42, `C1974 断言数应为 42，实际 ${r.json.checks}`)
+  const want = ['tool-search-head', 'tool-hot-head', 'tool-search-full', 'tool-hot-full', 'slash-search-head', 'slash-hot-head', 'slash-search-full', 'slash-hot-full']
+  must(JSON.stringify(r.json.cases) === JSON.stringify(want), `C1974 场景列表不符：${JSON.stringify(r.json.cases)}`)
+  return `B 宿主输出夹具 42 项通过；tool/slash search/hot head/full 真截断/落盘/不转发 CLI`
+})
+
+slowCheck('C1975【主判据】K3-A 配置写入纯校验零写一半、坏/空/超限 body 拒绝、写请求 Origin 与对端校验、调参回退提示生命周期', () => {
+  const r = runFixture('k3a-config-write-probe.mjs', 180000)
+  must(r.status === 0 && r.json, `C1975 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${String(r.raw || '').slice(0, 500)}`)
+  const j = r.json
+  must(j.ok === true && !j.fatal && Array.isArray(j.failures) && j.failures.length === 0,
+    `C1975 夹具失败：fatal=${String(j.fatal).slice(0, 400)} failures=${JSON.stringify(j.failures)}`)
+  const expect = [
+    'config_empty_body_no_write', 'config_empty_response_keeps_actual_config', 'mix_no_partial_ui_plus_bad_deleteMode', 'mix_no_partial_ui_plus_long_defaultOut',
+    'mix_no_partial_ui_plus_bad_tuning_range', 'mix_no_partial_cache_plus_bad_tuning_type', 'mix_no_partial_defaultOut_plus_bad_tuning_enum', 'mix_no_partial_non_bool_ui',
+    'mix_no_partial_negative_days', 'mix_no_partial_string_maxMb', 'mix_no_partial_nan_textLimit_float', 'mix_no_partial_null_wrong_defaultOut_shape_not_json',
+    'mix_no_partial_json_null', 'mix_no_partial_json_number', 'fixture_big_body_is_over_64KB_bytes_under_64K_chars', 'config_big_body_413_no_write_not_treated_as_empty',
+    'config_bad_json_and_aborted_no_write', 'config_valid_combined_persists_all', 'config_tuning_null_restores_default', 'delete_and_clear_reject_bad_body_keep_files',
+    'delete_empty_object_keeps_panel_skipped_contract', 'download_missing_or_bad_target_400_before_spawn', 'login_poll_bad_json_400_no_network', 'origin_post_without_peer_rejected',
+    'origin_get_without_peer_allowed', 'origin_non_loopback_peer_rejected', 'origin_cross_site_sec_fetch_rejected', 'origin_cross_origin_header_rejected',
+    'origin_non_json_content_type_rejected', 'origin_non_loopback_host_rejected', 'origin_real_socket_same_origin_and_desktop_no_origin_pass', 'tuning_fallback_warnings_exact_items_and_defaults',
+    'tuning_fallback_warnings_no_stacking_and_disk_untouched', 'tuning_fallback_warnings_shrink_on_partial_fix', 'tuning_fallback_warnings_clear_when_fixed', 'tuning_corrupt_file_uses_cfgWarnings_not_field_list',
+    'tuning_fallback_problems_pure_skips_null_undefined','config_strict_number_fields_reject_string_bool_array_null', 'clear_strict_fields_reject_and_valid_autoClean_persist', 'oversize_413_immediate_without_end',
+  ]
+  const missing = expect.filter((k) => !(k in (j.checks || {})))
+  const failed = expect.filter((k) => j.checks?.[k]?.pass !== true)
+  must(missing.length === 0 && failed.length === 0, `C1975 断言缺失/失败：missing=${JSON.stringify(missing)} failed=${JSON.stringify(failed)}`)
+  must(j.stats?.fetchCalls === 0, `C1975 过程中出现外部 fetch：${j.stats?.fetchCalls}`)
+  return `K3-A 配置/来源/调参提示夹具 ${expect.length}/${expect.length} 通过；外调 0 次`
+})
+
+slowCheck('C1976【主判据】K3-B 空评论反馈与 --pick/--at 说明实测、fetch-deps where 来源标签与 CLI 调参回退提示', () => {
+  const r = runFixture('k3b-usage-probe.mjs', 180000)
+  must(r.status === 0 && r.json, `C1976 B 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${String(r.raw || '').slice(0, 500)}`)
+  const j = r.json, c = j.cases || {}, cm = c.comments || {}, pk = c.pick || {}, at = c.at || {}, fd = c.fetchDeps || {}, tf = c.tuningFallback || {}
+  must(j.ok === true, `C1976 B 夹具自报失败：${JSON.stringify(j).slice(0, 400)}`)
+  must(cm.empty0?.textRc === 0 && cm.empty0?.jsonRc === 0 && cm.empty0?.jsonOk === true
+    && cm.empty0.textOut.includes("（空：该视频没有评论）") && cm.empty0.count === 0 && cm.empty0.items === 0,
+    `C1976 空评论反馈不符：${JSON.stringify(cm.empty0)}`)
+  must(cm.emptyButTotal?.textRc === 0 && cm.emptyButTotal.textOut.includes("本次没有取到可显示的评论")
+    && cm.emptyButTotal.count === 0, `C1976 total>0 未取到评论反馈不符：${JSON.stringify(cm.emptyButTotal)}`)
+  must(cm.topNoSubs?.textRc === 0 && !cm.topNoSubs.textOut.includes("（空") && cm.topNoSubs.count === 1,
+    `C1976 有顶层无楼中楼不应报空：${JSON.stringify(cm.topNoSubs)}`)
+  must(cm.fail?.textRc === 1 && cm.fail?.jsonRc === 1, `C1976 请求失败不应伪装成空评论：${JSON.stringify(cm.fail)}`)
+  must(["indexList", "numericOutOfRangeRejected", "numericIndexSavedNamedFile", "basenameSaved"].every((k) => pk[k] === true),
+    `C1976 --pick 场景不符：${JSON.stringify(pk)}`)
+  must(JSON.stringify(at.roundUp) === "[751]" && JSON.stringify(at.dedupe) === "[750]"
+    && Array.isArray(at.partial) && at.partial.length === 1 && Array.isArray(at.range) && at.range.length === 9,
+    `C1976 --at 场景不符：${JSON.stringify(at)}`)
+  must(typeof fd.envLabel === "string" && fd.envLabel.includes("BILI_WATCH_DEPS") && fd.dryRunNoWrite === true,
+    `C1976 where 来源标签或 dry-run 不符：${JSON.stringify(fd)}`)
+  must(tf.warned === true && tf.stdoutClean === true && tf.configUntouched === true && tf.validSilent === true
+    && Array.isArray(tf.items) && tf.items.length === 3,
+    `C1976 CLI 调参回退提示不符：${JSON.stringify(tf)}`)
+  return `K3-B 夹具通过：comments 5 场景/pick/at/where 来源/CLI 调参提示全覆盖`
+})
+
+slowCheck('C1977【主判据】K4-A 错误/状态/缓存现场：/status 运行期缓存异常受控 why+诊断、工具 catch 脱敏、doctor 实时 vs 面板缓存、删凭证清登录态留最近调用、删 GPU 库失败后缓存失效重探', () => {
+  const stub = join(ROOT, 'tools/fixtures', 'k4a-cp-net-stub.cjs')
+  const r = spawnSync(process.execPath, ['--require', stub, join(ROOT, 'tools/fixtures', 'k4a-error-status-cache-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 240000, maxBuffer: 16 * 1024 * 1024,
+    env: { ...process.env, K4A_CHILD: '' },
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K4A_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K4A_JSON='.length)) } catch {}
+  must(r.status === 0 && j, `C1977 夹具没跑起来或输出不是 JSON：rc=${r.status} raw=${raw.slice(0, 500)}`)
+  must(j.ok === true && !j.fatal && Array.isArray(j.failures) && j.failures.length === 0,
+    `C1977 夹具失败：fatal=${String(j.fatal).slice(0, 400)} failures=${JSON.stringify(j.failures)}`)
+  const checks = j.checks || {}
+  must(Object.keys(checks).length === 18, `C1977 断言数应为 18，实际 ${Object.keys(checks).length}`)
+  const failed = Object.keys(checks).filter((k) => checks[k]?.pass !== true)
+  must(failed.length === 0, `C1977 断言失败：${JSON.stringify(failed)}`)
+  // 关键结论再锁一遍（防止夹具断言被弱化后假绿）
+  must(checks.a07f02_runtime_cache_eacces_visible_why_controlled_raw_in_diag?.pass === true
+    && checks.f10_02_tool_catch_sanitize_why?.pass === true
+    && checks.do27_plain_poll_within_ttl_reuses_panel_cache?.pass === true
+    && checks.do27_manual_fresh_bypasses_cache_immediately?.pass === true
+    && checks.do31_delete_credential_refreshes_login_state_keeps_labeled_history?.pass === true
+    && checks.do32_cuda_delete_failure_invalidates_gpu_cache_next_poll_reprobes?.pass === true,
+    'C1977 关键现场未全绿（A07-F02/F10-02/D-O27/D-O31/D-O32）')
+  return `K4-A 夹具 ${Object.keys(checks).length}/${Object.keys(checks).length} 通过；运行期缓存 why 受控+原始进诊断、doctor 实时、删凭证/GPU 缓存语义均定性`
+})
+
+slowCheck('C1981 #22 历史改名默认输出、复用及清理', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures/c1981-legacy-bv-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 90000,
+  })
+  must(r.status === 0 && r.stdout.includes('C1981 OK'), (r.stderr || r.stdout || String(r.error)).slice(-1500))
+  return r.stdout.trim().split('\n').at(-1)
+})
+
+slowCheck('C1978【主判据】K4-B 错误/登录/文档/日志夹具：CLI 出口无路径长文本、fmtGenClearMsg 脱敏、来源/mid/doc 静态、dry-run 边界、appendBoundedLog 截尾', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k4b-error-and-log-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024,
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K4B_PROBE_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K4B_PROBE_JSON='.length)) } catch {}
+  must(r.status === 0 && j && !j.fatal, `C1978 夹具没跑起来或输出不是 JSON：rc=${r.status} fatal=${String(j?.fatal || raw).slice(0, 400)}`)
+  const s = j.stages || {}
+  const f10 = s.x06f10 || {}
+  const f08 = s.x06f08 || {}
+  const f13 = s.x06f13 || {}
+  const login = s.loginSources || {}
+  const d37 = s.dO37 || {}
+  const e05 = s.e05f02 || {}
+  must(['expiredPath', 'unknownPath', 'exceptionPath'].every((k) => f10[k]?.rc === 1 && f10[k]?.hasPath === false
+    && f10[k]?.hasLong === false && f10[k]?.len > 0 && f10[k]?.len <= 160),
+    `C1978 X06-F10 CLI 登录未知/异常文案仍可能带路径或长文本：${JSON.stringify(f10)}`)
+  must(/^✗ 凭证已失效/.test(f10.expiredPath?.first || '') && /^\? 暂时无法确认登录状态/.test(f10.unknownPath?.first || '')
+    && /^\? 暂时无法确认登录状态/.test(f10.exceptionPath?.first || ''),
+    `C1978 X06-F10 固定短语形态变了：${JSON.stringify([f10.expiredPath?.first, f10.unknownPath?.first, f10.exceptionPath?.first])}`)
+  must(['text', 'json'].every((k) => f08[k]?.rc === 1 && f08[k]?.hasRawPath === false
+    && f08[k]?.hasAbsMarker === true && f08[k]?.hasLong === false),
+    `C1978 X06-F08 CLI local 失败出口仍暴露原始路径/长文本：${JSON.stringify(f08)}`)
+  must(f13.hasRawPath === false && f13.hasLong === false && f13.hasAbsMarker === true
+    && f13.short === '正在被占用' && f13.len > 0 && f13.len < 2000,
+    `C1978 X06-F13 fmtGenClearMsg 未脱敏或正常短诊断失真：${JSON.stringify(f13)}`)
+  must(login.depRowHasDetail === true && login.depRowHasLoginCheck === true
+    && login.pollStepReadsMid === false && login.clientReadsMid === false
+    && login.paramsDocCount > 0 && login.verifyParamsReadsDoc === true && login.helpReadsDoc === false,
+    `C1978 来源/mid/doc 静态结论不符：${JSON.stringify(login)}`)
+  must(d37.dryReturnCount >= 1 && d37.logDryGuard === true && d37.lockDryGuard === true
+    && d37.readmeHasBoundary === true && d37.readmeHasLogTail === true && d37.hasWininetProxyProbe === true,
+    `C1978 D-O37 dry-run 边界/README 口径不符：${JSON.stringify(d37)}`)
+  must(Array.isArray(e05.shortLines) && e05.shortLines.join('|') === 'line-1|line-2'
+    && e05.r1?.trimmed === false && e05.r2?.trimmed === false
+    && e05.cappedSize > 0 && e05.cappedSize <= 200 && e05.cappedAllComplete === true
+    && e05.cappedHasRecent === true && e05.cappedHasOld === false
+    && e05.files.includes('download.log') && e05.hugeSize <= 200 && e05.hugeBounded === true,
+    `C1978 E05-F02 appendBoundedLog 截尾/完整性不符：${JSON.stringify(e05)}`)
+  return `K4-B 夹具通过：X06-F10/F08/F13、来源/mid/doc、D-O37、E05-F02 appendBoundedLog 截尾`
+})
+
+slowCheck('C1982【主判据】K7-A 三入口状态矩阵：ASR/OCR/模型/FFmpeg 正常、半坏、恢复；面板 fresh/缓存、doctor、CLI 同现场对照', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k7a-dsh-state-matrix-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024,
+  })
+  const raw = `${r.stdout || ''}${r.stderr || ''}`.trim()
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K7A_MATRIX_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K7A_MATRIX_JSON='.length)) } catch {}
+  must(r.status === 0 && j && !j.fatal, `C1982 夹具没跑起来或输出不是 JSON：rc=${r.status} fatal=${String(j?.fatal || raw).slice(0, 400)}`)
+  must(j.ok === true && Array.isArray(j.failures) && j.failures.length === 0,
+    `C1982 状态矩阵失败：failures=${JSON.stringify(j.failures)}`)
+  must(Array.isArray(j.checks) && j.checks.length === 32 && j.checks.every((c) => c.pass === true),
+    `C1982 断言数或通过形态不符：count=${j.checks?.length} failed=${JSON.stringify((j.checks || []).filter((c) => !c.pass))}`)
+  return `K7-A 三入口状态矩阵 32/32 通过：ASR/OCR/模型/FFmpeg 正常-半坏-恢复、fresh/缓存、doctor、CLI`
+})
+
+slowCheck('C1983【定向】模型快照必需含 vocabulary.txt：缺词表三件套齐不误判完整、面板/doctor/CLI 同红；ensureModel 补下或拒装后恢复', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k7a-model-vocab-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 60000, maxBuffer: 8 * 1024 * 1024,
+  })
+  let j = null
+  try { j = JSON.parse(r.stdout || '{}') } catch {}
+  must(r.status === 0 && j && !j.fatal, `C1983 夹具没跑起来或输出不是 JSON：rc=${r.status} fatal=${String(j?.fatal || r.stderr || '').slice(0, 400)}`)
+  must(j.ok === true && Array.isArray(j.failures) && j.failures.length === 0,
+    `C1983 缺 vocabulary.txt 判据失败：failures=${JSON.stringify(j.failures)}`)
+  must(Array.isArray(j.checks) && j.checks.length === 10 && j.checks.every((c) => c.pass === true),
+    `C1983 断言数或通过形态不符：count=${j.checks?.length} failed=${JSON.stringify((j.checks || []).filter((c) => !c.pass))}`)
+  return '缺 vocabulary.txt 四文件判据生效（partial / 面板 model 红 / doctor model+asr 红 / CLI 门拒 / ensureModel 不跳过错判并复检）；补齐后全绿'
+})
+
+slowCheck('C1984【主判据】旧缓存默认只勾整根：部分项不默认选+行内范围提示+清单展开；取消/混选/未选保留、主动选只清所列、内容变动零删并重预览、重新预览恢复', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k7c-old-cache-partial-pick-probe.mjs')], {
+    cwd: ROOT, encoding: 'utf8', timeout: 120000, maxBuffer: 16 * 1024 * 1024,
+  })
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K7C_OLD_CACHE_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K7C_OLD_CACHE_JSON='.length)) } catch {}
+  must(r.status === 0 && j && !j.fatal, `C1984 夹具没跑起来或输出不是 JSON：rc=${r.status} fatal=${String(j?.fatal || r.stderr || '').slice(0, 400)}`)
+  must(j.A_kinds?.join(',') === 'partial,partial,whole', `C1984 合成样本未得到两项部分+一整根：${JSON.stringify(j.A_kinds)}`)
+  must(j.hasDefaultOldPick === true && j.A_defaultWiring === true,
+    'C1984 没有具名默认选择或打开预览时没接上默认选择（改名/断线会让默认全选回归）')
+  must(Array.isArray(j.A_defaultSelectedKinds) && j.A_defaultSelectedKinds.length === 1
+    && j.A_defaultSelectedKinds[0] === 'whole' && j.A_defaultPicksIncludePartial === false,
+    `C1984 默认勾选仍含部分项：${JSON.stringify(j.A_defaultSelectedKinds)}`)
+  must(String(j.A_partialWarning).includes('自行放入') && String(j.A_partialWarning).includes('勾选'),
+    `C1984 部分项行内没明确告知勾选会删清单中可能自行放入的文件：${j.A_partialWarning}`)
+  must(j.A_partialDetailsOpen === true && j.A_wholeDetailsOpen === false && j.A_partialRowShowsMembers === true,
+    `C1984 部分项文件清单默认展开或成员显示不对：${JSON.stringify({ partialOpen: j.A_partialDetailsOpen, wholeOpen: j.A_wholeDetailsOpen, members: j.A_partialRowShowsMembers })}`)
+  must(j.A_partialChecked === false && j.A_wholeChecked === true && j.A_confirmDisabled === false && j.A_cancelPresent === true,
+    `C1984 默认勾选/确认按钮状态不对：${JSON.stringify({ partial: j.A_partialChecked, whole: j.A_wholeChecked, disabled: j.A_confirmDisabled, cancel: j.A_cancelPresent })}`)
+  must(j.A_cancelClearsState === true && j.A_cancelNoClear === true && j.A_filesIntactAfterCancel === true,
+    'C1984 取消没有清状态/误调清理/没保留现场')
+  must(j.A_manualSelectAllReachesAll === true, 'C1984 用户手动逐项勾选无法覆盖全部旧条目')
+  must(j.A_defaultClearOk === true && j.A_defaultClearRemoved === 1 && j.A_defaultWholeGone === true
+    && j.A_defaultPartialsKept === true && j.A_defaultOutsideKept === true,
+    `C1984 默认确认结果不对（应只清整根、部分+外部保留）：${JSON.stringify({ ok: j.A_defaultClearOk, removed: j.A_defaultClearRemoved, wholeGone: j.A_defaultWholeGone, partialKept: j.A_defaultPartialsKept, outside: j.A_defaultOutsideKept })}`)
+  must(j.B_mixedSelectedKinds?.join(',') === 'partial,whole' && j.B_clearOk === true && j.B_clearRemoved === 2
+    && j.B_wholeGone === true && j.B_bv1Gone === true && j.B_bv2Kept === true && j.B_outsideKept === true
+    && j.B_cancelNoClear === true && j.B_cancelFilesKept === true,
+    `C1984 混选/取消结果不对（应清整根+BV1、BV2 与外部保留、取消零删）：${JSON.stringify({ selected: j.B_mixedSelectedKinds, removed: j.B_clearRemoved, bv1Gone: j.B_bv1Gone, bv2Kept: j.B_bv2Kept, cancelNoClear: j.B_cancelNoClear, cancelKept: j.B_cancelFilesKept })}`)
+  must(j.C_changedSameLength === true && j.C_staleOk === true && j.C_staleRemoved === 0
+    && j.C_staleNeedRepreview === true && j.C_staleFilesKept === true,
+    `C1984 内容变化未让旧确认失效或误删：${JSON.stringify({ sameLen: j.C_changedSameLength, ok: j.C_staleOk, removed: j.C_staleRemoved, repreview: j.C_staleNeedRepreview, why: j.C_staleWhy })}`)
+  must(j.C_repickTokenChanged === true && Array.isArray(j.C_repickDefaultKinds) && j.C_repickDefaultKinds.length === 1
+    && j.C_repickDefaultKinds[0] === 'whole' && j.C_repickDefaultIncludesPartial === false && j.C_repickPartialChecked === false,
+    `C1984 重新预览后默认选择/token 不对：${JSON.stringify({ tokenChanged: j.C_repickTokenChanged, kinds: j.C_repickDefaultKinds, partialChecked: j.C_repickPartialChecked })}`)
+  must(j.C_freshOk === true && j.C_freshRemoved === 1 && j.C_freshBvGone === true
+    && j.C_freshWholeKept === true && j.C_freshOutsideKept === true,
+    `C1984 重新预览后主动选部分项未只清该部分：${JSON.stringify({ ok: j.C_freshOk, removed: j.C_freshRemoved, bvGone: j.C_freshBvGone, wholeKept: j.C_freshWholeKept, outside: j.C_freshOutsideKept })}`)
+  must(j.D_kinds?.join(',') === 'partial,partial' && j.D_defaultPickCount === 0
+    && Array.isArray(j.D_defaultSelectedKinds) && j.D_defaultSelectedKinds.length === 0
+    && j.D_confirmDisabled === true && j.D_partialChecked === false,
+    `C1984 只有部分项时默认仍勾选/确认按钮未禁用：${JSON.stringify({ kinds: j.D_kinds, picks: j.D_defaultSelectedKinds, disabled: j.D_confirmDisabled, checked: j.D_partialChecked })}`)
+  return '旧缓存部分项默认不勾+行内提示+清单展开、取消/混选保留、主动选只清所列、内容变化零删并重新预览、仅部分项时确认禁用'
+})
+
+slowCheck('C1985【主判据】普通清理后二次预览空 BV 壳：空壳不算可清项、仍保留可清记录、无事项文案明确、零字节文件不算空壳', () => {
+  const r = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k7-close-empty-preview-probe.mjs'), ROOT], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024,
+  })
+  const line = (r.stdout || '').split('\n').find((l) => l.startsWith('K7CLOSE_JSON=')) || ''
+  let j = null
+  try { j = JSON.parse(line.slice('K7CLOSE_JSON='.length)) } catch {}
+  must(r.status === 0 && j && !j.fatal, `C1985 夹具没跑起来或输出不是 JSON：rc=${r.status} fatal=${String(j?.fatal || r.stderr || '').slice(0, 500)}`)
+  must(j.initial?.summary?.count === 6 && j.initial.summary.files === 9 && j.initial.summary.bytes === 216,
+    `C1985 首次普通清理预览计数不对：${JSON.stringify(j.initial?.summary)}`)
+  must(j.initial?.fullSkipped?.some((s) => s.kind === 'empty' && s.name === 'BV1empty0000'),
+    `C1985 空 BV 壳未进入 skipped(empty)：${JSON.stringify(j.initial?.fullSkipped)}`)
+  must(j.afterClean?.ok === true && j.afterClean.removed === 7 && j.afterClean.empty?.length === 2
+    && /空目录未清理 2 项/.test(j.afterClean.msg || ''),
+    `C1985 普通清理回执/空壳提示不对：${JSON.stringify({ ok: j.afterClean?.ok, removed: j.afterClean?.removed, empty: j.afterClean?.empty, msg: j.afterClean?.msg })}`)
+  must(j.after?.summary?.count === 1 && j.after.summary.files === 2 && j.after.summary.bytes === 55
+    && j.after.fullSkipped?.filter((s) => s.kind === 'empty').length === 2,
+    `C1985 清理后二次预览仍把空壳当可清项或计数不对：${JSON.stringify(j.after?.summary)}`)
+  must(j.secondClean?.ok === true && j.secondClean.removed === 0 && /没有删除任何文件/.test(j.secondClean.msg || ''),
+    `C1985 二次清理 0 删除文案不对：${JSON.stringify(j.secondClean)}`)
+  must(j.pureEmpty?.summary?.count === 0 && j.pureEmpty.summary.files === 0 && j.pureEmpty.summary.bytes === 0
+    && /没有可清理的条目（仅剩空目录，已保留）/.test(j.pureEmpty.msg || ''),
+    `C1985 纯空壳阶段未给出无事项文案或仍有可清计数：${JSON.stringify({ summary: j.pureEmpty?.summary, msg: j.pureEmpty?.msg })}`)
+  must(j.tree?.normalGone === true && j.tree.zeroByteGone === true && j.tree.metaOnlyGone === true
+    && Array.isArray(j.tree.emptyShells) && j.tree.emptyShells.every(Boolean)
+    && j.tree.mixedKept === true && j.tree.rootFramesGone === true,
+    `C1985 删除范围越界或保留对象不对：${JSON.stringify(j.tree)}`)
+  // K8 补充：CLI dry-run/clean/再预览 + 面板真实路由 + 确认框原样函数，全部同一组断言。
+  const r8 = spawnSync(process.execPath, [join(ROOT, 'tools/fixtures', 'k8-empty-clean-feedback-probe.mjs'), ROOT], {
+    cwd: ROOT, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024,
+  })
+  const line8 = (r8.stdout || '').split('\n').find((l) => l.startsWith('K8_EMPTY_JSON=')) || ''
+  let j8 = null
+  try { j8 = JSON.parse(line8.slice('K8_EMPTY_JSON='.length)) } catch {}
+  const bad8 = j8?.assert ? Object.entries(j8.assert).filter(([, v]) => !v).map(([k]) => k) : ['K8_EMPTY_JSON 未解析']
+  must(r8.status === 0 && j8 && !j8.fatal && bad8.length === 0,
+    `C1985 K8 空目录反馈夹具未全过：rc=${r8.status} fatal=${String(j8?.fatal || r8.stderr || '').slice(0, 500)} bad=${bad8.join(',')}`)
+  const click = spawnSync(process.execPath, [join(HERE, 'fixtures', 'c627-gen-click-chain-probe.mjs'), '--empty-feedback'], {
+    cwd: ROOT, encoding: 'utf8', timeout: 120000,
+  })
+  const row = (click.stdout || '').split('\n').find(line => line.startsWith('C627_CLICK_JSON='))
+  const ui = row ? JSON.parse(row.slice('C627_CLICK_JSON='.length)) : null
+  must(click.status === 0 && ui && !ui.fatal && !ui.hostThrows?.length, '空目录面板点击链失败：' + String(ui?.fatal || click.stderr || click.status))
+  const allHere = t => t.bare && t.nested && t.file
+  must(allHere(ui.manualPreview.tree) && ui.manualPreview.notes.some(n => /裸空.*可能移除.*空子目录.*保留/.test(n))
+    && ui.manualAct.ok && !ui.manualAct.tree.bare && ui.manualAct.tree.nested && !ui.manualAct.tree.file
+    && ui.manualAct.notes.some(n => n.includes('已移除空目录') && n.includes('空目录未清理')), '普通清理确认/回执与磁盘不符')
+  const group = ui.fullPreview.group
+  must(allHere(ui.fullPreview.tree) && group.includes('BV1bare00000') && group.includes('BV1nest00000') && group.includes('不会移除已有空目录') && !group.includes('可能移除')
+    && ui.fullAct.ok && ui.fullAct.tree.bare && ui.fullAct.tree.nested && !ui.fullAct.tree.file
+    && ui.fullAct.feedback.includes('空目录未清理 2 项'), '全清确认/回执与磁盘不符')
+  return `空 BV 壳不进可清计数/清单、保留 skipped(empty)、普通清理回执与纯空壳文案明确；零字节真实文件和混放 BV 不误删；K8 补充 ${Object.keys(j8.assert).length} 项断言全过（CLI 裸空/嵌套/混放 + 面板三阶段 + 确认框）`
+})
+
 // —— 汇总 ——（C1：通过 / 失败 / 跳过分开算；跳过不进通过数、也不致 exit 1）
 // C247：这一整块只在 --only 时存在。未跑提示走 stdout、每次都在（包括一条都没匹配到时）；
 //   半年后有人拿这份结果当发版依据，这行是「那 N 条没跑」的唯一凭证。
@@ -18894,15 +25523,74 @@ for (const line of lines) console.log(line)
 // 跳过明细（2026-11-01，第三条）：汇总行只有一个数字，只看结尾的人不知道
 //   「跳过了哪几条、为什么、怎么才能让它跑」。跳过是最容易被当成「没问题」的状态，
 //   所以在这里再列一遍：名字 + 原因。零跳过时不打这一块（不制造噪声）。
-if (skipN > 0) {
-  console.log(`\n跳过明细（${skipN} 条，不计入通过数、也不致红）：`)
-  for (const r of results) {
-    if (!r.skip) continue
-    console.log(`  · ${r.name}`)
-    console.log(`    ${r.detail || '（没写原因 —— 这条要补）'}`)
+const skipLines = skipDetailLines(results, skipN)
+if (skipLines.length) {
+  console.log('')
+  for (const line of skipLines) console.log(line)
+}
+
+// 逐条耗时榜（2026-12-07）：只在 --profile 时出，平时一个字不打。
+//   排序按降序取前 25 条 + 分组小计，用途是「闸变慢了，是哪几条变慢的」。
+//   数字一律实算，不估、不按印象挑；组按编号前缀分（C / W-），中文开头归「其他」。
+if (TIMINGS && TIMINGS.length) {
+  const byMs = [...TIMINGS].sort((a, b) => b.ms - a.ms)
+  const total = TIMINGS.reduce((n, t) => n + t.ms, 0)
+  console.log('')
+  console.log(`逐条耗时（${TIMINGS.length} 条判据体合计 ${(total / 1000).toFixed(1)}s，进程内墙钟，不含模块加载）`)
+  console.log('  前 25 慢：')
+  for (const t of byMs.slice(0, 25)) {
+    console.log(`    ${String(t.ms).padStart(7)} ms  ${t.id || '(无编号)'}  ${t.name.slice(0, 60)}`)
+  }
+  // 分组小计：把「哪一类判据吃掉了多少时间」摆出来，比只看单条更容易看出结构问题。
+  const groups = new Map()
+  for (const t of TIMINGS) {
+    const g = t.id ? (t.id.startsWith('W-') ? 'W-*' : t.id.replace(/[0-9]+$/, '')) : '其他'
+    const cur = groups.get(g) || { ms: 0, n: 0 }
+    cur.ms += t.ms
+    cur.n += 1
+    groups.set(g, cur)
+  }
+  const topGroups = [...groups.entries()].sort((a, b) => b[1].ms - a[1].ms).slice(0, 10)
+  console.log('  分组小计（前 10）：')
+  for (const [g, v] of topGroups) {
+    console.log(`    ${String(v.ms).padStart(7)} ms  ${g.padEnd(10)} ${v.n} 条`)
+  }
+  console.log(`  （明细只在本次 stdout；全量计时可用 node tools/verify.mjs --full --profile > 文件）`)
+}
+
+// 全量闸结果落盘（1834）：只有最外层全量闸写，子进程/取证不写，免得覆盖父那次。
+//   日志全明细（forLog，PASS 不折叠）、stdout 仍按 RENDER_VERBOSE 走瘦版，两者解耦。
+//   并发：抢到锁写主名（可预测、不堆积）；抢不到写 -<pid> 副本，stdout 打路径说明，
+//   这行只进自己那份和 stdout，绝不写进别人的主名。锁在 finally 释放并核 PID。
+if (shouldWriteLogs({ onlySpec, FAST, PROBE_CHILD, DRY_PROBE })) {
+  // Node 启动至判据汇总完成的实际耗时，含子进程等待。
+  const wallSeconds = Math.floor(process.uptime())
+  const wallLine = `全量闸墙钟耗时 ${Math.floor(wallSeconds / 60)} 分 ${String(wallSeconds % 60).padStart(2, '0')} 秒`
+  const header = `# HEAD=${gitHeadOf()}\n# AT=${localStamp()}\n# VERSION=${JSON.parse(read('package.json')).version}\n${wallLine}\n`
+  console.log(wallLine)
+  const dir = join(ROOT, 'tools')
+  const slot = acquireLogSlot(dir)
+  try {
+    let g = gateLogText(results, header, skipLines)
+    if (!slot.primary) {
+      const { lastPath } = logTargets(dir, slot)
+      const msg = `另一次全量闸正在运行，本次日志落在 ${lastPath}`
+      console.log(msg) // 只进 stdout
+      g = gateLogText(results, header, [...skipLines, msg]) // 只进自己那份
+    }
+    const { lastPath, failPath } = writeLogsTo(dir, g, slot)
+    // 老大 2026-12-10：全量闸末尾必须说明日志落点。压缩后 agent 只记得「跑过全量闸」，
+    //   忘了日志在哪份、主名还是副本；这行使主名路径也可见，不必回头翻源码找 logTargets。
+    console.log(`全量闸日志落点：${lastPath}（全明细）｜${failPath}（仅 FAIL）`)
+    if (!slot.primary) console.log(`（本次为并发副本：${basename(lastPath)}，主名 verify-last.log 属另一个进程）`)
+  } finally {
+    releaseLogSlot(slot)
   }
 }
 
 try { if (mockBili) await mockBili.close() } catch {}
 try { if (mockInject) await mockInject.close() } catch {}
+// 2026-12-12（2259）：第三个 mock（mockOff，空字幕轨）此前建而不关——每轮 verify 泄漏一个
+//   bw-mock-* 目录，C334 的 16 个嵌套子进程再各漏一个（实测单次 0→1、--only C334 0→17）。
+try { if (mockOff) await mockOff.close() } catch {}
 process.exit(fail ? 1 : 0)

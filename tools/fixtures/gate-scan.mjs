@@ -13,6 +13,7 @@ import vm from 'node:vm'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { gateSourceLiterals } from './gate-module-graph.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const MARK_TAG = '[结构判据]'
@@ -24,10 +25,7 @@ const BUILTIN_BEHAVIOR = new Set([
   'writeFileSync', 'mkdtempSync', 'rmSync', 'renameSync', 'copyFileSync',
   'mkdirSync', 'symlinkSync', 'chmodSync', 'openSync', 'closeSync',
   'runInNewContext', 'runInContext', 'compile', 'SourceTextModule',
-  // 2026-11-11（发前外审 R1-Q2）：runFixture 定义在首个 check 之后（verify.mjs:7886），
-  // preflightHelperNames 只扫首个 check 之前，C230 因此被误判成纯字面量静态判据。
-  // 不补这一条，下面「覆盖者必须真行为」会把 C1（覆盖者正是 C230）直接判红。
-  'runFixture',
+
 ])
 
 /** 词法掩码：产出 code[]，1 = 代码区字符；字符串 / 模板 / 注释里的内容一律 0。 */
@@ -80,10 +78,11 @@ function callsIn(text) {
 }
 
 /** 从 import 语句里取出「调生产模块」的函数名（lib/ 与 fixtures/ 与 cli-io）。 */
-function importedNames(src) {
+function importedNames(src, isCode) {
   const names = new Set()
   const re = /import\s+(?:\*\s+as\s+(\w+)|\{([^}]*)\}|(\w+))\s+from\s+['"]([^'"]+)['"]/g
   for (const m of src.matchAll(re)) {
+    if (!isCode(m.index)) continue
     const spec = m[4]
     // 判据执行器（check-run.mjs）里的 must/matchOnly 不是「调被测代码」，不能算真跑信号。
     if (!/^\.\.\/lib\/|^\.\/fixtures\/|^\.\/cli-io\.mjs$/.test(spec)) continue
@@ -100,16 +99,44 @@ function importedNames(src) {
   return names
 }
 
-/** 第一个 check( 之前定义的、函数体里真起子进程的 helper 名（不写死任何编号）。 */
-function preflightHelperNames(src, firstCallLine) {
-  const head = src.split('\n').slice(0, firstCallLine).join('\n')
-  const names = new Set()
-  const re = /^const\s+([A-Za-z_$][\w$]*)\s*=\s*([\s\S]*?)(?=^const\s|^function\s|^export\s|^check\(|^slowCheck\(|\Z)/gm
-  for (const m of head.matchAll(re)) {
-    if (/\b(?:spawnSync|spawn|execFileSync|execSync|runExecFileSync|runFixture)\s*\(/.test(m[2])) names.add(m[1])
+/** 跨判据的顶层 wrapper：沿实际调用边追到行为原语，不靠名字或源码中的假调用。 */
+function behaviorHelperNames(src, imported, isCode) {
+  const deps = new Map()
+  // 顶层函数和 const 箭头是主闸 wrapper 的两种约定形态。
+  // 只在同一个可编译的函数体内采集调用，不把下一个 check 的行为算给 helper。
+  const decl = /^(?:const\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:\([^()\r\n]*\)|[\w$]+)\s*=>[ \t]*|(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\([^()\r\n]*\)[ \t]*)(\{?)/gm
+  for (const m of src.matchAll(decl)) {
+    if (!isCode(m.index)) continue
+    const name = m[1] || m[2]
+    const start = m.index
+    const bodyStart = start + m[0].length
+    const lineEnd = src.indexOf('\n', bodyStart)
+    const endOfLine = lineEnd === -1 ? src.length : lineEnd
+    let end = endOfLine
+    if (m[3] === '{' && !compiles(src.slice(start, endOfLine), true)) {
+      const closing = /^\}\s*;?[ \t]*$/gm
+      closing.lastIndex = bodyStart
+      const match = closing.exec(src)
+      if (!match) continue
+      end = match.index + 1
+    }
+    if (!compiles(src.slice(start, end), true)) continue
+    deps.set(name, callsIn(src.slice(bodyStart, end)))
   }
-  return names
+  const live = new Set(imported)
+  let changed
+  do {
+    changed = false
+    for (const [name, calls] of deps) {
+      if (!live.has(name) && [...calls].some((n) => BUILTIN_BEHAVIOR.has(n) || live.has(n))) {
+        live.add(name)
+        changed = true
+      }
+    }
+  } while (changed)
+  return live
 }
+
 
 /**
  * 按行首 check(/slowCheck( 起点切块。终点取「第一个能让整块通过 vm.Script 编译的 ^}) 行」，
@@ -143,12 +170,12 @@ export function parseCalls(src) {
   return out
 }
 
-function compiles(block) {
+function compiles(block, declaration = false) {
   try {
     // vm.Script 是脚本上下文，源码里的 import.meta 只在模块上下文合法；
     // 换成普通标识符只为验证语法，不改变任何断言体结构。
     const text = block.trimEnd().replace(/;\s*$/, '').replace(/import\.meta/g, '__import_meta')
-    new vm.Script('(' + text + ')')
+    new vm.Script(declaration ? text : '(' + text + ')')
     return true
   } catch { return false }
 }
@@ -168,7 +195,12 @@ export function classify(body, behaviorNames) {
  */
 export function scanGate(src, baseline) {
   const calls = parseCalls(src)
-  const behaviorNames = new Set([...importedNames(src), ...preflightHelperNames(src, calls[0]?.line ? calls[0].line - 1 : 0)])
+  const { literals, excluded } = gateSourceLiterals(src)
+  const code = new Uint8Array(src.length).fill(1)
+  for (const [start, end] of excluded) code.fill(0, start, end)
+  for (const { start, text } of literals) code.fill(0, start, start + text.length)
+  const isCode = (i) => code[i] === 1
+  const behaviorNames = behaviorHelperNames(src, importedNames(src, isCode), isCode)
   const required = new Set((baseline && baseline.required) || [])
   const known = new Set((baseline && baseline.staticNames) || [])
   // 基线登记「当前必须是真行为」的带标记判据（历史豁免的遗留形态）。

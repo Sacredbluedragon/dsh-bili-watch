@@ -16,7 +16,7 @@ const { previewAll, removeAllOwned } = own
 const FIXED_SEC = 1704067200
 function tmpRoot(tag) {
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'c502-' + tag + '-'))
-  fs.writeFileSync(path.join(r, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(r, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   return r
 }
 function rewriteKeepMtime(p, content) { fs.writeFileSync(p, content); fs.utimesSync(p, FIXED_SEC, FIXED_SEC) }

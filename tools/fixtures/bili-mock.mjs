@@ -47,6 +47,10 @@ export async function startMockBili(opts = {}) {
       subtitleText: typeof opts.subtitleText === 'string' ? opts.subtitleText : '',
       subtitleOff: opts.subtitleOff === true,
       subtitleRawCues: Array.isArray(opts.subtitleRawCues) ? opts.subtitleRawCues : null,
+      // C07 通用成功夹具：仅在显式请求时启用，默认与旧响应逐字节一致
+      dashAudio: opts.dashAudio === true,
+      mediaMp4: typeof opts.mediaMp4 === 'string' ? opts.mediaMp4 : '',
+      mediaWav: typeof opts.mediaWav === 'string' ? opts.mediaWav : '',
     },
     // worker 默认继承 process.execArgv；verify 若用 --input-type 之类的参数起，会带蹦 worker
     execArgv: process.execArgv.filter((a) => !a.startsWith('--input-type')),

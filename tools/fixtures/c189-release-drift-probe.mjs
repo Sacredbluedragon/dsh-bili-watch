@@ -12,10 +12,10 @@
  * stdout 只输出一个 JSON；任何 fatal 都进顶层 fatal，让 verify 红而不是静默绿。
  */
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs'
-import { spawnSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { spawnPs51 } from './ps51-fixture-env.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -68,8 +68,8 @@ try {
     writeFileSync(ps1, '\uFEFF' + psText, 'utf8')
 
     const run = (tag) => {
-      const r = spawnSync('powershell.exe', [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1,
+      const r = spawnPs51([
+        '-ExecutionPolicy', 'Bypass', '-File', ps1,
         '-Dev', dev, '-RelDir', rel,
       ], { encoding: 'utf8', timeout: 120000 })
       const text = `${r.stdout || ''}${r.stderr || ''}`
@@ -96,7 +96,7 @@ try {
     const r3 = run('restored')
     capability.restoredGreen = r3.rc === 0 && /\[note\]/.test(r3.text)
   } finally {
-    try { rmSync(box, { recursive: true, force: true }) } catch {}
+    try { rmSync(box, { recursive: true, force: true }) } catch { fatal ||= 'C189 夹具临时目录未清理' }
   }
 } catch (e) {
   fatal = String(e && e.message || e)

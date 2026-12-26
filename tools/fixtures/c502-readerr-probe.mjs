@@ -26,7 +26,7 @@ const out = {}
 try {
   const own = await import(pathToFileURL(path.join(libClone, 'cache-own.mjs')).href)
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'c503-root-'))
-  fs.writeFileSync(path.join(r, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(r, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   fs.writeFileSync(path.join(r, 'top.mwxyz123.tool.txt'), '1111')           // 正常
   fs.writeFileSync(path.join(r, 'UNREADABLE.mwxyz789.tool.txt'), '1111')     // 注入读失败
   const en = own.enumerateForAll(r, { withContent: true })

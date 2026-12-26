@@ -14,7 +14,7 @@ DSH 插件 / CLI 工具：把 B 站视频解析成模型可消费的结构化内
 ## 为什么用它
 
 - **本地处理**：ASR 转写与 OCR 抽帧均在本机完成，不依赖云端服务，也不产生调用费用
-- **防字幕诱饵**：语速异常或字幕自称「实验/钓鱼」即判可疑；关键词命中率只在语速也异常时才作补充；可疑时加 `--verify` 抽 5 帧 OCR 比对画面（不加只提示一句）
+- **防字幕诱饵**：语速不在可调区间（默认 2–8.5 字/秒）或字幕自称「实验/钓鱼」即判可疑；关键词命中率低只在语速也异常时作补充；B 站 `text` 字幕可疑且 OCR 环境就绪时，加 `--verify` 抽 5 帧 OCR 比对画面（沿用 `peek` 帧缓存，不重下已有帧；不加只提示一句）
 - **缓存复用**：缓存目录与文件锁保证同一视频再次读取时直接返回已有结果
 - **为 AI 设计**：manifest 落盘 + 摘要输出，agent 直接消费不用再解析
 
@@ -32,7 +32,7 @@ DSH 插件 / CLI 工具：把 B 站视频解析成模型可消费的结构化内
 - 降级链：AI 字幕 → 本地 ASR → 抽帧 OCR → 读图，四级全 miss 时退出码为 1
 - 匿名可用：元数据、评论、弹幕、搜索、热榜无需登录
 - 可选依赖：ffmpeg（抽帧）、Python venv（ASR/OCR）、faster-whisper（转写模型）
-- Web 面板：依赖管理、扫码登录、缓存清理、18 项运行时参数可调
+- Web 面板：依赖管理、扫码登录、缓存清理、18 项运行时参数可调（配置文件项 `sheetTokenBudget` 不在面板显示）
 
 ## 安装
 
@@ -75,7 +75,7 @@ node tools/look.mjs view BV1EPnG6DEJC
 
 | 命令 | 说明 |
 |---|---|
-| `view <target>` | 元数据 + 简介 + 热评。不下载、不依赖 ffmpeg，匿名可用 |
+| `view <target>` | 元数据 + 简介 + 热评（热评仅 B 站分支）。不下载、不依赖 ffmpeg，匿名可用；通用 URL 需 yt-dlp，走通用源元数据（无 B 站热评） |
 | `peek <target>` | 元数据 + 热评 + 5 帧画面。先取 B 站官方截帧接口，不下视频；取不到才回落下载 360p 抽帧（约 1 MB/min）；OCR 环境就绪时顺带识别。仅 B 站 |
 | `sub <BV或链接> [--format srt\|json\|md\|txt] [--out <path>]` | AI 字幕。`--format` 输出 SRT / JSON（含时间戳）/ Markdown（含跳转链接）/ 纯文本 txt。需登录 |
 | `comments <bv> [N]` | 评论区，默认按热度排序 |
@@ -83,42 +83,132 @@ node tools/look.mjs view BV1EPnG6DEJC
 | `frames <target> [--step <sec>] [--ocr]` | 抽帧；`--ocr` 附带画面文字识别 |
 | `ocr <bv> [--step <sec>]` | 抽帧并 OCR |
 | `text <target> [--format json\|md]` | 四级降级链：字幕 → 转写 → 抽帧 OCR → 读图。全 miss 退出码 1 |
-| `sheet <bv> [--grid 3x3] [--cues]` | 均匀抽帧拼图，默认 9 帧；`--cues` 每格下方附该时段台词 |
+| `sheet <bv> [--grid 3x3] [--cues] [--dry-run --dur <秒>]` | 均匀抽帧拼图，默认 9 帧；`--cues` 每格下方附该时段台词。`--dry-run` 只出计划（时长、格子数、时间点、预计 token），不抽帧、不下载、不写图片或索引；CLI 仍会初始化缓存并记日志，短链/AV 输入可能先联网解析。离线用 `--dur <秒>` 提供时长才展开绝对时间点，不传则时长未知、不取元数据 |
 | `substrip <bv> [--step <sec>]` | 底部字幕竖拼 |
 | `danmaku <bv>` | 弹幕热区（按时间桶统计峰值） |
-| `local <path> [--ocr] [--frames]` | 本地视频文件走降级链（从转写层起）。仅 CLI |
+| `local <path> [--ocr] [--frames] [--fresh]` | 本地视频/音频：先尝试转写；`--frames` 只是额外抽帧（不是「只抽帧」开关），`--ocr` 触发抽帧并 OCR；没有只抽帧的命令或工具入口。CLI 用法：`bili-watch local "我的视频.mp4" --frames`（含空格路径加引号；`--frames` 额外抽帧，再加 `--ocr` 才识别画面文字）；斜杠 `/bili local <路径>` 支持通用参数（含 `--ocr` / `--fresh`），但不支持 `--frames`，按空白分词，含空格路径请用 CLI 或工具层。工具层没有 `--frames` 开关，可在 `bv` 放本地路径并用 `ocr=true` 触发抽帧 OCR。若同一路径替换了文件且字节数和修改时间都没变，可能复用旧转写或抽帧；`--fresh` 强制重做，例如 `bili-watch local "我的视频.mp4" --fresh` |
 | `search <关键词> [--days N] [--limit 10] [--order pubdate\|click]` | 视频搜索。`--days` 不传或传 0 表示不限时间；传了则只留最近 N 天发布的，并按播放量降序（最多抓 3 页，结果仍按 `--limit` 截断） |
 | `hot [--limit 10]` | 综合热门榜 |
+| `doctor [--format json]` | 仅 CLI 的七项环境检查：ffmpeg / ffprobe / ASR / B 站凭证 / 缓存 / deps / 模型。每项给一条可复制的修复命令；不联网、不改文件、不写缓存 |
 | `login [--check] [--poll] [--key <key>]` | 扫码登录。`--check` 校验凭证有效性；`--key` 需配合 `--poll` |
-| `clean` | 清理缓存目录。使用 `--dry-run` 时仅列出待删除的条目、文件数与字节数，不删除任何文件；使用 `--all` 时清理到仅保留缓存目录标记，删除方式取 `cache-config.json` 的 `deleteMode`（默认 `permanent` 直删），可用 `--permanent` / `--recycle` / `--smart` 只覆盖这一次；`--smart` 把重要文件（frames-dl 原视频、audio-dl 音轨、`*.txt` 文本）送回收站、其余永久删除；任务进行中（锁文件存活）时拒绝并返回非零退出码。`clean` 不接受 `--keep-source`（它是通用 URL 下载产物的保留开关），加上会拒绝执行并返回非零退出码，不会当作没给、照常删除 |
+| `clean` | 清理缓存目录。`--dry-run` 只列出待删除的条目、文件数与字节数，一个文件都不删。`--all` 整根清空当前专用缓存目录，**包括你放进去的文件**，保留目录本身、根标记和受保护的日志。删除方式取 `cache-config.json` 的 `deleteMode`（默认 `permanent` 直删），可用 `--permanent` 或 `--recycle` 覆盖本次，`--smart` 是移入回收站的兼容别名。遇到活动锁时拒绝清理并返回非零。`clean` 不接受 `--keep-source`：加上会拒绝执行并返回非零，不会静默忽略后照删。`--scope` 可点选通用 URL 单元、BV 单元、分 P 或帧批次，与 `--all` 互斥。不带 `--scope` 的 `clean` 不清 `_tasks` 下的单元。 |
+
+面板打开「按 BV / 分 P / 帧批次清理」后，可以选择两种范围。
+
+- **清空此视频全部缓存**。核对标题、BV、实际目录和容量后确认。所选目录里的源视频、帧、字幕、拼图、转写、工具回答、元数据和自行放入的文件都会清除。勾选「保留共享源视频」可省去下次抽帧时重新下载的时间。导出到缓存外的文件留在原处。
+- **按勾选范围清理**。和 `clean --scope` 一样，默认清理有归属依据的产物。自放文件可逐项勾选。只清一批帧时默认保留共享源，选全依赖批次后可另行勾选共享源。父子范围重叠的文件只计一次。
+- **搜索、热门与本地缓存**。面板里可单独清理搜索结果、热门结果、旧工具回答、本地转写和本地帧批次。本地原片保留。通用 URL 的转写、工具回答和帧批次在「按单元/批次清理」里选择。
+
+- `--scope BV号` 清理该视频单元的已证产物。`--scope BV号/frames/p2` 清理第 2 P，保留其他 P 与共享 `source.mp4`。`--scope BV号/frames/p2/2s` 只清理指定帧批次。同一 BV 有多个物理目录时，用 `--scope "./实际目录名/frames/p2"` 明确选定。
+- BV 范围可重复使用 `--scope-extra "缓存根相对文件路径"` 逐项纳入。下一次运行会重新预览并核对；可以在 `--dry-run` 时一并给出要额外纳入的路径。
+- 保留清单按原因分四组，**只有第四组能拿去做 `--scope-extra`**：
+
+  | 组 | 是什么 | 能不能 `--scope-extra` | 到底怎么清 |
+  |---|---|---|---|
+  | 共享源视频 | `frames/pN/source.mp4`，留着省下次重下 | 不能 | **`clean --scope` 任何层级都删不掉它**（CLI 没有点选源的通道）。三条路：面板「清空此视频全部缓存」并取消勾选「保留共享源视频」；面板按勾选范围清理时，把依赖它的帧批次一起选上，再单独勾「共享源」那一行；或不带 `--scope` 的普通 `clean`（连整个单元一起清） |
+  | 分 P 身份凭据 | `frames/pN/meta.json`，认这份源是谁下的 | 不能 | `clean --scope` 不动它；普通 `clean` 会连它一起清；面板整视频保留源时连它一起留 |
+  | 单元账本 | `BVxxx/meta.json`，记录下过哪些产物 | 不能 | `clean --scope` 不动它；普通 `clean` 与面板整视频会连它一起清 |
+  | 自行放入或未证文件 | 你自己放进去的 | 能。就是这一组的路径 | `--scope-extra` 点名，或面板逐项勾选 |
+
+  把前两组的路径填进 `--scope-extra` 会被拒绝并提示「额外文件不在本次所选范围的可选清单」，这是设计，不是故障。
+  「先清掉依赖它的帧批次再按 `--scope` 清源」是**错的**：实测清完批次、清完分 P、清完单元，源仍在原地。共享源只有三条处置路径：面板整视频（不勾保留）、面板按勾选范围清理（依赖批次 + 单独勾源）、普通 `clean`。前两条走面板，`--scope` 永远不删源。
+- `--scope gen-xxx` 清理指定通用 URL 单元内的已证产物，`--scope gen-xxx/frames/2s` 只清理该帧批次，保留转写、下载源和其他批次。额外纳入使用面板逐项勾选。
 | `help` | 打印完整用法（所有命令、全部参数） |
 
 `<target>` 接受 BV 号、`b23.tv` 短链、av 号或 URL。
+
+### 把抽帧结果另存到项目目录
+
+抽帧的产物默认在缓存里，`clean` 会清掉。要把这次看过的某几张长期留在项目里，用独立的 `bili-save-frames` 命令（全局安装后直接可敲；不装全局则用 `node tools/save-frames.mjs`）：
+
+```sh
+# 1) 抽帧，把结构化结果存到文件（JSON 里记了这次列出的每张图及其内容指纹）
+bili-watch frames <BV> --p 2 --step 2 --format json > frames-result.json
+
+# 2) 挑第 1、3 张保存到缓存外的项目目录（序号 0 起，或写文件名）
+bili-save-frames --result frames-result.json --pick 0,2 --to ./素材
+```
+
+只复制、不重新下载也不重新抽帧；同名文件另起名字（`a-2.jpg`）保留原件。目标落在缓存目录里会被拒绝并提示另选。若结果里有内容指纹，保存时会逐项核对：看过之后原位被替换的图会提示重新选择，不会把后来内容冒充你看过的那张；旧结果没有指纹时会照存，但明确提示无法确认是否还是原来那张。`--pick` 用逗号分隔，**纯数字写法一律按 0 起序号处理**（如 `0,2`）；其它写法按本次结果 `files` 里的文件名（basename，含扩展名）匹配，文件名全由数字组成（无扩展名等）时无法按名字选中，请改用其序号（不接受带目录的路径写法）。`--pick` 只能选本次结果里的项，缺省、空列表或越界/不在本次结果会提示用法。
 
 ### 通用参数
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `--format` | enum | — | 输出格式。`text` / `sub` / `comments` / `danmaku` / `local` 落盘时必须配合此参数，单独指定 `--out` 返回退出码 1 |
-| `--out <path>` | string | — | 落盘路径，相对当前工作目录（cwd），目录不存在时自动创建。`text` / `sub` / `comments` / `danmaku` / `local` 写文件；`frames` 用它指定输出目录。`sheet` / `ocr` / `substrip` 的产物也可指定路径；不传时读 `deps-config.json` 的 `defaultOut`（或环境变量 `BILI_WATCH_OUT`），未配则沿用缓存目录 |
+| `--format` | enum | — | 输出格式，大小写不敏感（`--format JSON` 等同 `json`）。不传时通常为 `text`。各命令成功格式、固定文本路由与失败回执能力见下方「输出参数规则」派生块；固定文本路由不消费它决定成功输出：显式传失败回执格式时只提示「成功输出仍为文本，仅统一失败出口返回相应回执」，其它值按忽略告警。失败回执只在显式给出且走统一失败出口时产生，并非每个非零退出都有回执。 |
+| `--out <path>` | string | — | 落盘路径，相对当前工作目录（cwd）。各命令是否支持、产物类型与配对要求见下方「输出参数规则」派生块。不支持的命令只告警忽略、永不写文件（仍做系统目录 / 磁盘根 / 缓存根等既有安全检查）。单文件 `--out` 会提前拒绝已存在目录和尾分隔符（rc=2）；图片类命令的后缀白名单、`frames` 仅 B 站且只接受目录（已存在普通文件会在下载前拒绝）、通用 URL 的 `frames --out` 直接拒绝等规则由派生块列出。已有显式文件可能被成功产物或允许的失败回执覆盖；失败回执写文件时先在目标同目录完整写好临时文件再原子替换，写失败保留旧文件并把回执回退到 stdout、保持原退出码（此承诺只适用于失败回执，成功产物不承诺原子替换）。不传时读 `deps-config.json` 的 `defaultOut`（或环境变量 `BILI_WATCH_OUT`），未配则沿用缓存目录。 |
 | `--ffmpeg <path>` | string | — | ffmpeg 可执行文件路径 |
-| `--cred <path>` | string | — | 凭证 JSON 路径，格式 `{sessdata, bili_jct, buvid3, buvid4}` |
-| `--asr-max <ms>` | number | 1800000 | 转写时长闸门（毫秒）。视频长于此值时仅输出画面描述 |
-| `--head <n>` | number | 0（按自动规则） | 只给前 n 字。不传或传 0 时按「正文超过 800 字只给开头 400 字 + 落盘路径」处理；要全文用 `--full` |
-| `--full` | flag | — | 输出全文（不截断） |
-| `--verify` | flag | — | 字幕可疑时抽 5 帧 OCR 交叉校验。字幕正常时不触发 |
-| `--fresh` | flag | — | 忽略缓存强制重跑。只在 `peek` / `frames` / `sheet` / `substrip` 四条命令生效 |
+| `--cred <path>` | string | — | 凭证 JSON 路径，格式 `{sessdata, bili_jct, buvid3, buvid4}`。只有 `sub` / `sheet` / `text` 使用；`view` 保留兼容解析但不消费，不会因此使用登录态；其它命令不接受（斜杠/工具拒绝，CLI 仅告警忽略） |
+| `--asr-max <ms>` | number | 1800000 | 转写时长闸门（毫秒），仅 B 站 `text` / `asr` 的本地转写生效；通用 URL `text` / `asr` 与 `local` 不应用。视频长于此值时仅输出画面描述 |
+| `--head <n>` | number | 0（按自动规则） | 只给前 n 字/句。CLI 仅 B 站 `text` / `sub` / `asr` 的普通文本输出生效：默认按 CLI 文本层规则，正文超过 `textLimit`（默认 6000 字）时给开头 `textBrief`（默认 2000 字）摘要 + 落盘路径；传 `--head n` 则给前 n 字并给全文路径；`--format json/srt/md/txt` 等数据输出不截断、不应用 `--head`；通用 URL 的 `text` / `asr` 分支当前也不应用（可能给截断后的文本，且没有全文路径）。宿主回复层（斜杠与工具）对所有可调用命令按 `opts.head` / `args.head` 截断回给模型的文本；仅 CLI 自己接受该命令 `--head` 时才转发给 CLI，其余命令只由宿主截断（`comments` 同此，CLI comments 不认 `--head`，已按整体预算裁剪，`--full` 才放宽到 20000 并展开楼中楼） |
+| `--full` | flag | — | 取全文。CLI 仅 B 站 `text` / `sub` / `asr` 的普通文本输出生效；数据类 `--format` 输出本身不截断，通用 URL 的 `text` / `asr` 分支当前不应用。宿主回复层（斜杠与工具）对所有可调用命令放宽回传上限（20000 字），同样只把 `--full` 转发给 CLI 自己接受的命令。`comments` 的 `--full` 展开每根楼中楼并把整体预算放宽到 20000（工具层同时放宽回传上限）。工具层 `--full` 把总上限提高到 20000 字；超长 JSON 改为整体落盘并返回路径，不返回半截 JSON |
+| `--verify` | flag | — | 仅 `text` 的 B 站字幕分支：字幕可疑且 OCR 环境就绪时，额外抽 5 帧 OCR 比对画面文字（5 帧沿用 `peek` 的帧缓存，先试 B 站 videoshot 官方截帧，失败回落下载抽帧；每次重新 OCR）；正常字幕不触碰画面，不加只提示一句。判据：语速不在可调阈值（默认 2–8.5 字/秒）；关键词低命中只在语速异常时作补充；字幕自称「实验/钓鱼」 |
+| `--fresh` | flag | — | 跳过已有缓存强制重做。B 站 `frames` / `sheet` / `substrip` 重下源视频并重抽帧；`peek` 跳过已有 5 帧缓存，先重试 B 站 videoshot 官方截帧（成功时不下视频），失败才回落重下视频并抽帧；`local` 跳过本地转写与抽帧缓存重做。通用 URL 的 `frames` 分支当前不读取此参数（可能复用已有抽帧）；`text` / `sub` / `asr` 等不接受 `--fresh` |
+| `--dry-run` | flag | — | 仅 `sheet` / `clean`：`sheet --dry-run` 只出计划，不抽帧、不下载、不写图片或索引（CLI 仍会初始化缓存、记日志，短链 / AV 输入可能先联网解析）；`clean --dry-run` 只列出待删除条目，一个文件都不删 |
+| `--dur <秒>` | number | — | 仅 `sheet --dry-run`：提供离线计划所需视频时长，用于列出绝对时间点；不传则计划标明时长未知（不取元数据；短链 / AV 输入仍可能先联网解析） |
 | `--mark-seen` | flag | — | 标记为已读 |
-| `--p <n>` | number | 1 | 多 P 视频取第几个分 P |
+| `--p <n>` | number | 1 | 多 P 视频取第几个分 P；分派前全局读取，未使用该参数的命令忽略 |
+| `--step <sec>` | number | 0（自动） | 抽帧步长（秒）；分派前全局读取，未使用该参数的命令忽略 |
 | `--scene` | flag | — | 仅 `frames`：按画面变化点抽帧（吸附到变化最多的时刻），比等间隔更准也更省 |
 | `--fast` | flag | — | 仅 `text`：跳过本地转写，字幕拿不到就直接抽帧 OCR |
 | `--no-time` | flag | — | text/sub 默认输出带 `[mm:ss]` 逐句时间码，加这个退回纯文本（不带时间戳） |
 | `--quiet` | flag | — | 把过程说明（进度、`[track]` 行）改走 stderr，stdout 只留正文，方便管道和 jq。面板与工具层调用时自动启用，手动执行通常无需使用 |
 | `--force-unknown` | flag | — | 仅 `clean`：缓存目录中有条目无法读取时默认拒绝清理并报错，确认要清才加它。对「真有抽帧/转写任务在跑」的活锁无效，那种一律拒绝 |
-| `--at <时刻>` | string | — | `frames` 精看某一刻，支持三种写法：`750`（秒）、`12:30`（分:秒）、`12:30-13:10`（区间） |
+| `--at <时刻>` | string | — | `frames` / `sheet` 精看指定时刻，支持三种写法：`750`（秒）、`12:30`（分:秒）、`12:30-13:10`（区间，也支持 `750-760` 秒区间）。**小数秒按四舍五入取整到秒**，不是截断：`750.4` 抽第 750 秒，`750.5` 抽第 751 秒。多个时刻取整后撞在一起只抽一次（排序后去重）。区间先按未取整的起点、以 `--step` 递增（缺省 5 秒），每个点再各自取整；区间需要已知时长。取整后落在片尾或更晚（如时长 1800 秒时写 `1799.6`）按越界处理：部分越界只取范围内的时刻并提示，全部越界报错。`--at` 的点数同样受 `maxFrames` 上限约束（默认 500，面板可调 100–1000），超过时中止；区间可改大 `--step`，多个单独时刻请减少时刻 |
 | `--cues` | flag | — | 仅 `sheet`：每格索引行下方附该时段的字幕台词（每格最多 2 行、每行 48 字符，超出以 `…` 截断）。折行按字符数算，不是显示宽度，中文一行看着会比英文宽。台词按「本格时间点 → 下一格时间点」切分，与索引行的 `[start, start+step)` 不是同一口径。视频没有字幕轨时整段不加，不会留空行 |
 
 完整参数列表见 `bili-watch help`。
+
+### 入口契约（CLI / 斜杠 / bili_watch 工具）
+
+三个入口共用 `lib/params.mjs` 的参数表与值域校验（工具 schema 字段分类在 `lib/tool-args.mjs`）；拒绝方式按入口分层：
+
+- **CLI**：未知参数、以及本命令不接受的已知参数仍只告警并忽略，退出码不因此改变。缺值（如 `--head` 尾随或 `--head --full`）与非法值（空串、非数字、非整数、数值越界）在分派前拒绝，错误走 stderr；`--format` / `--out` / `--order` 允许显式空值（按未提供或默认处理）。`--step 0`、`--days 0` 是合法显式值，会被保留而不是当成未传。
+- **斜杠 `/bili`**：未知参数、缺值、非法值，以及本命令不接受的已知参数，都在拉起子进程前直接拒绝（`kind: error`），不再告警后照常执行。`view --cred` 保留兼容（解析但不消费）；`--head` / `--full` 是宿主回复层参数：对所有可调用命令（含 `login`、`comments`、`search`、`hot`、`view`、`frames` 等）都接受，仅当 CLI 自己接受该命令的 flag 时才转发，其余由 `trimForModel` 消费；`/bili clean` 仍只支持无参数的全局普通清理。
+- **`bili_watch` 工具**：未知键、字段类型错误、数值域错误、命令不接受字段、缺失或互斥的目标（`keyword` / `bv`）、以及工具不支持的命令（`clean` / `login` / `help` / `doctor` 等）都直接返回 `ok: false`，不拉起子进程。命令白名单与字段清单见工具 schema 与 `lib/tool-args.mjs`；`days=0`、`step=0` 等显式零值同样原样下发。宿主回复层 `head` / `full` 对所有工具命令可用（`hot` 也走 `trimForModel`）；仅 CLI 接受的命令才转发给 CLI，其余命令只在宿主截断。
+
+当前保留并登记在 `lib/params.mjs` `GAPS` 的三条差异（撤销条件写在各条 `removeWhen`，`tools/verify-params.mjs` 契约-10 两端咬）：
+
+- `--asr-max`：消费点在 `tuning()` 内而非分派链；仅 B 站 `text` / `asr` 的本地转写闸门生效，通用 URL 与 `local` 不应用。其它命令仍接受该参数但不生效（CLI 告警忽略）。
+- `--keep-source`：消费点在分派链之前的 `runGeneric()`，靠 `RUNTIME_GLOBAL_PARAMS` 豁免；不在命令 `accepts` 里，工具 schema 与斜杠入口也不暴露。
+- `--step` / `--p`：在分派链之前作为全局常量统一读取，因此未用到的命令也“接受”它们但不生效；`--cred` 已从全局迁出（只有 `sub` / `sheet` / `text` 消费，`view` 仅兼容解析）。
+
+### 输出参数规则（成功格式 / out / 失败去向）
+
+下表来自 `lib/output-contract.mjs`，列出各命令在不同输入来源下的成功格式、默认值、`--out` 形态及失败时是否返回回执或写文件。`--format` 大小写不敏感，`--format=JSON` 与 `--format JSON` 等效。
+
+补充口径：
+
+- **失败回执不是每个非零退出的保证**。统一失败出口覆盖源解析错误、缺目标提示、单文件/目录形态拒绝、黑名单/导出边界、`comments` 条数错、`local` 文件不存在、入口异常等；命令自己设置退出码或提前返回的失败（例如缺 yt-dlp / 缺依赖 / 转写环境不可用）不保证产生回执。
+- **固定文本路由**：显式传失败回执格式时提示「成功输出仍为文本，仅统一失败出口返回相应回执」，成功输出不因格式改变；其它值按忽略告警。真正忽略的 `--out` 也准确告警，不写任何文件。
+- **退出码**：原有 `sub` / `comments` / `danmaku` / `text` / `local` 家族的非法格式、缺配对保持 rc=1（错误统一走 stderr）；`doctor` / B 站 `frames` / `sheet` / `substrip` / `ocr` 的非法成功格式改为执行前 rc=2；通用 `text` / `asr` 的纯文本带 `--out`、通用 `asr` 非法格式、单文件目录/尾分隔符形态、`frames` 已存在普通文件等新增拒绝为 rc=2；`substrip --dry-run` 仍为 rc=2 纯文本；黑名单与导出边界保持 rc=1。缺参、`--help` 优先级沿用原有规则；具体值域与档位见下方派生块与 HELP。
+- **写入安全**：未校验、已拒绝、形态错误、不支持 `--out` 的路由永不创建或覆盖文件。允许写文件的失败回执先写目标同目录临时文件，完整写好后再原子替换；写失败保留旧文件、清理临时件、脱敏提示并回退到 stdout，保持调用方退出码。成功产物直接写入，不承诺原子替换；成功产物写入前会清掉失败回执目标，写成功产物失败后不会向同一目标补写错误回执。
+- **通用 URL 路由**：`view` 成功时固定输出文本。`text` / `asr` 的成功数据可写到 stdout 或 `--out`（支持格式见下表）；`asr` 失败不写文件。`frames` 不接受 `--out`，成功时输出文本。
+
+<!-- OUTPUT-RULES:BEGIN（由 lib/output-contract.mjs 派生；更新输出规则时同步此表） -->
+- `login`（B 站）：成功 固定文本；out 忽略；失败回执 ；失败写权 否
+- `help`（B 站）：成功 固定文本；out 忽略；失败回执 ；失败写权 否
+- `search`（B 站）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `hot`（B 站）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `peek`（B 站）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `view`（B 站）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `view`（通用 URL）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `sub`（B 站）：成功 text|srt|json|md|txt（默认 text）；out 数据文件（需配 srt|json|md|txt）；失败回执 json|md；失败写权 是（json|md）
+- `comments`（B 站）：成功 text|json（默认 text）；out 数据文件（需配 json）；失败回执 json|md；失败写权 是（json）
+- `danmaku`（B 站）：成功 text|json（默认 text）；out 数据文件（需配 json）；失败回执 json|md；失败写权 是（json）
+- `asr`（B 站）：成功 固定文本；out 忽略；失败回执 json|md；失败写权 否
+- `asr`（通用 URL）：成功 text|json|md（默认 text）；out 数据文件（需配 json|md）；失败回执 json|md；失败写权 否
+- `frames`（B 站）：成功 text|json（默认 text）；out 目录；失败回执 json|md；失败写权 否
+- `frames`（通用 URL）：成功 固定文本；out 拒绝；失败回执 json|md；失败写权 否
+- `sheet`（B 站）：成功 text|json（默认 text）；out 图片文件（后缀 .jpg/.jpeg/.png/.webp/.bmp）；失败回执 json|md；失败写权 否
+- `substrip`（B 站）：成功 text|json（默认 text）；out 图片文件（后缀 .jpg/.jpeg/.png/.webp/.bmp）；失败回执 json|md；失败写权 否
+- `ocr`（B 站）：成功 text|json（默认 text）；out 数据文件（任意成功格式）；失败回执 json|md；失败写权 是（json）
+- `text`（B 站）：成功 text|json|md（默认 text）；out 数据文件（需配 json|md）；失败回执 json|md；失败写权 是（json|md）
+- `text`（通用 URL）：成功 text|json|md（默认 text）；out 数据文件（需配 json|md）；失败回执 json|md；失败写权 否
+- `local`（本地）：成功 text|json（默认 text）；out 数据文件（需配 json）；失败回执 json|md；失败写权 否
+- `clean`（B 站）：成功 固定文本；out 忽略；失败回执 ；失败写权 否
+- `doctor`（B 站）：成功 text|json（默认 text）；out 忽略；失败回执 json|md；失败写权 否
+<!-- OUTPUT-RULES:END -->
 
 ### 画面索引
 
@@ -134,7 +224,16 @@ r1c1 00:00-00:05 @00:02    r1c2 00:05-00:10 @00:07
 
 ### 长文本保护
 
-正文超过 800 字时，终端仅返回前 400 字摘要 + 落盘路径，全文写入缓存目录。工具层（`bili_watch`）阈值为 2000 字（摘要 800 字）。
+**两层预算分开看**：CLI 的文本层与宿主回复层各有上限，`--head` / `--full` 在两层的作用不同，数据格式输出本身通常不截断。
+
+**CLI 文本层**：默认正文上限 `textLimit` 为 6000 字，按输入与输出格式分三类：
+- 普通文本输出（`--format text` 或缺省）的 B 站 `text` / `sub` / `asr`：正文超过上限时给开头 `textBrief`（默认 2000 字）摘要 + 全文落盘路径；`--head n` 优先给前 n 字并给全文路径；`--full` 直接打全文。
+- 数据输出（`--format json` / `srt` / `md` / `txt` 等）：本身不截断，`--head` / `--full` 不应用；通用 URL 的 `text` / `asr` 分支当前同样不应用 `--head` / `--full`。
+- `comments --head` 仅宿主回复层（斜杠与工具）生效，CLI comments 不生效（不认 `--head`，按评论总预算裁剪每条，默认 6000 字；`--full` 展开每根楼中楼并把预算放宽到 20000），没有全局总长度硬截断。
+
+**宿主回复层（斜杠与 `bili_watch` 工具）**：默认总上限 `toolTextCap` 为 6000 字，默认头部 `toolHead` 为 2000 字；总量包含正文、来源标记与尾行（尾行含全文路径），超限时先截头部，尾部路径仍保留，可用 read 按路径读回。`--full` 时上限为 20000 字；宿主回复层对所有可调用命令接受 `--head` / `--full`，按传入值截断或放宽回给模型的文本（仅 CLI 自己接受的命令才转发给 CLI，其余命令只在宿主生效）。`comments --head` 同样仅宿主回复层生效，CLI comments 不生效；`--full` 会展开楼中楼并放宽回传上限。超长 JSON 不再截成半截：宿主层整体落盘并直接给出文件路径；落盘失败时原样返回；错误/用法输出明确不落盘（`noPersist`）时超长只给截断片段并标明未落盘，不能按完整 JSON 解析。
+
+以上 6000/2000 等均为各层配置默认阈值，不是首轮保证给到的正文字数：实际可见量还会受宿主渲染、来源标记和包装影响；两层同值时上限附近第二层先截断属正常。
 
 ### 陌生人内容护栏
 
@@ -151,13 +250,13 @@ r1c1 00:00-00:05 @00:02    r1c2 00:05-00:10 @00:07
 
 装进 DSH 后，在插件页点 `dsh-bili-watch` 卡片进详情页，里面有一块面板（不用先进设置），日常操作不用去对话里敲命令：
 
-- **依赖状态**：ffmpeg、yt-dlp、ASR 环境、OCR 环境、转写模型、B 站登录凭证逐项列出是否就绪、实际路径、占用体积。缺的点行末按钮装（走内置 `fetch-deps`，体积是估算值，实际以跑完为准）。**下载期间要保持 DSH 开着**——宿主退出会连下载进程一起结束，重进面板再点一次即可，已经下完的项会自动跳过。
+- **依赖状态**：ffmpeg、yt-dlp、ASR 环境、OCR 环境、转写模型、B 站登录凭证逐项列出是否就绪、实际路径、占用体积；ffmpeg 行写明实际用的是哪一份（显式参数 / 环境变量 / 配置文件 / 插件受管目录 / 系统 PATH），手点刷新会越缓存重探（`/status?fresh=1`），探测超时标「超时未证实」不当成缺失。缺的点行末按钮装（走内置 `fetch-deps`，体积是估算值，实际以跑完为准）。**下载期间要保持 DSH 开着**——宿主退出会连下载进程一起结束，重进面板再点一次即可，已经下完的项会自动跳过。每一行还并列显示**最近一次安装结果**（已安装 / 已存在且复检通过而跳过 / 安装失败 / 需自行安装（macOS 指引）；带时间）：当前用的是系统 PATH 或环境变量那份时，托管安装失败会同时保留「当前可用」与「安装失败」两行，不会被当前状态盖住；ffmpeg 行在 Windows 上 `ffprobe` 可选件未就绪时另起一行提示（不影响 ffmpeg，缺时长信息），Linux 上 `ffprobe` 不可用则照实标不可用。安装器的一键装全部（`all`）部分失败时，顶部总览保留，失败现场只挂在真正失败的那一行。面板状态请求有先后序号：先发的慢响应后到不会盖掉较新的状态；外部改动 `deps-config.json` 或环境变量后，服务端在下次 `/status` 比对指纹时自动失效缓存重探（面板不用重启），也可手点刷新。
 - **扫码登录**：未登录显示「去扫码登录」，已登录是「重新扫码」。二维码在面板里出，手机 B 站扫完自动刷新。凭证存在本机 `$DSH_HOME/bili-watch/credential.json`。
-- **哪些能删**：yt-dlp、转写模型、登录凭证可以直接删；ffmpeg / ASR 环境 / OCR 环境不给删除按钮——环境删了要重跑 `fetch-deps` 装回来，代价比省下的空间大，面板只在旁边标出实际位置。
+- **哪些能删**：yt-dlp、转写模型、登录凭证可以直接删；ffmpeg / ASR 环境 / OCR 环境不给删除按钮——环境删了要重跑 `fetch-deps` 装回来，代价比省下的空间大，面板只在旁边标出实际位置。模型只删受管安装目录里的 `hub/models--Systran--faster-whisper-small` 仓库，混放文件、其它候选位置和其它旧快照都保留（回执会写明保留项和另一处真实副本；另一处只有空目录/空壳不算副本）；受管仓库即使不完整（空仓库、缺 `refs/main` 或体积不足）也可以从这里清理，回执会写明原本不完整；yt-dlp 与凭证只删对应的文件或链接本身，不递归删目录。删除会复核实际产物；部分成功后未删掉的项会列在残留里。
 - **批量操作**：标题行的「批量下载 / 批量清理」打开勾选清单，删除前会再确认一次。
 - **排查提示词**：面板里点一下按钮，即可把一段现成的排查指令复制到剪贴板，粘贴到本机 agent 中使用——它会按其中的步骤只读排查（不修改配置、不删除文件），最后整理成一份现象 / 环境 / 日志 / 已排查项 / 怀疑点的报告。指令按症状分为「依赖装不上」「转写/OCR 失败」「面板打不开」几段，各对应一种情况，不会混用。
-- **抽帧缓存**：显示占用 / 本次可删 / 认不出归属三笔数，「立即清理」按归属判据清理（哪些目录会清、哪些暂不清见下方「缓存路径」）；不点则按规则自动清理（保留天数、总量上限），超过从最旧的删起。规则存 `deps/cache-config.json`，启动时与打开面板时各查一次。同一节里还能直接选删除方式（直删 / 回收站 / 智能），「智能」把重要文件（frames-dl 原视频、audio-dl 音轨、`*.txt` 文本）送回收站、其余永久删除，选中后写入该文件的 `deleteMode`；命令行的 `--permanent` / `--recycle` / `--smart` 配合 `clean --all` 只对当次生效，不改这个设置。
-- **缓存位置**：默认 `$DSH_HOME/bili-watch/cache`（`$DSH_HOME` 是 DSH 家目录，Windows 下通常是用户目录里的 `.dsh`）。登录凭证与它同级，清理缓存时请勿连同上一层一起删除。换位置用环境变量 `BILI_WATCH_CACHE`，或 `deps/deps-config.json` 里的 `"cache"`；指向还不是缓存根的目录时，插件会在其中创建 `bili-watch-cache/` 子目录，不会直接把该目录当作缓存根。`clean` 与面板发现旧位置还有内容、又缺本工具标记时会给出提示——插件不会改动那些文件，需要清理时请手动处理。产物的默认落点在面板「抽帧缓存」一节的「默认输出目录」里改，写入 `deps/deps-config.json` 的 `defaultOut`；命令行的 `--out` 与它是同一份设置，只对当次生效。
+- **缓存管理**。查看当前占用，设置自动清理的保留天数和容量上限。想腾出空间，点「手动清理」查看清理范围。只想清一个大视频，点「按视频清理」，占用最多的排在前面。确认前请核对[各清理入口删什么](#各清理入口删什么)。
+- **缓存位置与导出**。展开「更多清理方式与缓存详情」可查看缓存位置、选择删除方式、设置「默认输出目录」。建议将成果保存到缓存外。更换缓存位置的步骤见[缓存路径](#缓存路径)。命令行 `--out` 只指定本次输出位置。
 - **运行时参数**：转写闸门、抽帧张数上限这类常改的放常规组，其余收在「高级设置」里（默认收起），每项都标了范围和「调大/调小会怎样」。
 - **最近一次调用**：显示命令、时间、成败，用来判断上一次是不是卡住了。
 
@@ -170,18 +269,19 @@ r1c1 00:00-00:05 @00:02    r1c2 00:05-00:10 @00:07
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `BILI_WATCH_DEPS` | `$DSH_HOME/bili-watch/deps` | 依赖根目录（ASR/OCR 环境、模型、ffmpeg 都在这下面）。CLI、面板、一键脚本三处同源 |
-| `BILI_WATCH_PROJ` | 同 `BILI_WATCH_DEPS` | ASR/OCR 环境目录。不设时跟着 `BILI_WATCH_DEPS` 走 |
-| `BILI_WATCH_FFMPEG` | — | ffmpeg 可执行文件路径 |
+| `BILI_WATCH_PROJ` | 同 `BILI_WATCH_DEPS` | 运行回退根目录：DEPS 下找不到的 ASR/OCR 环境、`_bili-asr.py` 或模型从这里找（DEPS 优先，存在取第一个；两份都没有时取默认路径）。安装器只写 DEPS，运行时、面板、doctor 按同一规则取用；`deps-config.json` 的 `proj` 是同一规则（环境变量优先）。不设时跟着 `BILI_WATCH_DEPS` 走 |
+| `BILI_WATCH_FFMPEG` | — | ffmpeg 可执行文件路径。非空时 `deps/deps-config.json` 里的 ffmpeg 不再进候选（受管目录与 PATH 仍在，按序回落） |
+| `BILI_WATCH_FFPROBE` | — | ffprobe 可执行文件路径。非空时只试这一份，不回落；为空才按 ffmpeg 同目录 → 受管目录 → PATH 找 |
 | `BILI_WATCH_YTDLP` | — | yt-dlp 可执行文件路径。**仅 CLI 生效**（面板只做 B 站，不需要 yt-dlp） |
 | `BILI_WATCH_SEEN` | `<BILI_WATCH_DEPS>/seen.md` | 已读标记文件路径 |
-| `BILI_WATCH_CACHE` | `$DSH_HOME/bili-watch/cache` | 抽帧缓存根目录。优先级：环境变量 > `deps/deps-config.json` > 默认值 |
+| `BILI_WATCH_CACHE` | `$DSH_HOME/bili-watch/bili_watch_71675f71` | 抽帧缓存根目录。优先级：环境变量 > `deps/deps-config.json` > 默认值；自定义值末段不是专用名时在其中拼 `bili_watch_71675f71/` 子目录 |
 | `BILI_WATCH_MIRROR` | — | 设为 `cn` 时 `fetch-deps` 走国内镜像 |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 转写模型下载端点 |
-| `BILI_ASR_MODEL` | `small` | faster-whisper 模型名 |
+| `BILI_ASR_MODEL` | `small` | `_bili-asr.py` 脚本自己的默认模型名（只在直接运行脚本且不带 `--model` 时生效）。插件各入口（`asr`/`text` 等）固定给脚本传 `--model small`，改这个变量不会切换模型 |
 
-### 运行时参数（面板可调）
+### 运行时参数（面板 18 项可调；sheetTokenBudget 仅配置文件）
 
-以下参数通过 Web 面板或 `deps/deps-config.json` 调整，保存后立即生效：
+以下前 18 项通过 Web 面板或 `deps/deps-config.json` 调整，保存后立即生效；表末 `sheetTokenBudget` 只读 `deps/deps-config.json`，面板不显示，也没有 CLI flag：
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -198,28 +298,46 @@ r1c1 00:00-00:05 @00:02    r1c2 00:05-00:10 @00:07
 | `subRateMax10` | number (×10 chars/s) | 85 | 字幕语速上限（8.5 字/秒） |
 | `textBrief` | number (chars) | 2000 | 超长文本摘要长度 |
 | `asrMaxSec` | number (sec) | 1800 | 转写时长闸门 |
-| `maxFrames` | number | 500 | 抽帧张数上限 |
+| `maxFrames` | number | 500 | 抽帧张数上限；`--at` 指定时刻时按点数计，超过同样中止 |
 | `asrTimeoutSec` | number (sec) | 900 | ASR 进程超时 |
 | `ffmpegTimeoutSec` | number (sec) | 300 | ffmpeg 进程超时 |
 | `cmdTimeoutSec` | number (sec) | 180 | 通用命令超时 |
 | `asrDevice` | enum | `auto` | ASR 推理设备：`auto`（有 CUDA 就用，失败回落 CPU）/ `cpu`（强制 CPU）。面板上是「转写时用 GPU」开关 |
+| `sheetTokenBudget` | number (tokens) | 12000 | 仅配置文件（面板不显示、无 CLI flag；范围 100–200000）。`sheet` 预计视觉 token 超预算时只打一行提示（仅预警），不阻断、不改退出码 |
+
+保存设置时，服务端先对本次请求的全部字段做整体校验（布尔/正数/枚举/字符串长度与调参项范围），只要有一项不合法就整次拒绝并返回 400，不会先写一部分字段再失败；`null` 只对上表调参项表示「恢复默认并从 `deps-config.json` 删除该键」，`days`/`maxMb`/`autoClean`/`defaultOut` 传 `null` 或非对应类型同样拒绝（400）。配置保存相关接口还拒绝非 JSON、非对象、超过 64 KB 或传输中断的请求体（413/400），不会把坏请求当成 `{}` 或空配置处理。写接口要求回环 Host 与 `application/json`；对端地址不是回环或无法确认对端地址的写请求返回 403；带 `Origin` 时须与 Host 同源（或同为回环别名），不带 `Origin` 时 `Sec-Fetch-Site` 若携带则须为 `same-origin`/`none`（完全不携带 `Sec-Fetch-Site` 的本地请求仍可用；桌面壳无 Origin 的同源请求仍可正常使用）。
+
+当 `deps-config.json` 里某个调参项的值非法（非数字或超出上表范围，枚举项不在允许值内）时，插件**不会改写原配置文件**，而是对该项回退到上表默认值运行，并在宿主 `/status` 的 `warnings` 与 `tools/look.mjs` 命令行启动时各给出提示（写明项名、默认值、配置文件名 `deps-config.json`，不回显坏值本身）。CLI 提示写到 stderr，所有子命令启动时都会触发，不污染 stdout/JSON；把该项改回合法值或删除后，下一次读取提示即消失。如果整份 `deps-config.json` 本身无法解析，仍走原有的配置损坏提示与备份恢复提示，不混成调参项提示。
 
 ## 缓存路径
 
-默认缓存根：`$DSH_HOME/bili-watch/cache`（`$DSH_HOME` 默认为用户目录下 `.dsh`）。
+默认缓存根：`$DSH_HOME/bili-watch/bili_watch_71675f71`（`$DSH_HOME` 默认为用户目录下 `.dsh`；末段专用目录名固定，见下）。
 
-- 登录凭证：`$DSH_HOME/bili-watch/credential.json`（缓存根的兄弟文件，清理缓存时勿误删上级目录）
-- 自定义缓存位置：设置 `BILI_WATCH_CACHE` 环境变量，或在 `deps/deps-config.json` 写入 `"cache": "<dir>"`。指向外部目录时插件自动创建 `bili-watch-cache/` 子目录作为缓存根
-- 修改后需重启 DSH 生效
-- 自动清理规则（保留天数 / 总量上限）存于 `deps/cache-config.json`，**首次默认保留 7 天 / 上限 2048 MB**（改过就以你改的为准，面板「保存规则」也是写这个文件），启动时与打开面板时各检查一次
-- **缓存根归插件专用**：`clean` 与面板「立即清理」只删能证明是本插件产物的条目，**不按名字整棵删**。这 10 个子目录 `_logs` `frames` `sheets` `sheet-tmp` `substrip-tmp` `_misc` `asr` `frames-dl` `audio-dl` `_hot` 中，`frames` `sheets` `_misc` `asr` 里能给出归属凭证的内容会清掉；**`sheet-tmp` `substrip-tmp` `frames-dl` `audio-dl` `_hot` 这 5 个在常规 `clean` 与自动清理里仍不动**——内部文件名无法与本插件产物区分；只有 `clean --all` 会在目录能给出正面凭证（`meta.json` / `manifest.json` / `gen-<hash>` 命名）且内部没有用户扩展名时清掉它们（`_logs` 里若写过旧缓存下沉的 `migrate.log`，同样暂不自动清理）。
-缓存根目录及其下的子目录由本插件用于存放数据，不建议在其中存放个人文件。根目录下、名称不在上表内的文件，处理方式取决于所用的清理方式：
+- 登录凭证保存在 `$DSH_HOME/bili-watch/credential.json`。手动清理默认缓存时，请保留上级目录。
+- 插件日志保存在 `$DSH_HOME/bili-watch/logs/`。更换缓存位置后，日志仍写到这里。
+- 要更换缓存位置，请设置环境变量 `BILI_WATCH_CACHE` 或在 `deps/deps-config.json` 中填写 `"cache": "<dir>"`，然后重启 DSH。插件会在指定位置创建 `bili_watch_71675f71/` 子目录。如果选中的目录已经叫这个名字，就直接使用它。
+- 旧版本的缓存留在原处。在「缓存管理」展开「更多清理方式与缓存详情」，就能在「旧缓存」里查看并清理找到的旧目录，包括旧默认路径 `$DSH_HOME/bili-watch/cache`。命令行 `clean` 只处理当前缓存目录。
+- 自动清理默认开启，**保留 7 天，容量上限 2048 MB**。可在面板调整或关闭，设置保存在 `deps/cache-config.json`。启用时，插件启动会检查一次，面板刷新状态时最多每 10 分钟检查一次。「当前占用」包含通用 URL 缓存，这部分由你在「按单元/批次清理」中手动清理，保留天数和容量上限对它无效。
 
-- 常规 `clean`（含面板「立即清理」与自动清理）：这类文件会被跳过，列入「不是 bili-watch 的缓存条目」，不会被删除。
-- 面板「彻底清空」（`--all`）：默认仍保留这类文件。确认框中提供「连同这些文件一起删除」选项，该选项仅面板提供，命令行没有对应开关。
+### 各清理入口删什么
+
+缓存根目录及其下的子目录由本插件用于存放数据，**不建议在其中存放个人文件**。各入口对你自放文件的处理：
+
+| 入口 | 范围 | 你自放的文件 |
+|---|---|---|
+| 常规清理（面板「手动清理」或 CLI `clean`） | 清理当前缓存中已识别的插件产物，包括未过期的内容。通用任务需另行清理 | 跳过未识别的文件，详情见清理结果 |
+| 按范围点选（面板「按单元/批次清理」「按 BV / 分 P / 帧批次清理」「搜索、热门与本地缓存」或 CLI `clean --scope`） | 默认清理所选范围内已识别的产物 | 面板列出的额外文件可逐项勾选。CLI 选中 BV 范围时可用 `--scope-extra` 逐项纳入，只能纳入「自行放入或未证文件」那一组 |
+| 「按视频清理」或在 BV 清理中选择「清空此视频全部缓存」 | 选中的视频目录，可勾选「保留共享源视频」 | **该视频目录内的自放文件一并清除** |
+| 彻底清空（面板「彻底清空」或 CLI `clean --all`） | 当前专用缓存目录，保留目录本身、根标记和受保护的 `_logs` | **默认一并删除**。跳过的项目和原因见清理结果 |
 
 > [!WARNING]
-> 勾选「连同这些文件一起删除」后，根目录下如 `IMG_2043.jpg`、`读书笔记.md`、`我的素材` 等无法确认归属的文件**也会一并删除**，删除方式与面板当前选择一致。勾选前建议先确认缓存根目录中是否含有需要保留的个人文件。
+> **彻底清空默认包括你放进缓存目录的文件**，例如读书笔记和个人照片。请先用 `clean --all --dry-run` 或面板预览核对清单，把需要保留的文件移到缓存目录外。
+
+- 预览：CLI 清理命令加 `--dry-run`，只列出本次会删的条目 / 文件数 / 字节数与跳过清单，一个文件都不删；面板彻底清空首次点击即预览，第二次确认才真执行。
+- 普通清理若没有文件可删，裸空 BV 目录仍可能被移除；含空帧子目录的 BV 目录会保留。彻底清空则保留预览时已经为空的 BV 目录（裸空、嵌套空均保留）。空目录不计入删除文件数，实际结果以清理回执为准。
+- 删除方式：直删（`permanent`，默认）/ 回收站（`recycle`）。面板选择写入 `deps/cache-config.json` 的 `deleteMode`；CLI `--permanent` / `--recycle` 只覆盖本次（`--smart` 是回收站的兼容别名）。回收站放不下时条目跳过保留原位，不会静默改直删。
+- 导出到缓存外的文件（`bili-save-frames`、`--out` 指向缓存外）不受任何清理入口影响。
+- 对话内 `/bili clean` 只支持不带参数的常规清理；点选、彻底清空与预览请用面板或命令行。
 
 ## 卸载
 
@@ -239,7 +357,7 @@ dsh plugin --profile web remove dsh-bili-watch
 ### 卸载后残留
 
 - 登录凭证 `$DSH_HOME/bili-watch/credential.json` 不在包内，卸载不删除；如需清除手动删除
-- 缓存根 `$DSH_HOME/bili-watch/cache` 不在包内，卸载不删除；仅清理 `cache/` 子目录，勿删上级凭证文件
+- 缓存根 `$DSH_HOME/bili-watch/bili_watch_71675f71` 不在包内，卸载不删除；手动清理时只清这个专用子目录，勿删上级凭证文件
 
 ## 依赖
 
@@ -256,7 +374,10 @@ dsh plugin --profile web remove dsh-bili-watch
 
 > **VC++ 运行库**：ASR 与 OCR 用的 `faster-whisper` / `onnxruntime` 是 C++ 编译的 wheel，运行时要 `vcruntime140.dll`。Windows 10/11 一般自带，但精简过的企业镜像可能没有——症状是 pip 装得上、`import` 时报 `DLL load failed while importing …`。这时装一遍 [Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)，与 Python 版本无关，不必重装 venv。
 
-`ffmpeg` 查找顺序：`--ffmpeg` > `BILI_WATCH_FFMPEG` > `deps/deps-config.json` > `deps/ffmpeg.exe` > `PATH`。
+`ffmpeg` 查找顺序（CLI、面板、doctor 共用 `lib/ffmpeg-policy.mjs`）：`--ffmpeg` > `BILI_WATCH_FFMPEG` > `deps/deps-config.json` > `deps/ffmpeg.exe` > `PATH`（`BILI_WATCH_FFMPEG` 非空时 `deps/deps-config.json` 里的配置位被遮蔽、不参与候选，即使环境变量那份探测失败也不回读配置，继续回落到受管目录、`PATH`）。每个候选都真跑一次 `-version`：缺失 / 不可执行 / 退出码非零 / 超时未证实都记进尝试记录，选第一个通过的；回落到后面候选时 CLI 在 stderr 打一行 `[track] ⚠ ffmpeg 回落`，说明首选为什么没用上、实际用的是哪一份（来源 + 路径）。
+`ffprobe`：`BILI_WATCH_FFPROBE` 非空时只试该份（失败不回落）；否则 `ffmpeg` 同目录的 `ffprobe` > `deps/ffprobe.exe` > `PATH`。`ffprobe` 只用来读时长，缺了 `dur` 为 null，不影响抽帧。
+交给 yt-dlp 的 ffmpeg：插件选中的是裸命令名（不含目录分隔符、不带盘符，如 `ffmpeg`、`ffmpeg.exe`、`ffmpeg-7`）时不传 `--ffmpeg-location`，交给 yt-dlp 自己走 PATH；选中具体文件时传 `--ffmpeg-location <该文件路径>`。外部工具怎么解读这个参数（按留存 yt-dlp 源码 `yt_dlp/postprocessor/ffmpeg.py` 推断，未在本机用真 yt-dlp 合并实测）：yt-dlp 先 `os.path.exists(location)`，不存在就报「ffmpeg-location … does not exist! Continuing without ffmpeg」并停用 ffmpeg——所以裸名即使 PATH 上存在也不能传；给定文件时 ffmpeg 用这个确切文件，同目录另有标准名 `ffmpeg(.exe)` 也不会换掉；ffprobe 先找同目录换名文件（文件名里的 `ffmpeg` 换成 `ffprobe`），找不到用同目录标准名 `ffprobe(.exe)`，再找不到就是 probe 不可用，**不会回落到 PATH**。已知限制：文件名不含 `ffmpeg` 时 yt-dlp 按默认把它当 ffmpeg 用，但 ffprobe 不会换名、回落到同目录标准名。
+一键安装器按本次管理的受管目录复检，**不用 PATH/环境变量里的系统副本证明安装成功**：已有 `ffmpeg` 时真跑 `ffmpeg -version`，Windows 上 `ffprobe` 是可选项（存在则真跑 `-version`，失败只在结果里记 `ffprobe.ok:false, optional:true`，保留 ffmpeg 并算安装成功）；Linux 上 `ffprobe` 不可用视为该目标失败。复检通过记 `skipped`（已存在且复检通过），新装/重装通过记 `ok`，失败记 `failed`；macOS 不下载 ffmpeg，只给 `brew install ffmpeg` 指引并记 `guide`——这不算安装成功（`all` 也会因此判失败），装好后由 PATH 找到。结果按步骤合并保留最近一次，写到 `deps/.install-result.json`（路径已脱敏：依赖目录/插件目录替换为 `<deps>`/`<plugin>`，其余绝对路径仍可能保留在工具报错文本里）；`/status` 的依赖行 `install` 带出该步最近一次结果，`fail` 由安装结果写入该行（当前来源是系统 PATH 可用时 `ok` 仍为 true，同时挂上失败现场）；`all` 部分失败只把失败现场挂在实际失败的行上，并通过顶层 `allFail` 给出总览。面板的 ffprobe 情况见上文「依赖状态」。
 
 ### 一键安装依赖
 
@@ -271,13 +392,20 @@ node scripts/fetch-deps.mjs asr --force            # 环境坏了重建
 node scripts/fetch-deps.mjs where                  # 只回答「装到哪」，不下载不建目录
 ```
 
-`--dry-run` 只打印将执行的命令、不下载不写盘；`--proxy <地址>` / `--no-proxy` 处理代理；`--gpu ask|yes|no` 决定要不要装 CUDA 运行库。
+`--dry-run` 不建目录、不下载、不安装、不写日志/回执/配置，只打印将执行的命令和探测结果；探测可能运行只读子进程（查系统代理注册表、Python/uv 版本、已有 venv 的 import），代理探测只改当前进程的环境变量，不写系统设置。
+
+- **GPU（ASR / all）**：默认 `--gpu ask`。单独运行 `asr` 时，仅在支持的平台、硬件符合条件且可交互时询问，同意才装；非交互或 `all` 的默认 ask 都不问不装。`--gpu yes` 可覆盖这两种默认，但仍要硬件合格才直接安装 cuBLAS、cuDNN、nvrtc；`--gpu no` 不装。已有可复用的 ASR 环境也遵守同一规则。`cuda` 是独立安装目标：需要已有 ASR 环境，不按 ask/yes/no 询问或筛选显卡；macOS 直接拒绝，组合安装则跳过 GPU。预演只列计划，不探测显卡。
+- **代理与镜像**：`--no-proxy` 优先于 `--proxy <地址>`，本次安装器不读取系统代理、不向 curl/pip 添加代理参数，并清除当前进程及其子进程继承环境中的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、BILI_WATCH_PROXY、PIP_PROXY（不区分大小写）。保留 NO_PROXY 排除列表。`--mirror` 独立选择下载镜像或索引；关闭环境代理不会关闭镜像，不更改父进程、系统设置或第三方工具独立配置，也不保证所有网络流量直连。
+
+`deps/download.log` 追加写入，超过 256 KiB 时自动只保留最近约一半的完整行（不另建归档）。
 
 `--python <解释器路径>` 指定用哪个 Python 建 venv（如 `--python "%LOCALAPPDATA%\Programs\Python\Python312\python.exe"`，也可以直接给盘符绝对路径）。用得着的场合：机器上装了多个版本、或者只找到 Windows 应用商店的 `python.exe` 存根（它不是真解释器，脚本会直接报错并让你用它指定）。不传时按「uv 管的 3.12/3.13 → `py` 启动器 → 系统 Python」自动找。
 
 > **依赖装在哪**（0.3.4 起）：默认放 `$DSH_HOME/bili-watch/deps`（`DSH_HOME` 默认 `~/.dsh`），**不在插件包目录里**——这样 `npm uninstall` / 重装插件不会把两个 venv 和 460 MB 模型一起删掉。
 > 从旧版升级时，首次启动会自动把包内 `deps/` 搬过去（复制完成后才切换，中途失败继续用包内那份，面板会给出提示）。**搬完当场生效，不用重启宿主**——之前要等下次启动，中途点「下载依赖」会出现「装到新目录、查旧目录」而误报失败。包内旧的 `deps/` 不再使用，确认新位置正常后可以手动删除。
 > 想放到别的盘：设环境变量 `BILI_WATCH_DEPS` 指向目标目录即可（CLI、面板、一键脚本三处同源）。
+
+依赖目录的跨进程锁用于安装、迁移和删除互斥。锁文件刚创建、内容还未写完时按「正在写入」短暂等待；已结束占用（进程不在或超过过期时间）的锁和超时后仍无法解析的坏锁可由下一次清理/安装恢复，不需要手工删 `deps.lock`。有效占用期间下载、迁移和删除继续互相拒绝；锁文件存在但读不了（权限或占用错误）时不会擅自删除或抢占，会提示检查该文件权限。`doctor`、面板、CLI 使用同一份锁判据。
 
 ### 依赖装不上时：手工恢复
 
@@ -288,13 +416,15 @@ node scripts/fetch-deps.mjs where          # stdout 只有 deps 绝对路径，�
 node tools/look.mjs doctor --format json   # available/total + 每项 ok/detail/fix
 ```
 
-`doctor` 里本地转写相关的两项要看细一点：`asr` 要 python + `_bili-asr.py` + 模型三件齐，`model` 单独判模型完整性（`≥ 381 MB` 下限）。detail 会直接说缺哪件。
+`doctor` 里本地转写相关的两项要看细一点：`asr` 要 python 能跑 + `_bili-asr.py` 在 + `faster_whisper` 可导入（只做 import，不加载模型、不推理）+ 运行时选中的模型完整且体积达标（`≥ 381 MB` 下限），缺一即红；`model` 单独判运行时选中的模型完整性（另一份完整只在 detail 里提示，不算绿）。模型完整指：选中的 `HF_HOME` 里 `hub/models--Systran--faster-whisper-small/refs/main` 指向的当前快照存在，`model.bin`、`config.json`、`tokenizer.json`、`vocabulary.txt` 都在且可打开读取，`model.bin` 体积不低于下限（`vocabulary.txt` 是 CTranslate2 加载模型目录时必读的词表文件，缺它直接报 `Cannot load the vocabulary from the model directory`）；别的仓库、旧 revision、读不出来的文件或失效的 ref 都不能算完整。detail 会直接说缺哪件或为什么读不出来。这里的「选中的」与运行时、面板同源：DEPS 下的受管环境/脚本/模型优先，找不到才回退到 `BILI_WATCH_PROJ` 下的（见「环境变量」），不会拿别处的好环境或完好旧快照替选中的残缺目录翻绿。
 
-> **注意：doctor 各项通过不代表能转写。** `asr` 这一项只查「python 能跑 + `_bili-asr.py` 在 + 模型齐」，**不查 venv 里装没装 `faster_whisper`**。所以 venv 建好了但包没装完时，doctor 里 `asr` 是绿的，真跑转写却会失败。遇到「doctor 各项都通过但转写出不来」，定位方法是：**真跑一次 `node tools/look.mjs asr <某个短 BV>`，如果 stderr 出现 `[asr] 导入 faster_whisper 失败`，就是下面 ① 这一类**——即使 doctor 里 `asr` 显示为通过。（消息正文里会出现 `（exit 3）`，那是 Python 子进程的退出码；`asr` 命令本身的 CLI 退出码是 1，下面的判断按消息文本认，不按数字认。）
+面板、doctor 与 CLI（`asr` / `ocr` / 无字幕轨的 `text` / 通用音轨转写）现在按 `lib/py-env-plan.mjs` 的同一份就绪判据判断：缺解释器、缺脚本、解释器无法执行、依赖导入失败、模型缺失/不完整分别报；导入或解释器探测超时/启动失败只报「未能证实」（面板 ASR/OCR 行 `state: "unknown"`、`missing: false`），不会写成缺包。面板的 ASR/OCR 行只判环境（模型由独立 `model` 行承载），doctor 的 `asr` 项含模型完整性检查；CLI 在真正启动转写/OCR 前先查同一判据，失败时把具体原因写到 stderr 并保留原退出码。`--help`、已命中字幕/缓存等不触发转写或 OCR 的路径不会启动 Python。OCR 判据只覆盖解释器、`tools/ocr.py` 与 `rapidocr` 导入，不改变 OCR 的策略。
+
+> **注意：doctor 各项通过不代表一定能转写。** `asr` 现在会做一次真实的 `import faster_whisper`（限时 15 秒、禁写字节码），缺包时会红并在 detail 写「导入失败」；超时或进程启动失败只写「导入未能证实」，不当作缺包。导入通过不代表推理一定成功（缺 VC++ 运行库/DLL、显存或驱动问题、音频格式问题等要到真跑时才暴露）。遇到「doctor 各项通过但转写出不来」，仍要真跑一次 `node tools/look.mjs asr <某个短 BV>` 看 stderr（`[asr]` 消息里的 `（exit N）` 是 Python 子进程的退出码；`asr` 命令本身的 CLI 退出码是 1）。
 
 下面命令里的 `<DEPS>` 换成上一步 `where` 打出的路径（设过 `BILI_WATCH_DEPS` 或改过 `DSH_HOME` 时不是默认值）。
 
-**① venv 建好但包没装完**（venv 目录在、python 能跑，但转写报 `导入 faster_whisper 失败`；此时 doctor 的 `asr` 项可能是绿的）：重建 ASR 环境，国内网络加 `--mirror cn` 走清华 PyPI，避免直连 pypi.org 卡住：
+**① venv 建好但包没装完**（venv 目录在、python 能跑，但转写报 `导入 faster_whisper 失败`，doctor 的 `asr` 项显示「faster_whisper 导入失败」）：重建 ASR 环境，国内网络加 `--mirror cn` 走清华 PyPI，避免直连 pypi.org 卡住：
 
 ```bash
 node scripts/fetch-deps.mjs asr --force --mirror cn --gpu no
@@ -306,13 +436,13 @@ node scripts/fetch-deps.mjs asr --force --mirror cn --gpu no
 cp <插件包目录>/deps/_bili-asr.py <DEPS>/_bili-asr.py
 ```
 
-**③ 只剩模型缺件/体积不足**（`model` 显示 `missing` / `partial`，或 `asr` 显示「模型不完整」）：单独重下模型，走 hf-mirror：
+**③ 只剩模型缺件/体积不足/refs/main 失效**（`model` 显示 `missing` / `partial` / `unreadable`，或 `asr` 显示「模型不完整」）：单独重下模型，走 hf-mirror。当前快照的 `model.bin` 体积不足时 `--force` 会先清掉受管目标仓库当前 ref 的那份半截快照再下载；其它状态和旧快照不会被误删：
 
 ```bash
 node scripts/fetch-deps.mjs model --mirror cn
 ```
 
-**④ 上面都不想用脚本、纯手工兜底**（例如 uv/pip 完全跑不起来）：先确认 venv 里的 `python -m pip` 本身能用（一键脚本建的 venv 通常带 pip；若 venv 是别的工具建的、或者只装了 Python 没带 pip，这一步会报 `No module named pip`，先跑 `"<DEPS>/.venv-asr/Scripts/python.exe" -m ensurepip` 补上）。然后 venv 里的 python 直接 pip 装三个固定版本，再手工把模型快照放到 `<DEPS>/.hf-home/hub/models--Systran--faster-whisper-small/snapshots/<任一 rev>/`，三件为 `model.bin` + `config.json` + `tokenizer.json`，缺一不可：
+**④ 上面都不想用脚本、纯手工兜底**（例如 uv/pip 完全跑不起来）：先确认 venv 里的 `python -m pip` 本身能用（一键脚本建的 venv 通常带 pip；若 venv 是别的工具建的、或者只装了 Python 没带 pip，这一步会报 `No module named pip`，先跑 `"<DEPS>/.venv-asr/Scripts/python.exe" -m ensurepip` 补上）。然后 venv 里的 python 直接 pip 装三个固定版本，再让 `snapshot_download` 把模型下到 `<DEPS>/.hf-home`（它会写好 `refs/main` 和对应 `snapshots/<rev>/`）；四件 `model.bin` + `config.json` + `tokenizer.json` + `vocabulary.txt` 缺一不可（缺少 `vocabulary.txt` 时，转写引擎无法加载模型）。若手工摆放，必须在 `hub/models--Systran--faster-whisper-small/refs/main` 写入 `<rev>`，并把快照放到同仓库的 `snapshots/<rev>/`，插件不会拿其它 revision 顶替：
 
 > 下面的路径是 **Windows** 形态（`.venv-asr\Scripts\python.exe`）；Linux/macOS 下换成 `.venv-asr/bin/python`，其余参数相同。
 
@@ -326,10 +456,7 @@ HF_HOME="<DEPS>/.hf-home" HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_XET=1
   "from huggingface_hub import snapshot_download; print(snapshot_download('Systran/faster-whisper-small'))"
 ```
 
-**怎么确认好了**：每补一项就再跑一次 `node tools/look.mjs doctor --format json`，看那一项从红转绿。但 **`available` 不增长也可能是成功了**——`asr` 这项本来就不查 `faster_whisper`，缺包时它也可以是绿的，所以别拿「数字变大」当验收。doctor 转绿能不能当终点，分两种情况：
-
-- 走了 **①**（`asr --force`，真把包重建进 venv）→ doctor 的 `asr` 转绿可信；
-- 只做了 **②**（补 `_bili-asr.py`）或 **③**（下模型）→ doctor 转绿**只是必要条件，不代表能转写**，因为这两步没碰 venv 里的 `faster_whisper`。
+**怎么确认好了**：每补一项就再跑一次 `node tools/look.mjs doctor --format json`，看那一项从红转绿。`asr` 项已含 `faster_whisper` 导入检查，包没装完时不会再显示通过；但 import 通过不代表推理一定成功，所以 doctor 转绿仍只是必要条件。
 
 所以统一的收尾标准是：**真跑一次 `node tools/look.mjs asr <BV号>`（不带 `--force`，`asr` 命令没有这个参数）出正文、rc=0，才算成；doctor 各项转绿只是必要条件，不是充分条件。** 凭证项要登录才通过（见「故障排查 → 凭证」），不属于依赖安装，别拿它判断手工恢复成没成。
 
@@ -352,10 +479,14 @@ BILI_WATCH_CACHE="<某个空目录>" node tools/look.mjs asr <BV>
 | 你的机器 | 面板「GPU 运行库」一行 | 转写 |
 |---|---|---|
 | 有 NVIDIA 卡 + 已装运行库 | 绿点，显示 `cublas64_12.dll`（Linux 是 `libcublas.so.12`） | 走 GPU，比 CPU 约快 2 倍 |
-| 有 NVIDIA 卡 + 没装运行库 | 红点，提示装上约快 2 倍 | 走 CPU（功能一样，只是慢些） |
-| 没有 NVIDIA 卡 | 灰点「不适用」（本机没 `nvidia-smi`），**不显示「下载」按钮**，也不计入「缺 N 个依赖」 | 走 CPU |
+| 有 NVIDIA 卡 + 没装运行库 | 红点，提示装上约快 2 倍，显示「下载」按钮 | 走 CPU（功能一样，只是慢些） |
+| 未检出 NVIDIA 显卡（找不到 `nvidia-smi` 或未列出卡） | 灰点「未检出显卡」，**不默认勾选、不出缺项提示、不计入「缺 N 个依赖」**；支持平台可手动选择或直接请求安装 | 走 CPU |
+| macOS（任意机型） | 灰点「不适用」：本插件不支持在 macOS 安装 CUDA 运行库，不跑 `nvidia-smi`，**不显示「下载」按钮**，也不计入「缺 N 个依赖」 | 走 CPU |
+| Windows/Linux 探测异常（如 `nvidia-smi` 无权限/超时，或已有运行库却无法确认显卡） | 灰点「探测异常」：保留诊断，**不默认勾选、不出缺项提示、不计入「缺 N 个依赖」**；可手动请求，不计作缺库/无卡 | 走 CPU |
 
 （「约 2 倍」是测量口径：同一台机器 5 分钟音频 GPU 13.6–14.7 s vs CPU 27.2–32.9 s，多次测量 1.96–2.24×，随 CPU 负载波动。）
+
+**macOS 不提供 CUDA 运行库安装**：即使机器有 NVIDIA 显卡或 `nvidia-smi`，macOS 面板行也固定为「不适用」，运行 `node scripts/fetch-deps.mjs cuda` 会直接返回失败而不是尝试安装；`asr --gpu yes` / `all --gpu yes` 会跳过运行库安装并提示不适用。
 
 **怎么装（Windows）**：面板上点那一行的「下载」，或命令行：
 
@@ -424,13 +555,13 @@ AI 字幕（需登录）
 
 ### 字幕诱饵检测
 
-`text` 命令自动检测以下可疑信号：
+仅 B 站 `text` 的字幕分支自动检测以下可疑信号：
 
-- 字幕语速不在 2–8.5 字/秒区间
-- 字幕与标题 / UP 主关键词重合度过低（需与语速异常同时触发）
+- 字幕语速不在 2–8.5 字/秒区间（阈值可在设置中调整）
+- 字幕与标题 / UP 主关键词重合度过低（只在语速异常时作补充）
 - 字幕包含「实验 / 钓鱼 / 测试」字样
 
-指定 `--verify` 时额外抽 5 帧 OCR 比对画面文字。仅在可疑信号触发时生效，正常字幕不触发。
+指定 `--verify` 且字幕可疑、OCR 环境就绪时，额外抽 5 帧 OCR 比对画面文字。5 帧沿用 `peek` 的帧缓存（先试 B 站 videoshot 官方截帧，失败才回落下载 360p 抽帧；已有 peek 帧可复用），每次重新 OCR 比对；正常字幕不触碰画面，不加 `--verify` 只提示一句。通用 URL 的 `text` / `asr` 分支不做这项比对。
 
 ### 限制
 
@@ -472,7 +603,14 @@ AI 字幕（需登录）
 - [`dsh-bilibili-video-summary`](https://github.com/Aurum807)（Aurum807）：单链接自动提示形态
 - [`dsh-bilibili-subtitles`](https://github.com/Chenfan2)（Chenfan2）：多格式导出形态
 - [`video-watch-plus`](https://github.com/xinhailaopo/video-watch-plus)（MIT）：ASR 幻觉证伪方法
+- [SamanthaWelch2696（SamanthaWelch），PR #20](https://github.com/Sacredbluedragon/dsh-bili-watch/pull/20)：凭证删除须明确确认；新版已适配此贡献，混合清理时仅跳过未确认的凭证。[原提交](https://github.com/Sacredbluedragon/dsh-bili-watch/commit/96f916b5cb458a7c10c21b753eca2193ec1eab8f)。
 
 ## License
 
 MIT
+
+### 从 0.4.24 升级：带标题的 BV 目录
+
+新视频使用纯 BV 目录，不再因 view 或 peek 改名。同一工作根只有一份带标题的旧目录时，默认文本及其副本逐文件核对旧写入记录、目录绑定与当前内容；吻合才恢复原位置。已改道的历史副本不会被搬走，修改过的原件及安全副本均保留。多个目录并存不合并。
+
+旧版独立缓存根不自动搬移或取得新的清理权限。旧共享 asr/ 内与当前 BV、分 P、cid、模型和脚本一致、完整且能和已证实的文本导出核对的转写，可以被 text/asr 只读复用；不沿用未核实的时间码。新旧工作根不同时，新导出落在当前专用根，旧目录不就地修账或清理。无对应依据的旧源视频与转写仍留原处，不能保证免重下、免重转。

@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { Worker } from 'node:worker_threads'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TREE = join(HERE, '..', '..')
@@ -31,7 +32,8 @@ const exists = (p) => existsSync(p)
 const tmp = mkdtempSync(join(tmpdir(), 'c549-'))
 const home = join(tmp, 'home')
 const deps = join(tmp, 'deps')
-const cache = join(tmp, 'cache')
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cache = join(tmp, SPECIAL_ROOT_NAME)
 const outDir = join(tmp, 'out')
 for (const d of [home, deps, cache, outDir]) mkdirSync(d, { recursive: true })
 put(join(deps, '.bili-watch-root'), 'deps root\n')
@@ -77,7 +79,7 @@ try {
   }
 
   // 每个现场一个独立缓存根（带标记），避免 previewAll 枚举互相干扰。
-  const sceneRoot = (tag) => { const d = join(cache, tag); mkdirSync(d, { recursive: true }); put(join(d, '.bili-watch-root'), 'b\n'); return d }
+  const sceneRoot = (tag) => { const d = join(cache, tag); mkdirSync(d, { recursive: true }); put(join(d, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() })); return d }
   // 每个现场根必须是「我们的缓存根」（isOurCacheRoot 查标记），否则 previewAll 直接 emptyPreview()。
 
   const USER = (tag) => `USER-FILE-${tag}-${'X'.repeat(24)}`

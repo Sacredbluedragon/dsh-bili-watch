@@ -1,13 +1,27 @@
+import { fullClearBody } from './cache-panel-action-body.mjs'
 /**
  * c500-stale-receipt-probe.mjs —— 1939 A 件过期回执四态（真实入口 preview→clear + 前端真实文案）。
- * 真起 index.js 路由，抠 client.js 的 doClearAll 原样函数体（桩 setMsg 捕获可见文字、桩 jpost
+ * 真起 index.js 路由，抠 client.js 的 doClearAll 原样函数体（桩 setCacheMoreFeedback 捕获可见文字、桩 jpost
  * 真打路由并回传真实回包）：
  *   ①真正空 tokens:[] ②全过期（preview 后改写内容使 token 变、用旧 tokens）③部分过期
  *   ④缺清单/无效清单（C498 保住）。
  * 输出 STALE_JSON=<json>。
  */
 import { pathToFileURL } from 'node:url'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdirSync } from 'node:fs'
+import { join as joinPath } from 'node:path'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
+
+// 新规则：工作根末段必须是专用名。wrapper 传进来的 BILI_WATCH_CACHE 末段是 cache，
+// 在 import index.js（模块级读 env）前改到专用名子目录，使产品认领根与现场根一致。
+{
+  const c = process.env.BILI_WATCH_CACHE
+  if (c) {
+    const s = joinPath(c, SPECIAL_ROOT_NAME)
+    mkdirSync(s, { recursive: true })
+    process.env.BILI_WATCH_CACHE = s
+  }
+}
 
 const idxUrl = process.argv[2]
 const mod = await import(idxUrl)
@@ -49,7 +63,7 @@ const call = async (url, body) => {
 }
 const reset = () => {
   for (const n of fs.readdirSync(root)) fs.rmSync(path.join(root, n), { recursive: true, force: true })
-  fs.writeFileSync(path.join(root, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 const mkBv = (name, content = '{}') => {
   const d = path.join(root, name)
@@ -59,12 +73,11 @@ const mkBv = (name, content = '{}') => {
 }
 const exists = (p) => fs.existsSync(p)
 
-// 抠 doClearAll 原样函数体：jpost 真打路由，setMsg 捕获前端可见文字
-const fnAt = clientSrc.indexOf('const doClearAll = async () => {')
-const open = clientSrc.indexOf('{', fnAt)
-const end = clientSrc.indexOf('\n      }', open)
-const fnBody = fnAt >= 0 && end > open ? clientSrc.slice(open + 1, end) : ''
-const runPanel = async (confirmedTokens) => {
+// 抠 doClearAll 原样函数体：jpost 真打路由，setCacheMoreFeedback 捕获前端可见文字
+const fnBody = fullClearBody(clientSrc)
+const fmtAt = clientSrc.indexOf('function fmtGenClearMsg(')
+const formatter = clientSrc.slice(fmtAt, clientSrc.indexOf('\n}', fmtAt) + 2)
+const runPanel = async (allPreview) => {
   const msgs = []
   let captured = null
   let lastResponse = null
@@ -78,13 +91,16 @@ const runPanel = async (confirmedTokens) => {
       lastResponse = r
       return r.json || {}
     },
-    setMsg: (m) => msgs.push(String(m)),
+    setCacheMoreFeedback: (m) => msgs.push(String(m)),
     dirtyRef: { current: true }, load: async () => {}, refreshFacts: async () => {},
-    confirmedTokens,
+    allPreview,
   }
   const fn = new Function('ctx',
-    `const { includeUnknown, jpost, setMsg, dirtyRef, load, refreshFacts } = ctx
-     const confirmedTokens = ctx.confirmedTokens
+    `${formatter}
+     const fmtBytes = (n) => n + ' B'
+     const { includeUnknown, jpost, setCacheMoreFeedback, dirtyRef, load, refreshFacts } = ctx
+     const setCacheDlg = () => {}
+     const allPreview = ctx.allPreview
      return (async () => { ${fnBody} })()`)
   await fn(ctx)
   return { msgs, body: captured, response: lastResponse }
@@ -100,32 +116,63 @@ try {
   const pv0 = await call('/api/bili-watch/cache/preview', {})
   const emptyTokens = pv0.json?.data?.tokens || []
   const emptyCountBefore = emptyTokens.length
-  const r1 = await runPanel(emptyTokens)
+  const r1 = await runPanel(pv0.json?.data)
   const c1 = r1.response
   out.empty = { ok: c1.json?.ok, clearState: c1.json?.data?.clearState,
-    removed: c1.json?.data?.removed, tokensBefore: emptyCountBefore,
-    artKept: exists(art0),
+    removed: c1.json?.data?.removed, tokensBefore: emptyCountBefore, needRepreview: c1.json?.data?.needRepreview,
+    artKept: exists(art0), receiptShells: c1.json?.data?.receipt?.empty?.length,
     skippedKinds: (c1.json?.data?.skipped || []).map(s => s.kind), msgs: r1.msgs }
 
   // 2033 C-2/C-3：空预览之后有新增——新增项用合格 BV 名（BV+10 位），preview 空 → 新增 → 用空 tokens 确认。
   //   应报「实际清理 0 项 + 新增项保留 + 提示重新预览」(clearState=all-stale)，不能被 empty 抢先。
   reset()
   const pvE = await call('/api/bili-watch/cache/preview', {})
-  const emptyTok = pvE.json?.data?.tokens || []
   const newArt = mkBv('BV1neww00001') // BV + 10 位，合格归属名
-  const rE = await runPanel(emptyTok)
+  const rE = await runPanel(pvE.json?.data)
   const cE = rE.response
   out.emptyThenNew = { ok: cE.json?.ok, clearState: cE.json?.data?.clearState,
     removed: cE.json?.data?.removed, changedCount: cE.json?.data?.changedCount,
     newArtKept: exists(newArt), why: cE.json?.why, msgs: rE.msgs }
 
+  if (out.empty.receiptShells !== 0 || r1.msgs.some(m => /空目录|重新预览/.test(m)))
+    throw Error('真空回执不应虚构空目录或要求重新预览')
+  if (!out.emptyThenNew.newArtKept || cE.json?.data?.receipt?.empty?.length !== 0)
+    throw Error('确认后新增项应保留，不算空壳')
+  // 普通清理直接按当前在盘内容执行；它不是全清的冻结 token 确认流程。
+  // 比较两个入口，分别在全新样本里采预览、明细、实际操作及最终磁盘。
+  out.matrix = {}
+  for (const mode of ['normal', 'all']) for (const sample of ['vacuum', 'shell', 'late']) {
+    reset()
+    const dir = path.join(root, 'BV1neww00001')
+    if (sample === 'shell') fs.mkdirSync(dir)
+    const url = '/api/bili-watch/cache/preview'
+    const summary = (await call(url + '?summary=1', {})).json?.data
+    const preview = (await call(url, {})).json?.data
+    if (sample === 'late') mkBv('BV1neww00001')
+    const action = mode === 'all' ? (await runPanel(preview)).response : await call('/api/bili-watch/cache/clear', { mode: 'permanent' })
+    const j = action.json, d = j?.data
+    const text = new Function(formatter + '; return fmtGenClearMsg')()(d, j, String)
+    const rec = out.matrix[mode + '.' + sample] = { summary: summary?.breakdown?.removable?.count, detail: preview?.count,
+      shellNotes: preview?.skipped?.filter(x => x.kind === 'empty').length, tokens: preview?.tokens?.length,
+      ok: j?.ok, removed: d?.removed, shellsKept: d?.receipt?.empty?.length, shellsRemoved: d?.receipt?.emptyRemoved?.length,
+      filesAfter: exists(dir) ? fs.readdirSync(dir) : null, repreview: d?.needRepreview || false, text }
+    const changed = mode === 'all' && sample === 'late'
+    if (rec.summary !== 0 || rec.detail !== 0 || rec.shellNotes !== Number(sample === 'shell') || rec.ok !== !changed ||
+        rec.repreview !== changed || rec.removed !== Number(mode === 'normal' && sample === 'late') ||
+        rec.shellsKept !== Number(mode === 'all' && sample === 'shell') ||
+        rec.shellsRemoved !== Number(mode === 'normal' && sample === 'shell') ||
+        (sample === 'vacuum' && /空目录|重新预览/.test(text)) ||
+        (changed && (!rec.filesAfter?.includes('meta.json') || !text.includes('重新预览'))) ||
+        (!changed && (mode === 'all' && sample === 'shell' ? rec.filesAfter?.length !== 0 : rec.filesAfter !== null)))
+      throw Error('普通/全清三态对照失败：' + JSON.stringify(rec))
+  }
+
   // ②全过期：preview 一个 BV → 改写内部内容使 token 变 → 用旧 tokens 真打 clear → ok:false + 0 删 + 内容保住
   reset()
   const art = mkBv('BV1stale0001')
   const pv = await call('/api/bili-watch/cache/preview', {})
-  const staleTokens = pv.json?.data?.tokens || []
   fs.writeFileSync(path.join(art, 'meta.json'), '{"changed":true}') // 内容变化，token 变
-  const r2 = await runPanel(staleTokens)
+  const r2 = await runPanel(pv.json?.data)
   const c2 = r2.response
   out.allStale = { ok: c2.json?.ok, clearState: c2.json?.data?.clearState,
     changedCount: c2.json?.data?.changedCount, removed: c2.json?.data?.removed,
@@ -136,9 +183,8 @@ try {
   reset()
   const a = mkBv('BV1stale0010'); const b = mkBv('BV1fresh0011')
   const pv2 = await call('/api/bili-watch/cache/preview', {})
-  const t2 = pv2.json?.data?.tokens || []
   fs.writeFileSync(path.join(a, 'meta.json'), '{"changed":true}')
-  const r3 = await runPanel(t2)
+  const r3 = await runPanel(pv2.json?.data)
   const c3 = r3.response
   out.partialStale = { ok: c3.json?.ok, clearState: c3.json?.data?.clearState,
     changedCount: c3.json?.data?.changedCount, removed: c3.json?.data?.removed,

@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -20,7 +21,8 @@ const CLIENT = join(ROOT, 'client.js')
 
 const tmp = mkdtempSync(join(tmpdir(), 'c302-panel-'))
 const depsDir = join(tmp, 'deps')
-const cacheDir = join(tmp, 'cache')
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cacheDir = join(tmp, SPECIAL_ROOT_NAME)
 const outDir = join(tmp, 'out')
 for (const d of [depsDir, cacheDir, outDir]) mkdirSync(d, { recursive: true })
 
@@ -30,8 +32,8 @@ process.env.BILI_WATCH_PROJ = depsDir
 process.env.BILI_WATCH_CACHE = cacheDir
 process.env.DSH_HOME = join(tmp, 'home')
 
-const out = { fatal: null, status: {}, config: {}, clean: {}, sheet: {}, files: {}, ui: {}, paths: { depsDir, cacheDir, outDir } }
 const BV = 'BV19dJQ6sE9F'
+const out = { fatal: null, status: {}, config: {}, clean: {}, sheet: {}, files: {}, ui: {}, paths: { depsDir, cacheDir, outDir, bv: BV } }
 const MARK = '.bili-watch-root'
 
 const readJson = (p) => { try { return JSON.parse(readFileSync(p, 'utf8')) } catch { return null } }
@@ -59,7 +61,7 @@ function seed() {
   mkdirSync(join(cacheDir, 'frames'), { recursive: true })
   writeFileSync(join(cacheDir, 'frames', 'manifest.json'), '{"files":[]}\n')
   writeFileSync(join(cacheDir, 'frames', `${BV}-01.jpg`), 'D'.repeat(444))
-  writeFileSync(join(cacheDir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(cacheDir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 
 let route = null
@@ -82,6 +84,8 @@ function call(method, path, body) {
   const req = Object.assign(Readable.from(raw ? [raw] : []), {
     method, url: `http://127.0.0.1${path}`,
     headers: { host: '127.0.0.1', 'content-type': 'application/json' },
+    // K3 A07-F01：真实宿主传入的是 TCP IncomingMessage，必带 socket.remoteAddress；假 req 补齐与宿主一致的形态
+    socket: { remoteAddress: '127.0.0.1' },
   })
   const acc = { code: 200, body: '' }
   const res = {
@@ -140,13 +144,13 @@ function evalClearAllConfirm() {
   }
   try {
     const { clearAllConfirmNode, clearAllLabel, clearAllConfirmWording } = F
-    const o = { preview: { count: 12, bytes: 3 * 1048576 }, deleteMode: 'permanent',
-      breakdown: { unrecognizedCount: 2 },
+    const o = { preview: { count: 1, files: 12, bytes: 3 * 1048576, unknownFiles: [] }, deleteMode: 'permanent',
+      breakdown: { unrecognizedCount: 2 }, skipped: [{ name: '_logs', why: '日志保护' }],
       fmt: (b) => (b / 1048576).toFixed(1) + ' MB', confirm() {}, cancel() {} }
     const root = clearAllConfirmNode(h, o)
     // 三档各真求值一次：按钮名与确认框人话必须跟着 deleteMode 变，不许写死。
     const perMode = {}
-    for (const m of ['permanent', 'recycle', 'smart']) {
+    for (const m of ['permanent', 'recycle']) {
       const n = clearAllConfirmNode(h, { ...o, deleteMode: m })
       perMode[m] = { label: clearAllLabel(m), wording: clearAllConfirmWording(m), texts: texts(n) }
     }
@@ -154,6 +158,7 @@ function evalClearAllConfirm() {
       hasDanger: Object.prototype.hasOwnProperty.call(root.props || {}, 'data-bl-danger'),
       hasDlg: Object.prototype.hasOwnProperty.call(root.props || {}, 'data-bl-dlg'),
       texts: texts(root),
+      unknownTexts: texts(clearAllConfirmNode(h, { ...o, preview: { ...o.preview, unknownFiles: [{ name: 'unverified.dat', bytes: 3 }] } })),
       nodeCount: nodes.length,
       perMode,
     }
@@ -193,7 +198,7 @@ try {
   }
 
   // ③ 三档各选一次：POST /config → 真写 cache-config.json → 真跑 clean --dry-run
-  for (const m of ['permanent', 'recycle', 'smart']) {
+  for (const m of ['permanent', 'recycle']) {
     const r = await call('POST', '/api/bili-watch/config', { deleteMode: m })
     const cfg = readJson(join(depsDir, 'cache-config.json'))
     const dry = runLook(['clean', '--all', '--dry-run'])

@@ -27,9 +27,9 @@ const FORBIDDEN = ['rmSync(', 'process.platform', 'spawn(', 'execFileSync(']
 const ALLOW_FILES = {
   'rmSync(': [
     'index.js',                  // 宿主插件的迁移与清理收尾，删的是本插件自己的旧目录和半截迁移产物
-    'lib/cache-own.mjs',         // 归属判定通过后删本插件自己的缓存条目，删除策略的唯一落点
     'lib/cache-path.mjs',        // 缓存根初始化时清掉自己刚造的临时探测目录
     'lib/config.mjs',            // 配置写坏时把坏文件留档，只删本插件刚写的临时文件
+    'lib/frames.mjs',            // 新建账本兜底成功后清掉半截 .tmp，只删本插件刚写的临时文件
     'lib/runs.mjs',              // 历史运行记录轮转，只删本插件自己的 jsonl
     'lib/recycle.mjs',           // 三档删除策略统一落点（直删 / 回收站 / 智能档），外面不许再起一份
     'lib/source-cleanup.mjs',    // 通用 URL 下载产物「谁写谁删」，退出钩子收尾
@@ -64,37 +64,33 @@ const norm = (p) => p.split(sep).join('/')
 const LEGACY_KEYS = [
   "index.js|if (movedOld && copyVerified) { try { rmSync(bak, { recursive: true, force: true }) } catch {} }",
   "index.js|rmSync(DEPS_LOCK_FILE, { force: true })",
-  "index.js|rmSync(p, { recursive: true, force: true })",
   "index.js|rmSync(tmp2, { recursive: true, force: true })",
   "index.js|try { rmSync(bak, { recursive: true, force: true }) } catch {}",
   "index.js|try { rmSync(outFile, { force: true }) } catch {}",
   "index.js|try { rmSync(tmp, { recursive: true, force: true }) } catch {}",
   "index.js|try { rmSync(tmp, { recursive: true, force: true }) } catch {} // 上次迁到一半的残留",
   "index.js|try { rmSync(tmp2, { recursive: true, force: true }) } catch {}",
-  "lib/cache-own.mjs|try { rmSync(p, { recursive: true, force: true }); return null } catch (err) { return String(err?.message || err) }",
   "lib/cache-path.mjs|if (mine) { try { rmSync(dst, { force: true }) } catch {} }  // 清掉半份，源一个字节不动",
   "lib/cache-path.mjs|rmSync(probe, { force: true })",
   "lib/cache-path.mjs|rmSync(tmp, { force: true }) // 任何分支都不留 .tmp 残骸",
   "lib/config.mjs|try { rmSync(tmp, { force: true }) } catch {}",
+  "lib/frames.mjs|try { rmSync(tmp, { force: true }) } catch {}",
   "lib/exec.mjs|return execFileSync(bin, args, opts)",
   "lib/exec.mjs|return spawn(cmd, args, opts)",
   "lib/platform.mjs|return process.platform",
-  "lib/recycle.mjs|rmSync(e.path, { recursive: true, force: true })",
+  "lib/recycle.mjs|rmSync(e.path)",
   "lib/runs.mjs|try { rmSync(bak, { force: true }) } catch {}",
   "lib/source-cleanup.mjs|try { rmSync(dir, { recursive: true, force: true }) } catch {}",
   "scripts/fetch-deps.mjs|else rmSync(PART_STATE, { force: true })",
   "scripts/fetch-deps.mjs|if (cur && cur.pid === process.pid) rmSync(LOCK_FILE, { force: true })",
   "scripts/fetch-deps.mjs|if (existsSync(tmp)) rmSync(tmp, { force: true })",
-  "scripts/fetch-deps.mjs|rmSync(LOCK_FILE, { force: true })",
   "scripts/fetch-deps.mjs|rmSync(gp, { force: true })",
   "scripts/fetch-deps.mjs|rmSync(left.snapshotDir, { recursive: true, force: true })",
   "scripts/fetch-deps.mjs|rmSync(out, { force: true })",
   "scripts/fetch-deps.mjs|rmSync(p, { recursive: true, force: true })",
   "scripts/fetch-deps.mjs|rmSync(tmp, { force: true })",
-  "scripts/fetch-deps.mjs|rmSync(tmp, { recursive: true, force: true })",
   "scripts/fetch-deps.mjs|rmSync(tmpDir, { recursive: true, force: true })",
   "scripts/fetch-deps.mjs|rmSync(venv, { recursive: true, force: true })",
-  "scripts/fetch-deps.mjs|rmSync(zip, { force: true })",
   "tools/look.mjs|if (existsSync(LOGIN_KEY_FILE)) rmSync(LOGIN_KEY_FILE, { force: true })",
   "tools/look.mjs|rmSync(tmp, { recursive: true, force: true })",
   "tools/look.mjs|try { if (existsSync(LOGIN_KEY_FILE)) rmSync(LOGIN_KEY_FILE, { force: true }) } catch {}",
@@ -102,6 +98,10 @@ const LEGACY_KEYS = [
   "tools/look.mjs|try { rmSync(join(dir, e.name), { recursive: true, force: true }) } catch {}",
   "tools/look.mjs|try { rmSync(tmp, { recursive: true, force: true }) } catch {}",
   "tools/look.mjs|try { rmSync(wav, { force: true }) } catch {}",
+  "tools/look.mjs|try { rmSync(input, { recursive: true, force: true }) } catch {}",
+  "tools/look.mjs|try { rmSync(cacheTxtTmp, { force: true }) } catch {}",
+  "tools/look.mjs|rmSync(manifestPath, { force: true })",
+  "tools/look.mjs|for (const name of retired) rmSync(join(dir, name), { force: true })",
   "tools/verify.mjs|//     ① openSync(f,'r+') 持有写句柄后 rmSync(f)                    → 未抛",
   "tools/verify.mjs|//     ② 文件 chmod 0o444 后 rmSync(f)                              → 未抛",
   "tools/verify.mjs|//     ③ 子目录里的文件持句柄，rmSync(sub,{recursive:true})          → 未抛",
@@ -149,7 +149,13 @@ const LEGACY_KEYS = [
   "tools/verify.mjs|} finally { rmSync(tmpPath, { force: true }) }",
   "tools/verify.mjs|} finally { rmSync(dirA, { recursive: true, force: true }) }",
   "tools/verify.mjs|} finally { rmSync(dirB, { recursive: true, force: true }) }",
-  "tools/verify.mjs|} finally { rmSync(base, { recursive: true, force: true }) }"
+  "tools/verify.mjs|} finally { rmSync(base, { recursive: true, force: true }) }",
+  "tools/verify.mjs|try { rmSync(dir, { recursive: true, force: true }) } catch {}"
+]
+// 已获准位置的现行调用清单，只供独立逐行对账，不参与正常扫描时的豁免判定。
+// 安装器与模型卸载在同一处执行已确认的永久删除，并把底层错误交回调用方。
+const REVIEWED_KEYS = [
+  "lib/recycle.mjs|rmSync(path, { recursive, force: true })",
 ]
 const LEGACY = EMIT ? new Set() : new Set(LEGACY_KEYS)
 
@@ -200,7 +206,7 @@ if (DUMP) {
   // C317：把扫面口径与命中总数一并自报，判据拿守卫自己的真值做独立现抽，
   // 不许另抄一份 EXCLUDE/EXTS 常量（抄的那份会随守卫改动悄悄脱节）。
   console.log(JSON.stringify({
-    legacy: [...LEGACY], forbidden: FORBIDDEN, allowFiles: ALLOW_FILES,
+    legacy: [...LEGACY], reviewed: REVIEWED_KEYS, forbidden: FORBIDDEN, allowFiles: ALLOW_FILES,
     excludeDirs: EXCLUDE_DIRS, excludePaths: EXCLUDE_PATHS, exts: EXTS.source,
     self: SELF, hits: hits.length,
     productHits: face.productHits, judgeHits: face.judgeHits,

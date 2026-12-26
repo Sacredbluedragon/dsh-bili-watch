@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import vm from 'node:vm'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
+import { sanitizeLogLine } from '../../lib/diag.mjs'
 
 const HERE = import.meta.dirname
 const ROOT = join(HERE, '..', '..')
@@ -34,9 +35,10 @@ const scenes = {
   s2: { code: 7, err: '', outLog: 'curl: (7) Failed to connect to example.invalid', wholeLogHasSchannel: true },
   s3: { code: 35, err: '', outLog: '', wholeLogHasSchannel: false },
 }
-function runDownload(srcPath, scene) {
+async function runDownload(srcPath, scene) {
   const src = readFileSync(srcPath, 'utf8')
-  const body = sliceFn(src, "function download(url, out, label, depId = '') {")
+  const asyncSig = "async function download(url, out, label, depId = '') {"
+  const body = sliceFn(src, src.includes(asyncSig) ? asyncSig : "function download(url, out, label, depId = '') {")
   const logs = []
   const ctx = {
     process: { pid: 4242, env: {} },
@@ -45,13 +47,14 @@ function runDownload(srcPath, scene) {
     existsSync: () => false, rmSync: () => {}, writePartState: () => {},
     log: (s) => logs.push(String(s)),
     console: { log: (s) => logs.push('LOG ' + String(s)), error: (s) => logs.push('ERR ' + String(s)) },
+    sanitizeLogLine,
     curlBin: () => 'C:\\Windows\\System32\\curl.exe', curlBase: () => [],
     runLogged: () => ({ code: scene.code, out: '', err: scene.err, outLog: scene.outLog, error: null }),
     wholeLog: scene.wholeLogHasSchannel ? SC : '',
   }
-  vm.runInNewContext(body + `
+  await vm.runInNewContext(body + `
     globalThis.__hint = null;
-    try { download(url, out, label, depId) } catch (e) { globalThis.__hint = e.message }
+    (async () => { try { await download(url, out, label, depId) } catch (e) { globalThis.__hint = e.message } })()
   `, ctx, { timeout: 5000 })
   return { code: scene.code, err: scene.err, outLog: scene.outLog, wholeLogHasSchannel: scene.wholeLogHasSchannel, hint: ctx.__hint }
 }
@@ -64,8 +67,8 @@ try {
   writeFileSync(beforeSrc, execFileSync('git', ['show', '60fca8a:scripts/fetch-deps.mjs'], { cwd: ROOT, maxBuffer: 16 * 1024 * 1024 }))
   out.shaBefore = SHA(beforeSrc)
   for (const [name, scene] of Object.entries(scenes)) {
-    const a = runDownload(SRC, scene)
-    const b = runDownload(beforeSrc, scene)
+    const a = await runDownload(SRC, scene)
+    const b = await runDownload(beforeSrc, scene)
     out.scenes[name] = {
       after: { ...a, hitSchannel: String(a.hint || '').includes(HINT), has35: String(a.hint || '').includes(RESULT35) },
       before: { ...b, hitSchannel: String(b.hint || '').includes(HINT), has35: String(b.hint || '').includes(RESULT35) },

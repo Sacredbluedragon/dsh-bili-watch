@@ -15,6 +15,7 @@ import { manifestPathOf } from '../../lib/sheet-manifest.mjs'
 import { pictureOutPath } from '../../lib/default-out.mjs'
 // C233：cmdSheet 干跑段新增的 token 预算 helper，补真 lib 实现（不是恒值假桩）。
 import { budgetWarnLine, tokenEstimateLine } from '../../lib/sheet-token.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const look = join(root, 'tools', 'look.mjs')
@@ -36,14 +37,16 @@ const snapshot = (dir) => {
 }
 
 const tmp = mkdtempSync(join(tmpdir(), 'c224-'))
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cacheRoot = join(tmp, SPECIAL_ROOT_NAME)
 // 启动期台账先建好：这两份是**每条命令**都会写/追加的全局记录（migrate 根标记 + logRun 运行记录），
 // 不是 dry-run 短路写的。放进基线，判据只比「新增路径」；但 size 变化仍如实输出。
-mkdirSync(join(tmp, '_logs'), { recursive: true })
-writeFileSync(join(tmp, '.bili-watch-root'), 'seed')
-writeFileSync(join(tmp, '_logs', 'runs.jsonl'), '')
-mkdirSync(join(tmp, 'sheets'), { recursive: true })
-const env = { ...process.env, BILI_WATCH_CACHE: tmp }
-const before = snapshot(tmp)
+mkdirSync(join(cacheRoot, '_logs'), { recursive: true })
+writeFileSync(join(cacheRoot, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
+writeFileSync(join(cacheRoot, '_logs', 'runs.jsonl'), '')
+mkdirSync(join(cacheRoot, 'sheets'), { recursive: true })
+const env = { ...process.env, BILI_WATCH_CACHE: cacheRoot }
+const before = snapshot(cacheRoot)
 const runCli = (args) => {
   const r = spawnSync(process.execPath, [look, 'sheet', 'BV19dJQ6sE9F', ...args], { encoding: 'utf8', env, timeout: 30000 })
   return { rc: r.status, out: `${r.stdout || ''}${r.stderr || ''}` }
@@ -54,18 +57,18 @@ const shortCircuitPresent = src.includes('  if (opts.dryRun) {')
 const cliSkipped = !shortCircuitPresent
 const withDur = cliSkipped ? { rc: null, out: 'skipped：短路被摘，避免联网' } : runCli(['--dry-run', '--dur', '123', '--grid', '4x4'])
 const noDur = cliSkipped ? { rc: null, out: 'skipped：短路被摘，避免联网' } : runCli(['--dry-run'])
-const after = snapshot(tmp)
+const after = snapshot(cacheRoot)
 const pathsOf = (arr) => arr.map((x) => x.split(':')[0])
 const beforePaths = new Set(pathsOf(before))
 // 只算「新增路径」：台账 append 会让 size 变，但不是新文件，也不属短路行为。
 const newFiles = pathsOf(after).filter((p) => !beforePaths.has(p))
 const changedFiles = after.filter((x) => !before.includes(x)).map((x) => x.split(':')[0]).filter((p) => beforePaths.has(p))
 // 咬合：豁免不能是纸老虎 —— 注入一张假拼图，快照必须抓得到它。
-writeFileSync(join(tmp, 'sheets', '__c224_injection.jpg'), 'x')
-const injected = snapshot(tmp)
+writeFileSync(join(cacheRoot, 'sheets', '__c224_injection.jpg'), 'x')
+const injected = snapshot(cacheRoot)
 const injectionCaught = pathsOf(injected).filter((p) => !beforePaths.has(p)).includes('sheets/__c224_injection.jpg')
-const outJpg = join(tmp, 'sheets', 'BV19dJQ6sE9F-p1-4x4.jpg')
-const outManifest = join(tmp, 'sheets', 'BV19dJQ6sE9F-p1-4x4.manifest.json')
+const outJpg = join(cacheRoot, 'sheets', 'BV19dJQ6sE9F-p1-4x4.jpg')
+const outManifest = join(cacheRoot, 'sheets', 'BV19dJQ6sE9F-p1-4x4.manifest.json')
 
 // 原样切出 cmdSheet 开头到 grabFrames 调用（含），在 vm 里跑一次 dryRun=true。
 // 锚点一律从 bodyStart 起找：短路被摘时 dryAt 会是 -1，若拿它当起点会命中别处的
@@ -88,6 +91,12 @@ const sandbox = {
   join: (...a) => a.join('/'),
   cacheDir: () => '<TMP>',
   artifactOut: (filename, explicitOut) => String(pictureOutPath({ cfg: {}, env: {}, cacheDir: '<TMP>', filename, explicitOut })).replace(/\\/g, '/'),
+  // 1712 批次C：cmdSheet dry-run 段新增的纯落点桩（本夹具只验三零/短路，不验落点值）。
+  sheetDir: () => '<TMP>/<BV>/sheets',
+  bvDirOf: () => '<TMP>/<BV>',
+  sheetTmpDir: () => '<TMP>/<BV>/_tmp/sheet-4x4',
+  substripTmpDir: () => '<TMP>/<BV>/_tmp/substrip',
+  unitTmpRoot: () => '<TMP>/<BV>/_tmp',
   budgetWarnLine: (t, b) => budgetWarnLine(t, b),
   tokenEstimateLine: (t) => tokenEstimateLine(t),
   warn: () => {},

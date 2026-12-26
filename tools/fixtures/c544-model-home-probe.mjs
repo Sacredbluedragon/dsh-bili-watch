@@ -28,12 +28,16 @@ const mkHome = (name, kind) => {
   if (kind === 'absent') return home
   mkdirSync(join(home, 'hub'), { recursive: true }) // empty = hub 在但没有 models-- 目录
   if (kind === 'empty') return home
-  const snap = join(home, 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'rev')
+  const repoDir = join(home, 'hub', 'models--Systran--faster-whisper-small')
+  const snap = join(repoDir, 'snapshots', 'rev')
+  mkdirSync(join(repoDir, 'refs'), { recursive: true })
+  writeFileSync(join(repoDir, 'refs', 'main'), 'rev', 'utf8')
   mkdirSync(snap, { recursive: true })
   bigFile(join(snap, 'model.bin'), kind === 'complete' ? REAL_BYTES : 1024)
   if (kind !== 'missing-file') {
     writeFileSync(join(snap, 'config.json'), '{}', 'utf8')
     writeFileSync(join(snap, 'tokenizer.json'), '{}', 'utf8')
+    writeFileSync(join(snap, 'vocabulary.txt'), 'v', 'utf8')
   }
   return home
 }

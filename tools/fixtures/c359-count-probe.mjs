@@ -16,7 +16,7 @@ const roots = []
 const build = () => {
   const root = mkdtempSync(join(tmpdir(), 'bw-c359-'))
   roots.push(root)
-  writeFileSync(join(root, '.bili-watch-root'), 'mark')
+  writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   // 三个 own 散文件：都在固定产物名单里，分类入口直接短路，不掺任何用户文件。
   for (const n of NAMES) writeFileSync(join(root, n), 'x')
   return root

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as paramsNs from '../../lib/params.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 // 命名空间 + 可选调用：实现未落地时夹具仍能把主态实验跑完（只是纯函数那组为 undefined），
 // 不把「脚本崩」伪装成「判据红」。夹具 stdout 与 stderr 会被拼起来当 JSON 解析，禁止写调试输出。
@@ -44,7 +45,7 @@ function seed(dir) {
   writeFileSync(join(dir, 'frames', 'manifest.json'), '{"files":[]}\n')
   writeFileSync(join(dir, 'frames', `${BV}-01.jpg`), 'D'.repeat(444))
   writeFileSync(join(dir, USER), 'U'.repeat(55))
-  writeFileSync(join(dir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 
 /**
@@ -86,6 +87,8 @@ function run(look, args, cache) {
  * 命令启动阶段不会被改写；多一轮预热反而会在修前形态下先把哨兵删光，证据失真。
  */
 function experiment(look, cache) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache)
   const before = snap(cache)
   const dry = run(look, ['clean', '--dry-run'], cache)
@@ -133,8 +136,8 @@ try {
   }
 
   // ① 删除类命令还在、但参数表声明不再支持 --dry-run：应当 rc=2 拒绝，一个字节不删。
-  const CLEAN_NEW = "clean: { accepts: ['dry-run', 'force-unknown', 'all', 'permanent', 'recycle', 'smart'], deletes: true"
-  const CLEAN_OLD = "clean: { accepts: ['force-unknown', 'all', 'permanent', 'recycle', 'smart'], deletes: true"
+  const CLEAN_NEW = "clean: { accepts: ['dry-run', 'force-unknown', 'all', 'permanent', 'recycle', 'smart', 'scope', 'scope-extra'], deletes: true"
+  const CLEAN_OLD = "clean: { accepts: ['force-unknown', 'all', 'permanent', 'recycle', 'smart', 'scope', 'scope-extra'], deletes: true"
   result.reject = { built: false }
   if (replaceOnce(paramsPath, CLEAN_NEW, CLEAN_OLD)) {
     result.reject = { built: true, ...experiment(treeLook, join(tmp, 'cache-r')) }
@@ -142,7 +145,7 @@ try {
 
   // ② 再把拒绝守卫与干跑传递一并摘掉：等价于修前形态，应当重新变成「打一行 ⚠ 后真删」。
   const REJECT_LINE = 'const DRY_RUN_REJECT = unsupportedDryRun(cmd, argv)'
-  const CALL_NEW = 'removeOwned(cacheDir(), { dryRun, mode })'
+  const CALL_NEW = 'removeOwned(cacheDir(), { dryRun, mode, ttlMs: lockTtlMs() })'
   const CALL_OLD = 'removeOwned(cacheDir())'
   let mutated = false
   if (result.reject.built) {

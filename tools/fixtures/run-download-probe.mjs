@@ -31,7 +31,7 @@ const src = readFileSync(file, 'utf8')
 
 const start = src.indexOf('function runDownload(target) {')
 if (start < 0) { console.error('PROBE-BROKEN: 没找到 runDownload 定义'); process.exit(2) }
-const end = src.indexOf('\n}\n', start)
+const end = src.indexOf(src.includes('\r\n') ? '\r\n}\r\n' : '\n}\n', start)
 if (end < 0 || end < start) { console.error('PROBE-BROKEN: 没找到函数结尾（行首 } 不存在？）'); process.exit(2) }
 const body = src.slice(start, end + 3)
 if (!body.includes('function runDownload')) { console.error('PROBE-BROKEN: 切出来的函数体不对'); process.exit(2) }
@@ -41,7 +41,7 @@ if (!body.includes('function runDownload')) { console.error('PROBE-BROKEN: 切�
 //   那是探针没跟上函数的新依赖，不是被测代码坏了。切片方式与上面同一套。
 const cStart = src.indexOf('function downloadConflict(target, running) {')
 if (cStart < 0) { console.error('PROBE-BROKEN: 没找到 downloadConflict 定义'); process.exit(2) }
-const cEnd = src.indexOf('\n}\n', cStart)
+const cEnd = src.indexOf(src.includes('\r\n') ? '\r\n}\r\n' : '\n}\n', cStart)
 if (cEnd < 0) { console.error('PROBE-BROKEN: downloadConflict 没有行首 } 收尾'); process.exit(2) }
 const conflictBody = src.slice(cStart, cEnd + 3)
 if (!conflictBody.includes('function downloadConflict')) { console.error('PROBE-BROKEN: 切出来的 downloadConflict 不对'); process.exit(2) }
@@ -66,10 +66,14 @@ const stub = `
   //   有没有把 shell / electron / runAsNode 三个字段写全。
   const __logLines = []
   const appendFileSync = (_p, s) => { __logLines.push(String(s)) }
+  // K4-B E05-F02：宿主 download.log 追加改走 lib/log-tail.mjs 的 appendBoundedLog。
+  const appendBoundedLog = (_p, s) => { __logLines.push(String(s)); return { trimmed: false, size: String(s).length } }
   // runDownload 现在会 stat 一下 outLog（判「本次输出全空」），桩里给个稳定值。
   const statSync = () => ({ size: 0 })
   const openSync = () => 3
   const closeSync = () => {}
+  const writeSync = () => {}
+  const sanitizeLogLine = (s) => String(s ?? '')
   let __spawnOpt = null
   const spawn = (cmd, args, opt) => { __spawnOpt = opt; return { pid: 4242, on(){}, once(){}, unref(){} } }
   // C227-B：函数体现在调的是不同名别名，桩跟着改名（仍是同一个桩，调用次数/参数照收）。

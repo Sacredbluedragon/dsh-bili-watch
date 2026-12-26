@@ -1,3 +1,4 @@
+import { cacheActionBody, fullClearBody } from './cache-panel-action-body.mjs'
 // C348–C351 共用取证夹具：0.4.11 清空 P0 + 两按钮 + 三数 + _logs 归属。
 // 在临时目录造真缓存根，真跑 lib/cache-own.mjs 的 previewAll / removeAllOwned /
 // removeOwned / cacheBreakdown / isOwnedEntry —— 不读源码猜结论，也不 mock 被测函数。
@@ -25,7 +26,7 @@ const put = (rel, body = 'x') => {
 
 const out = { fatal: null }
 try {
-  put('.bili-watch-root', 'mark')
+  put('.bili-watch-root', JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   // 形态 1：BV 目录含 <kind>.json（0.4.10 结构化副本）
   put('BV13hWj68ELy/meta.json', JSON.stringify({ bv: 'BV13hWj68ELy', files: [] }))
   put('BV13hWj68ELy/text.txt', 'hello')
@@ -74,21 +75,19 @@ try {
   // 两按钮对函数：静态接线（谁绑到哪个函数）+ 两个函数各自发的 body
   const btnClean = /'data-bl-clean-now':\s*'',\s*onClick:\s*(\w+)/.exec(clientSrc)
   const btnAll = /'data-bl-clear-all':\s*'',\s*onClick:\s*(\w+)/.exec(clientSrc)
-  const fnBody = (name) => {
-    const at = clientSrc.indexOf(`const ${name} = async`)
-    if (at < 0) return ''
-    const end = clientSrc.indexOf('\n      }', at)
-    return end > at ? clientSrc.slice(at, end) : ''
-  }
+  const cleanExecute = /'data-bl-manual-execute':[^\r\n]*onClick:\s*(\w+)/.exec(clientSrc)
+  const manualOpener = /const openManualClean = \(\) => \{([\s\S]*?)\r?\n      \}/.exec(clientSrc)?.[1] || ''
+  const allBody = cacheActionBody(clientSrc, btnAll?.[1], 'openCachePreview', 'true, false')
   out.buttons = {
     cleanFn: btnClean ? btnClean[1] : '',
     allFn: btnAll ? btnAll[1] : '',
-    cleanBody: fnBody(btnClean ? btnClean[1] : ''),
-    allBody: fnBody(btnAll ? btnAll[1] : ''),
+    cleanBody: cacheActionBody(clientSrc, cleanExecute?.[1], 'runCacheAction', "'clear'"),
+    manualOpensDialog: btnClean?.[1] === 'openManualClean' && /setCacheDlg\('manual'\)/.test(manualOpener) && !manualOpener.includes('jpost'),
+    allBody,
     // 两步确认：「彻底清空」按钮只打开确认框（openClearAll），真正发请求的是确认时的 doClearAll。
     //   判据必须跟到确认函数，不能只看按钮 onClick 那一个函数。
-    confirmBody: fnBody('doClearAll'),
-    allOpensDialog: /setDlg\('clearAll'\)/.test(fnBody(btnAll ? btnAll[1] : '')),
+    confirmBody: fullClearBody(clientSrc),
+    allOpensDialog: /setCacheDlg\('clearAll'\)/.test(allBody),
     // 反向：两个按钮接同一个函数 = 0730 段写反的那个错
     sameFn: !!btnClean && !!btnAll && btnClean[1] === btnAll[1],
     // 三数渲染位

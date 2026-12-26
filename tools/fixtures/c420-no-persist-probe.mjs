@@ -22,16 +22,14 @@ import { dirname, join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { initCachePath, videoDir } from '../../lib/cache-path.mjs'
 import { PROVEN_TOOL_TXT_RE } from '../../lib/consts.mjs'
+import { SLASH_COMMAND_NAMES } from '../../lib/host-commands.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const IDX = join(ROOT, 'index.js')
 const src = readFileSync(IDX, 'utf8')
 
-// ── 从 index.js 源码原样取 COMMANDS 数组字面量（不抄一份）────────────────────────
-const commandsM = /^const COMMANDS = (\[[^\n]*\])/m.exec(src)
-if (!commandsM) throw new Error('index.js 取不到 COMMANDS 字面量')
-const COMMANDS = eval(commandsM[1])
+// 斜杠命令白名单直接取同源声明模块（不抄一份）；lookup 的早退判据与 index.js 共用。
 
 // ── fnBody / runOriginal：口径同 c383-tool-probe.mjs ────────────────────────────
 function fnBody(s, name) {
@@ -90,7 +88,7 @@ try {
     runLook: async () => ({ code: 0, out: 'OK-成功输出', err: '' }),
     writeLastRun: () => {},
     extractWrittenPath: () => null,
-    COMMANDS,
+    SLASH_COMMAND_NAMES,
     TOOL_FILE_SEQ: 0,
     NEXT_STEP_PREFIX: '▶ 下一步：',
   }

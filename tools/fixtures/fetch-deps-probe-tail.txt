@@ -22,7 +22,87 @@ function unpackFakes(dest) {
   writeFileSync(join(d, 'ffprobe'), 'fake-ffprobe')
 }
 
-if (PROBE_MODE === 'ffmpeg-html') {
+// 异步迁移（A 批第 2 段）后解压走 runLogged → spawnAsync，不再是同步 run：
+//   只拦外部 tar 子进程（-xJf），用假子进程产出/结束事件走原样 runLogged 的实时脱敏落盘链；
+//   其它命令仍交给真实 spawn，避免只桩旧 run 导致探针里启动真实 tar.exe。
+const REAL_GET_BUILTIN = process.getBuiltinModule.bind(process)
+const QUOTE_FAKES = ['FAKE-DQ-7001', 'FAKE-SQ-7002', 'FAKE-WS-7003', 'FAKE-EQ-7004', 'FAKE-EQ-7005', 'FAKE-ESC-7006', 'FAKE-ESC-7007']
+const QUOTE_URL = `https://mirror.invalid/ffmpeg.tar.xz?a=token="FAKE-DQ-7001"&b=token='FAKE-SQ-7002'&c=token = "FAKE-WS-7003"&d=token="FAKE-EQ-7004'x"&e=token='FAKE-EQ-7005"y'&f=token="FAKE-ESC-7006\\"z"&g=token='FAKE-ESC-7007\\'w'`
+process.getBuiltinModule = (id) => {
+  const mod = REAL_GET_BUILTIN(id)
+  if (id !== 'node:child_process') return mod
+  return {
+    ...mod,
+    spawn: (cmd, args, opts) => {
+      if (PROBE_MODE === 'ffmpeg-quote' && /curl/i.test(String(cmd))) {
+        const child = new (REAL_GET_BUILTIN('node:events').EventEmitter)()
+        child.pid = 4243
+        child.stdout = new (REAL_GET_BUILTIN('node:stream').PassThrough)()
+        child.stderr = new (REAL_GET_BUILTIN('node:stream').PassThrough)()
+        child.kill = () => {}
+        setTimeout(() => {
+          // 故意把引号 KV 拆到块边界两侧，stdout/stderr 交错；runLogged 必须逐路保完整再脱敏。
+          child.stdout.write(Buffer.from('curl OUT token="FAKE-DQ-'))
+          child.stderr.write(Buffer.from("curl ERR token='FAKE-SQ-7002'\n"))
+          child.stdout.write(Buffer.from('7001" tail\n'))
+          child.stderr.write(Buffer.from('curl ERR2 token = "FAKE-WS-'))
+          child.stdout.write(Buffer.from('last stdout line\n'))
+          child.stderr.write(Buffer.from('7003" end\r\n'))
+          child.stdout.write(Buffer.from("curl OUT3 token=\"FAKE-EQ-7004'x\" tail\n"))
+          child.stderr.write(Buffer.from("curl ERR3 token='FAKE-EQ-7005\"y'\n"))
+          child.stdout.write(Buffer.from("curl OUT4 token=\"FAKE-ESC-7006\\\"z\" tail\n"))
+          child.stderr.write(Buffer.from("curl ERR4 token='FAKE-ESC-7007\\'w'\n"))
+          child.stdout.end()
+          child.stderr.end()
+          setTimeout(() => child.emit('close', 7, null), 15)
+        }, 10)
+        return child
+      }
+      if (!args || args[0] !== '-xJf') return mod.spawn(cmd, args, opts)
+      const cIdx = args.indexOf('-C')
+      unpackFakes(cIdx >= 0 ? args[cIdx + 1] : args[3])
+      const child = new (REAL_GET_BUILTIN('node:events').EventEmitter)()
+      child.pid = 4242
+      child.stdout = new (REAL_GET_BUILTIN('node:stream').PassThrough)()
+      child.stderr = new (REAL_GET_BUILTIN('node:stream').PassThrough)()
+      child.kill = () => {}
+      queueMicrotask(() => {
+        child.stdout.end()
+        child.stderr.end()
+        child.emit('close', 0, null)
+      })
+      return child
+    },
+  }
+}
+
+if (PROBE_MODE === 'ffmpeg-quote') {
+  // 第 3 轮：带引号 KV 凭据三出口（终端 stderr / download.log / download.out.log）。
+  // 隔离环境、合成假值、不联网：curl 子进程由上面的 spawn 桩模拟。
+  process.env.BILI_WATCH_FFMPEG_URL = QUOTE_URL
+  const termLines = []
+  const realErr = console.error
+  console.error = (...a) => { const s = a.map(String).join(' '); termLines.push(s); realErr(...a) }
+  try {
+    await ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
+    say('RESULT', 'ok')
+  } catch (e) {
+    say('RESULT', `throw:${e.message}`)
+  } finally {
+    console.error = realErr
+  }
+  const dlLog = join(DEPS, 'download.log')
+  const outLog = join(DEPS, 'download.out.log')
+  const dlText = existsSync(dlLog) ? readFileSync(dlLog, 'utf8') : ''
+  const outText = existsSync(outLog) ? readFileSync(outLog, 'utf8') : ''
+  const leaks = (s) => QUOTE_FAKES.filter((x) => s.includes(x))
+  for (const [name, text] of [['DL', dlText], ['OUT', outText], ['TERM_STDERR', termLines.join('\n')]]) {
+    say(`${name}_LEAKS`, leaks(text).join(','))
+    say(`${name}_HAS_REDACTED`, String(text.includes('[redacted]')))
+    say(`${name}_MAXLEN`, String(Math.max(0, ...text.split('\n').map((l) => l.length))))
+    say(`${name}_HAS_CR`, String(text.includes('\r')))
+  }
+} else if (PROBE_MODE === 'ffmpeg-html') {
   // C56：镜像回了一张 HTML 错误页。download 照实写进去（这就是 curl exit 0 拿到的字节），
   //   tar 拒绝它（真 tar 的行为由 verify.mjs 侧单独真跑一次校准）。
   download = (url, out) => {
@@ -33,7 +113,7 @@ if (PROBE_MODE === 'ffmpeg-html') {
     return REAL_RUN(cmd, args)
   }
   try {
-    ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
+    await ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
     say('RESULT', 'ok')
   } catch (e) {
     say('RESULT', `throw:${e.message}`)
@@ -52,7 +132,7 @@ if (PROBE_MODE === 'ffmpeg-html') {
     return REAL_RUN(cmd, args)
   }
   try {
-    ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
+    await ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
     say('RESULT', 'ok')
   } catch (e) {
     say('RESULT', `throw:${e.message}`)
@@ -75,7 +155,7 @@ if (PROBE_MODE === 'ffmpeg-html') {
     return REAL_RUN(cmd, args)
   }
   try {
-    ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
+    await ensureFfmpegLinux(join(PROBE_DIR, 'ffmpeg'), join(PROBE_DIR, 'ffprobe'))
     say('RESULT', 'ok')
   } catch (e) {
     say('RESULT', `throw:${e.message}`)
@@ -84,7 +164,7 @@ if (PROBE_MODE === 'ffmpeg-html') {
   // C57①：venv 里没有 pip、没有 ensurepip，get-pip.py 也取不到（离线/被墙）。
   run = () => ({ code: 1, out: '', err: 'no module named pip' })
   download = () => { throw new Error('TEST: 网络已桩掉') }
-  say('RESULT', String(bootstrapPip(join(PROBE_DIR, 'fake-python'))))
+  say('RESULT', String(await bootstrapPip(join(PROBE_DIR, 'fake-python'))))
 } else if (PROBE_MODE === 'move-venv') {
   // C57②：半成品 venv 必须真的被改名留档（不是只在屏幕上说一句）。
   const venv = join(PROBE_DIR, '.venv-asr')
@@ -103,14 +183,15 @@ if (PROBE_MODE === 'ffmpeg-html') {
   bootstrapPip = () => true
   pipInstall = () => ({ code: 0, out: '', err: '' })
   run = (cmd, args) => {
-    if (args[0] === '-c' && String(args[1] || '').startsWith('import ')) return { code: 1, out: '', err: 'ModuleNotFoundError' }
+    const ci = (args || []).indexOf('-c')
+    if (ci >= 0 && String(args[ci + 1] || '').startsWith('import ')) return { code: 1, out: '', err: 'ModuleNotFoundError' }
     return { code: 0, out: '', err: '' }
   }
   const venv = join(PROBE_DIR, '.venv-asr')
   mkdirSync(venv, { recursive: true })
   writeFileSync(join(venv, 'marker'), 'x')
   try {
-    ensureVenv(venv, 'faster_whisper', ['faster-whisper==1.2.1'])
+    await ensureVenv(venv, 'faster_whisper', ['faster-whisper==1.2.1'])
     say('RESULT', 'ok')
   } catch (e) {
     say('RESULT', `throw:${e.message}`)

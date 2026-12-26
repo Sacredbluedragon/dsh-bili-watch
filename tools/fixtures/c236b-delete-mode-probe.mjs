@@ -8,13 +8,15 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync, rmSync, copyFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { recycleBinCount, deletePaths, isImportant, normalizeDeleteMode } from '../../lib/recycle.mjs'
+import { basename, dirname, join, relative } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { deletePaths, isImportant, normalizeDeleteMode } from '../../lib/recycle.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const LOOK = join(ROOT, 'tools', 'look.mjs')
+const STUB = pathToFileURL(join(HERE, 'c236b-recycle-stub.mjs')).href
 const tmp = mkdtempSync(join(tmpdir(), 'c236b-'))
 const MARK = '.bili-watch-root'
 const BV = 'BV19dJQ6sE9F'
@@ -43,7 +45,7 @@ function seed(dir, opts = {}) {
     writeFileSync(join(dir, 'BV28dJQ6sE9A', 'meta.json'), JSON.stringify({ bv: 'BV28dJQ6sE9A' }) + '\n')
     writeFileSync(join(dir, 'BV28dJQ6sE9A', 'asr.txt'), 'T'.repeat(77))
   }
-  writeFileSync(join(dir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 
 /** 逐项快照：相对路径 → 类型 / 大小 / 内容 sha256。排除标记与运行日志目录。 */
@@ -82,25 +84,35 @@ function totals(dir) {
   return { count, bytes }
 }
 
-const run = (look, args, cache) => {
-  const r = spawnSync(process.execPath, [look, ...args], {
-    cwd: ROOT, env: mkEnv(cache), encoding: 'utf8', timeout: 120000,
+/** 每个 CLI 实验的回收站探针日志：CLI 子进程走 stub，把每次 recycle 记到这里，判据直接数，绝不碰系统回收站。
+ *  probeLog 必须放在 cache 之外（放里面会被 totals/snap 当成残留条目，污染计数）。 */
+const run = (look, args, cache, probeLog, recycleMod) => {
+  const env = { ...mkEnv(cache), BILI_WATCH_RECYCLE_PROBE_LOG: probeLog }
+  if (recycleMod) env.BILI_WATCH_RECYCLE_MODULE = pathToFileURL(recycleMod).href
+  const r = spawnSync(process.execPath, ['--import', STUB, look, ...args], {
+    cwd: ROOT, env, encoding: 'utf8', timeout: 120000,
   })
-  return { rc: r.status, out: String(r.stdout || ''), err: String(r.stderr || '') }
+  let calls = 0
+  try { calls = readFileSync(probeLog, 'utf8').split(/\r?\n/).filter(Boolean).length } catch {}
+  return { rc: r.status, out: String(r.stdout || ''), err: String(r.stderr || ''), recycleCalls: calls }
 }
 
 /** 一组 CLI 实验：造树 → 快照 → 干跑 → 快照 → 真删 → 快照；回收站计数前后各一次。 */
 function experiment(look, cache, args, opts = {}) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache, opts)
   const before = totals(cache)
   const snapBefore = snap(cache)
-  const dry = run(look, ['clean', '--all', '--dry-run', ...args], cache)
+  const probeLog = join(dirname(cache), `.probe-recycle-${basename(cache)}.jsonl`)
+  try { rmSync(probeLog, { force: true }) } catch {}
+  const dry = run(look, ['clean', '--all', '--dry-run', ...args], cache, probeLog, opts.recycleMod)
   const snapDry = snap(cache)
-  const binBefore = recycleBinCount(cache)
-  const real = run(look, ['clean', '--all', ...args], cache)
-  const binAfter = recycleBinCount(cache)
+  const real = run(look, ['clean', '--all', ...args], cache, probeLog, opts.recycleMod)
   const snapAfter = snap(cache)
-  return { before, after: totals(cache), snapBefore, snapDry, snapAfter, dry, real, binBefore, binAfter }
+  // 回收站证据不再读系统回收站（夹具进程查它会污染/受他人状态干扰），改用 CLI 子进程
+  //   stub probe 记下的 recycle 调用数：permanent 应 0、recycle/smart 应等于清掉的项数。
+  return { before, after: totals(cache), snapBefore, snapDry, snapAfter, dry, real }
 }
 
 const result = {}
@@ -110,7 +122,7 @@ try {
 
   result.main = experiment(LOOK, join(tmp, 'cache-main'), ['--permanent'])
   result.recycle = experiment(LOOK, join(tmp, 'cache-recycle'), ['--recycle'])
-  result.smart = experiment(LOOK, join(tmp, 'cache-smart'), ['--smart'], { smart: true })
+  result.smartAlias = experiment(LOOK, join(tmp, 'cache-smart-alias'), ['--smart'])
   // 常规 clean（不带 --all）不许把用户误放的文件删掉：底线不能被「强制」冲掉。
   result.conservative = experiment(LOOK, join(tmp, 'cache-conservative'), ['--permanent'], { userFile: true })
 
@@ -136,19 +148,19 @@ try {
   }
   const e1 = mk('overflow.txt', 20)
   result.overflow = { ...deletePaths([e1], { mode: 'recycle', root: stubRoot, probe: overflowProbe }), stillThere: existsSync(e1.path) }
-  const e2 = mk('fallback.txt', 20)
-  result.fallback = { ...deletePaths([e2], { mode: 'recycle', root: stubRoot, probe: failProbe }), stillThere: existsSync(e2.path) }
+  const e2 = mk('api-fail.txt', 20)
+  // 退役 fallback 字段后，回收 API 失效只进 failed；分组名按失效面叫 apiFail，hasFallbackKey 供判据断旧字段已撤。
+  const fbResult = deletePaths([e2], { mode: 'recycle', root: stubRoot, probe: failProbe })
+  result.apiFail = { ...fbResult, hasFallbackKey: 'fallback' in fbResult, stillThere: existsSync(e2.path) }
   // Windows 单文件名 >255 直接造不出来；判据要验的是「代码不把长路径当成功」，
   //   所以注入一个总长 >260 的路径形态（不落盘），看它有没有被记进 failed。
   const longPath = join(stubRoot, 'd'.repeat(90), 'e'.repeat(90), 'f'.repeat(90), 'g.txt')
   const e3 = { path: longPath, name: 'g.txt', rel: 'd/e/f/g.txt', files: 1, bytes: 20 }
   result.longPath = { pathLen: longPath.length, ...deletePaths([e3], { mode: 'recycle', root: stubRoot, probe: okProbe }), stillThere: false }
-  // smart 档的「重要进 / 非重要不进」用确定性桩分开判：真回收站只记总项数，
-  //   看不出哪一条被送进去。这里让桩逐条记 path。
+  // smart 归一为 recycle：确定性桩让每条都进回收站（全量，不再分流）。
   const sent = []
   const splitProbe = { ...okProbe, recycle: (p) => { sent.push(p); return { ok: true } } }
   const mix = [mk('asr.txt', 20), mk('frame.jpg', 20), mk('frames-dl', 20)]
-  // 桩不真删文件，removed 只反映模式分支；断言的是 sent 里有哪些。
   const split = deletePaths(mix.map((e) => ({ ...e, rel: e.name })), { mode: 'smart', root: stubRoot, probe: splitProbe })
   result.smartSplit = { ...split, sent: sent.map((p) => p.replace(/\\/g, '/').split('/').pop()) }
   result.modes = {
@@ -194,12 +206,13 @@ try {
     writeFileSync(file, s.replace(from, to), 'utf8')
     return true
   }
-  const a = replaceOnce(lookPath, "const mode = normalizeDeleteMode(override || cfgMode)", "const mode = 'permanent'")
+  // deleteMode 接线归并到 resolveCleanDeleteMode 后，修前态扰动锚点跟着改：把归一结果写死成 permanent。
+  const a = replaceOnce(lookPath, "const mode = dm.mode", "const mode = 'permanent'")
   const b = replaceOnce(lookPath,
-    'const cleared = all\n        ? removeAllOwned(cacheDir(), { dryRun, mode })\n        : removeOwned(cacheDir(), { dryRun, mode })',
+    'const cleared = all\n        ? removeAllOwned(cacheDir(), { dryRun, mode })\n        : removeOwned(cacheDir(), { dryRun, mode, ttlMs: lockTtlMs() })',
     'const cleared = removeOwned(cacheDir(), { dryRun, mode })')
   result.pre = { built: a && b }
-  if (a && b) result.pre = { built: true, ...experiment(join(tree, 'tools', 'look.mjs'), join(tmp, 'cache-pre'), ['--recycle']) }
+  if (a && b) result.pre = { built: true, ...experiment(join(tree, 'tools', 'look.mjs'), join(tmp, 'cache-pre'), ['--recycle'], { recycleMod: join(tree, 'lib', 'recycle.mjs') }) }
 } catch (e) {
   result.error = String(e?.stack || e?.message || e)
 } finally {

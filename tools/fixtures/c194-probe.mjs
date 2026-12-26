@@ -16,6 +16,7 @@ import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '../..')
@@ -97,9 +98,10 @@ const baseEnv = (over) => {
 
 function mkRoot(tag, { liveLock = false, blocked = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'bw-c194-' + tag + '-'))
-  const home = join(root, 'home'), deps = join(root, 'deps'), cache = join(root, 'cache')
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  const home = join(root, 'home'), deps = join(root, 'deps'), cache = join(root, SPECIAL_ROOT_NAME)
   for (const d of [home, deps, cache]) mkdirSync(d, { recursive: true })
-  writeFileSync(join(cache, '.bili-watch-root'), '')
+  writeFileSync(join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   // 关掉启动期的自动清理：bootCache 会删老文件，干扰哨兵与计数器基线。
   writeFileSync(join(deps, 'cache-config.json'), JSON.stringify({ days: 7, maxMb: 2048, autoClean: false }))
   const bv = join(cache, 'BV1aaaaaaaaa')

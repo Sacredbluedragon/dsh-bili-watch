@@ -10,12 +10,14 @@ import vm from 'node:vm'
 import { TUNING_DEFS, normalizeTuning } from '../../lib/tuning.mjs'
 import { tokenBudgetOf, budgetWarnLine, tokenEstimateLine } from '../../lib/sheet-token.mjs'
 import { sheetPlan, parseGrid } from '../../lib/sheet-plan.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const LOOK = join(ROOT, 'tools', 'look.mjs')
 const tmp = mkdtempSync(join(tmpdir(), 'c233-'))
-const cache = join(tmp, 'cache')
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cache = join(tmp, SPECIAL_ROOT_NAME)
 const deps = join(tmp, 'deps')
 mkdirSync(deps, { recursive: true })
 const BV = 'BV19dJQ6sE9F'
@@ -103,7 +105,13 @@ try {
     join: (...a) => a.join('/'), dirname: (p) => String(p).split('/').slice(0, -1).join('/'),
     cacheDir: () => '<TMP>', atTagOf: (s) => String(s),
     sheetPlan, parseGrid, manifestPathOf: (p) => String(p).replace(/\.jpg$/, '.manifest.json'),
-    artifactOut: (f, e) => e || `<TMP>/sheets/${f}`,
+    artifactOut: (f, e) => e || `<TMP>/<BV>/sheets/${f}`,
+    // 1712 批次C：cmdSheet dry-run 段新增的纯落点桩（本夹具只验 token 行，不验落点值）。
+    sheetDir: () => '<TMP>/<BV>/sheets',
+    bvDirOf: () => '<TMP>/<BV>',
+    sheetTmpDir: () => '<TMP>/<BV>/_tmp/sheet-3x3',
+    substripTmpDir: () => '<TMP>/<BV>/_tmp/substrip',
+    unitTmpRoot: () => '<TMP>/<BV>/_tmp',
     budgetWarnLine, tokenEstimateLine, warn: () => {},
     grabFrames: async () => { throw new Error('走到抽帧（切片按预期到此为止）') },
   }

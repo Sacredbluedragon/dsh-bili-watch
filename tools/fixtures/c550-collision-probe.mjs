@@ -8,6 +8,7 @@ import { join, dirname, basename } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TREE = join(HERE, '..', '..')
@@ -53,8 +54,8 @@ try {
     worker.once('message', resolve); worker.once('error', reject)
   })
   out.bv = bv
-  // 真实落点根：initCachePath 在外部 cache 下再拼一层 bili-watch-cache。
-  const root = join(cache, 'bili-watch-cache')
+  // 真实落点根：initCachePath 在外部 cache 下再拼一层专用名（与产品 SPECIAL_ROOT_NAME 同源）。
+  const root = join(cache, SPECIAL_ROOT_NAME)
   const bvDir = join(root, bv)
   mkdirSync(bvDir, { recursive: true })
 
@@ -112,7 +113,12 @@ try {
   //   mkdir 失败时原件必须保住 + stderr 明确提示（不能吞错后照样覆盖）----
   const failCache = join(tmp, 'fail-cache')
   mkdirSync(failCache, { recursive: true })
-  const failRoot = join(failCache, 'bili-watch-cache', bv)
+  const failSpecial = join(failCache, SPECIAL_ROOT_NAME)
+  mkdirSync(failSpecial, { recursive: true })
+  // 前置接管检查要求专用根带合法标记才认领，否则当「用户资料占着」回退默认根。
+  //   这条现场要测的是 safe-output 占道失败路径，先把缓存根建成合法专用根。
+  put(join(failSpecial, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: '2026-01-01T00:00:00.000Z' }))
+  const failRoot = join(failSpecial, bv)
   mkdirSync(failRoot, { recursive: true })
   const failTarget = join(failRoot, 'text-p2.txt')
   put(failTarget, U_TXT)

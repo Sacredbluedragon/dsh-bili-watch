@@ -1,3 +1,4 @@
+import { fullClearBody } from './cache-panel-action-body.mjs'
 /**
  * c495-panel-manifest-probe.mjs —— B-4 面板缺清单/无效清单零删（端到端真实路由）。
  * 真起 index.js 路由；面板确认请求（all+confirmed）在缺 tokens / tokens 非数组时必须
@@ -6,7 +7,20 @@
  * 输出一行 PANEL_JSON=<json>。
  */
 import { pathToFileURL } from 'node:url'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdirSync } from 'node:fs'
+import { join as joinPath } from 'node:path'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
+
+// 新规则：工作根末段必须是专用名。wrapper 传进来的 BILI_WATCH_CACHE 末段是 cache，
+// 在 import index.js（模块级读 env）前改到专用名子目录，使产品认领根与现场根一致。
+{
+  const c = process.env.BILI_WATCH_CACHE
+  if (c) {
+    const s = joinPath(c, SPECIAL_ROOT_NAME)
+    mkdirSync(s, { recursive: true })
+    process.env.BILI_WATCH_CACHE = s
+  }
+}
 
 const idxUrl = process.argv[2]
 const mod = await import(idxUrl)
@@ -49,7 +63,7 @@ const call = async (url, body) => {
 }
 const reset = () => {
   for (const n of fs.readdirSync(root)) fs.rmSync(path.join(root, n), { recursive: true, force: true })
-  fs.writeFileSync(path.join(root, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 const mkBv = () => {
   const d = path.join(root, 'BV1panel1234')
@@ -58,22 +72,22 @@ const mkBv = () => {
 }
 const exists = (p) => fs.existsSync(p)
 
-// 抠 doClearAll 组包：confirmedTokens 为 undefined 时不会挂 tokens（模拟面板 bug 漏挂）
-const fnAt = clientSrc.indexOf('const doClearAll = async () => {')
-const open = clientSrc.indexOf('{', fnAt)
-const end = clientSrc.indexOf('\n      }', open)
-const fnBody = fnAt >= 0 && end > open ? clientSrc.slice(open + 1, end) : ''
-const packBody = async (confirmedTokens) => {
+// 抠 doClearAll 组包：预览缺 tokens 时不会伪造空清单。
+const fnBody = fullClearBody(clientSrc)
+const packBody = async (allPreview) => {
   let captured = null
   const ctx = {
     includeUnknown: false,
     jpost: async (url, b) => { captured = b; return { ok: true, data: {} } },
-    setMsg: () => {}, dirtyRef: { current: true }, load: async () => {}, refreshFacts: async () => {},
-    confirmedTokens,
+    setCacheMoreFeedback: () => {}, dirtyRef: { current: true }, load: async () => {}, refreshFacts: async () => {},
+    allPreview,
   }
   const fn = new Function('ctx',
-    `const { includeUnknown, jpost, setMsg, dirtyRef, load, refreshFacts } = ctx
-     const confirmedTokens = ctx.confirmedTokens
+    `const { includeUnknown, jpost, setCacheMoreFeedback, dirtyRef, load, refreshFacts } = ctx
+     const fmtGenClearMsg = () => ''
+     const fmtBytes = String
+     const setCacheDlg = () => {}
+     const allPreview = ctx.allPreview
      return (async () => { ${fnBody} })()`)
   await fn(ctx)
   return captured
@@ -81,7 +95,7 @@ const packBody = async (confirmedTokens) => {
 
 const out = { fnBodyLen: fnBody.length }
 try {
-  // 缺清单：面板确认请求但前端组包没挂 tokens（confirmedTokens=undefined）→ 拒绝、零删
+  // 缺清单：面板确认请求但前端组包没挂 tokens → 拒绝、零删
   reset(); let art = mkBv()
   const bodyMissing = await packBody(undefined)
   out.missing = { hasTokens: Object.prototype.hasOwnProperty.call(bodyMissing || {}, 'tokens') }
@@ -99,20 +113,22 @@ try {
   //   必须造「真·空现场」：预览和确认之间不建任何可认领对象，否则 built.entries 非空、
   //   changedCount>0 会被判成 all-stale（ok=false）。缓存根标记（reset 已建）验它保住。
   reset(); art = path.join(root, '.bili-watch-root')
-  r = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: [] })
+  const emptyPreview = (await call('/api/bili-watch/cache/preview', {})).json?.data
+  r = await call('/api/bili-watch/cache/clear', await packBody(emptyPreview))
   out.empty = { ok: r.json?.ok, removed: r.json?.data?.removed, artKept: exists(art),
     skipped: (r.json?.data?.skipped || []).map(s => s.why || s.name) }
 
   // 正对照：真实 preview tokens → 真删（证明不是一律不删）
   reset(); art = mkBv()
   const pv = await call('/api/bili-watch/cache/preview', {})
-  const bodyValid = await packBody(pv.json?.data?.tokens || [])
+  const bodyValid = await packBody(pv.json?.data)
   r = await call('/api/bili-watch/cache/clear', bodyValid)
   out.valid = { tokensLen: (pv.json?.data?.tokens || []).length, removed: r.json?.data?.removed, artGone: !exists(art) }
 
-  // CLI 老路：all+confirmed 但根本不模拟面板（直接 body 无 tokens 且 confirmed 缺失）→ 走老路照删（第三入口/doc 口径）
+  // 直接打面板 API 同样需带预览，CLI 则独立走 look.mjs。
   reset(); art = mkBv()
-  r = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: (await call('/api/bili-watch/cache/preview', {})).json?.data?.tokens || [] })
+  const apiPreview = (await call('/api/bili-watch/cache/preview', {})).json?.data
+  r = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: apiPreview.tokens, previewId: apiPreview.previewId })
   out.cliOld = { note: 'CLI 走 look.mjs 不经本路由；此处按有效清单对照', removed: r.json?.data?.removed }
 } catch (e) { out.fatal = String(e?.stack || e).slice(0, 1200) }
 console.log('PANEL_JSON=' + JSON.stringify(out))

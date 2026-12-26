@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { doctorReport, DOCTOR_IDS } from '../../lib/doctor.mjs'
 import { MODEL_MIN_BYTES } from '../../lib/model-integrity.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -75,7 +76,8 @@ writeFileSync(join(tmp, '__c222_sentinel'), 'sentinel\n', 'utf8')
 // 两处真实凭证路径一律不读。替身、模型快照、合成件全在 tmp 下；字段值明显是假的。
 const ctrlHome = join(tmp, 'ctrl-home')
 const ctrlDeps = join(tmp, 'ctrl-deps')
-const ctrlCache = join(tmp, 'ctrl-cache')
+// 新规则：工作根末段必须是专用名，否则 previewCacheDir 会拼一层子目录，doctor 判定落空。
+const ctrlCache = join(tmp, 'ctrl-cache', SPECIAL_ROOT_NAME)
 const stubDir = join(tmp, 'stubs')            // 替身 exe 独立目录，只它进 PATH
 mkdirSync(join(ctrlHome, 'bili-watch'), { recursive: true })
 mkdirSync(ctrlDeps, { recursive: true })
@@ -96,11 +98,15 @@ writeFileSync(join(ctrlDeps, '_bili-asr.py'), '', 'utf8')
 writeFileSync(join(ctrlDeps, 'download.out.log'), 'probe\n', 'utf8')
 linkReport.push('ffmpeg:stub', 'ffprobe:stub', 'python:stub', '_bili-asr.py:created', 'download.out.log:created')
 
-// 模型快照：三件齐 + model.bin 稀疏到 MODEL_MIN_BYTES（真值从 lib 导入，不抄字面量）。
-const modelSnap = join(ctrlDeps, '.hf-home', 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'rev')
+// 模型快照：四件齐 + model.bin 稀疏到 MODEL_MIN_BYTES（真值从 lib 导入，不抄字面量）。
+const modelRepo = join(ctrlDeps, '.hf-home', 'hub', 'models--Systran--faster-whisper-small')
+const modelSnap = join(modelRepo, 'snapshots', 'rev')
+mkdirSync(join(modelRepo, 'refs'), { recursive: true })
+writeFileSync(join(modelRepo, 'refs', 'main'), 'rev', 'utf8')
 mkdirSync(modelSnap, { recursive: true })
 writeFileSync(join(modelSnap, 'config.json'), '{}', 'utf8')
 writeFileSync(join(modelSnap, 'tokenizer.json'), '{}', 'utf8')
+writeFileSync(join(modelSnap, 'vocabulary.txt'), 'v', 'utf8')
 const mfd = openSync(join(modelSnap, 'model.bin'), 'w')
 ftruncateSync(mfd, MODEL_MIN_BYTES)
 closeSync(mfd)
@@ -280,13 +286,16 @@ try {
   // ⑤ 静态守卫（放最后）---------------------------------------------------
   const look = read('tools/look.mjs')
   const params = read('lib/params.mjs')
+  const contract = read('lib/output-contract.mjs')
   const doctorSrc = read('lib/doctor.mjs')
   const helpBody = look.slice(look.indexOf('const HELP = `'), look.indexOf('`', look.indexOf('const HELP = `') + 14))
   const cacheCmdLine = look.split('\n').find((l) => l.includes('const CACHE_COMMANDS'))
+  const doctorAt = contract.indexOf('doctor: {')
+  const doctorRule = doctorAt >= 0 ? contract.slice(doctorAt, doctorAt + 400) : ''
   result.stat = {
     dispatch: /\} else if \(cmd === 'doctor'\) \{/.test(look),
-    formatRead: /const fmt = opt\('format'\)/.test(look),
-    commands: /doctor: \{/.test(params) && /accepts: \['format'\]/.test(params),
+    formatRead: /const fmt = OUT_PLAN\.format/.test(look),
+    commands: /doctor: \{/.test(params) && /success: \['text', 'json'\]/.test(doctorRule),
     help: helpBody.includes('node look.mjs doctor'),
     notCacheCmd: Boolean(cacheCmdLine) && !cacheCmdLine.includes("'doctor'"),
     noNetwork: !/\b(fetch|axios|jget|httpGet|https?\.request)\s*\(/.test(doctorSrc),

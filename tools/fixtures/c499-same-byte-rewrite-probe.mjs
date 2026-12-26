@@ -19,7 +19,7 @@ const roots = []
 try {
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'samebyte-'))
   roots.push(r)
-  fs.writeFileSync(path.join(r, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(r, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   const d = path.join(r, 'httpsb23.tvSAME001')
   fs.mkdirSync(d, { recursive: true })
   const f = path.join(d, 'a.mwxyz123.tool.txt')

@@ -55,7 +55,7 @@ const call = async (url, body) => {
 
 const reset = () => {
   for (const n of fs.readdirSync(root)) fs.rmSync(path.join(root, n), { recursive: true, force: true })
-  fs.writeFileSync(path.join(root, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 const mkBv = (name) => {
   const d = path.join(root, name)
@@ -74,7 +74,7 @@ try {
   const prev1 = await call('/api/bili-watch/cache/preview', {})
   const tokens1 = prev1.json?.data?.tokens || []
   const bvB = mkBv('BV1bbbbbbbbb') // 确认之后新增
-  const clear1 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: tokens1 })
+  const clear1 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: tokens1, previewId: prev1.json?.data?.previewId })
   out.s1 = {
     tokensIncludedA: tokens1.length > 0,
     aGone: !exists(bvA),
@@ -93,7 +93,7 @@ try {
   const tokens2 = prev2.json?.data?.tokens || []
   const foreignNew = path.join(root, '中途新增.txt')
   fs.writeFileSync(foreignNew, 'inserted-after-confirm')
-  const clear2 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, includeUnknown: true, tokens: tokens2 })
+  const clear2 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, includeUnknown: true, tokens: tokens2, previewId: prev2.json?.data?.previewId })
   out.s2 = {
     tokensCount: tokens2.length,
     newForeignKept: exists(foreignNew),
@@ -115,7 +115,7 @@ try {
   fs.utimesSync(metaC, old, old)
   // entry 的 mtimeMs 取的是目录本身的 mtime，所以要把目录 mtime 改掉才模拟「同大小但被换过」。
   fs.utimesSync(bvC, old, old)
-  const clear3 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: tokens3 })
+  const clear3 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, tokens: tokens3, previewId: prev3.json?.data?.previewId })
   out.s3 = {
     tokensCount: tokens3.length,
     replacedDirKept: exists(bvC),
@@ -130,7 +130,7 @@ try {
   fs.writeFileSync(path.join(root, '用户的读书笔记.txt'), 'foreign-data')
   const prev4 = await call('/api/bili-watch/cache/preview', {}) // 面板预览不带 includeUnknown
   const tokens4 = prev4.json?.data?.tokens || []
-  const clear4 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, includeUnknown: true, tokens: tokens4 })
+  const clear4 = await call('/api/bili-watch/cache/clear', { all: true, confirmed: true, includeUnknown: true, tokens: tokens4, previewId: prev4.json?.data?.previewId })
   out.s4 = {
     previewCount: prev4.json?.data?.count,
     previewFiles: prev4.json?.data?.files,

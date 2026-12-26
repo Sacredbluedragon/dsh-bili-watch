@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { unsupportedNearFlag, nearFlagHit } from '../../lib/params.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -33,7 +34,7 @@ function mkEnv(cache) {
 
 function seed(dir) {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, MARK), 'bili-watch cache root\n')
+  writeFileSync(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   mkdirSync(join(dir, BV), { recursive: true })
   writeFileSync(join(dir, BV, 'meta.json'), JSON.stringify({ bv: BV }) + '\n')
   writeFileSync(join(dir, BV, 'text.txt'), 'A'.repeat(111))
@@ -72,6 +73,8 @@ function run(look, args, cache) {
 }
 
 function experiment(look, args, cache) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache)
   const before = snap(cache)
   const cli = run(look, args, cache)
@@ -114,9 +117,11 @@ try {
   // 他处脚本的合法参数 / 单字母全局参数的近似形态：在 clean 上不许因
   // 「近似某个已知名」被拒。用同一个隔离根逐次跑，只看 rc 与 stderr。
   // p/pe/pr 是短名门槛要管的边界：p 归一化长度 1，只比相等不比前缀。
+  // These probes isolate near-name rejection, not value-arity errors from the CLI parser.
+  const reverseArgs = name => ['clean', '--' + name, ...({ p: ['1'], proxy: ['http://example.invalid'], gpu: ['yes'], mirror: ['global'] }[name] || [])]
   result.reverse = {}
   for (const name of ['p', 'pe', 'pr', 'proxy', 'gpu', 'no-proxy', 'mirror']) {
-    result.reverse[name] = cliOnly(LOOK, ['clean', `--${name}`], join(tmp, 'cache-rev', name))
+    result.reverse[name] = cliOnly(LOOK, reverseArgs(name), join(tmp, 'cache-rev', name))
   }
 
   // 副本树：结构与仓库同形，look.mjs 的 ../lib 解析到副本里的参数表。
@@ -161,7 +166,7 @@ try {
     result.mutated.sheet = cliOnly(treeLook, ['sheet', '--dryrun'], shared)
     result.mutated.reverse = {}
     for (const name of ['p', 'pe', 'pr', 'proxy', 'gpu', 'no-proxy', 'mirror']) {
-      result.mutated.reverse[name] = cliOnly(treeLook, ['clean', `--${name}`], join(tmp, 'cache-m-rev', name))
+      result.mutated.reverse[name] = cliOnly(treeLook, reverseArgs(name), join(tmp, 'cache-m-rev', name))
     }
   }
 

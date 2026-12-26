@@ -55,15 +55,24 @@ function safeMsg(e) {
   return '<抛出物无法转成字符串>'
 }
 
-export function makeChecker(results, select = null, dryRun = false) {
+export function makeChecker(results, select = null, dryRun = false, timings = null, onCheckComplete = null) {
   if (!Array.isArray(results)) throw new TypeError('makeChecker 需要一个结果数组')
   if (select !== null && typeof select !== 'function') throw new TypeError('makeChecker 的 select 必须是函数或 null')
+  // 计时账本（可选）：只记「判据体本身」的进程内墙钟，不记 select/登记的耗时。
+  //   单独一个数组，不塞进 results —— results 的每一项都被断言按字段严格比对过
+  //   （C77 的 ④/⑤ 直接 `r[0].detail === '同步炸了'`），往里加字段会改掉那些对象的形状。
+  //   不传这个参数时行为与之前逐字节一致（老调用方 / 喂桩 selftest 全都不传）。
+  if (timings !== null && !Array.isArray(timings)) throw new TypeError('makeChecker 的 timings 必须是数组或 null')
+  if (onCheckComplete !== null && typeof onCheckComplete !== 'function') {
+    throw new TypeError('makeChecker 的 onCheckComplete 必须是函数或 null')
+  }
 
   return function check(name, fn) {
     // C247：这一行必须在 try / fn() 之前。放在后面就成了「跑了再丢结果」，
     // 那既没省上下文也没省时间，还让「只跑了 N 条」变成一句谎话。
     if (select && !select(name)) return
     const before = results.length
+    const t0 = timings ? Date.now() : 0
     // 轻量探针模式（C416 用）：select 照常判定跳过、累计数与提示行走真逻辑，
     //   但不执行判据体 —— 秒级返回，专供"从输出反推跳过决策"的判据取证。
     //   默认 false，C77 等喂桩调用不传第三参，行为一字不变。
@@ -101,6 +110,12 @@ export function makeChecker(results, select = null, dryRun = false) {
     } catch (e) {
       // 2026-11-01（P1-7）：原来是 `e?.message ?? String(e)` —— String(e) 自己会抛（见 safeMsg 注释）。
       results.push({ name, ok: false, detail: safeMsg(e) })
+    } finally {
+      // 计时收尾：无论通过、失败、内部 skip 都记一笔，取编号供汇总排序。
+      //   用 finally 而不是各分支各写一次——漏一个分支就会出现「某类判据永远不进耗时榜」，
+      //   而它恰好可能是最慢的那条（失败的判据常是超时导致的）。
+      if (timings) timings.push({ name, id: checkId(name), ms: Date.now() - t0 })
+      onCheckComplete?.()
     }
   }
 }
@@ -218,7 +233,10 @@ export function timingSummaryLines(totalMs, slowestSpawnMs, capMs = 900000) {
 //   - 汇总行、空行位置、跳过明细块都不归本函数管（跳过明细仍在 verify.mjs 里），
 //     这样「默认路径与今天逐字节一致」只剩「PASS 行换成计数行」这一处变化。
 export function renderResults(results, opts = {}) {
-  const verbose = !!opts.verbose
+  // forLog：落盘专用开关，强制全明细，与 stdout 的 verbose 解耦。
+  //   stdout 走 verbose（默认瘦、--verbose/--only 全），落盘走 forLog（恒全明细）：
+  //   日志是「半年后拿来做发版依据」的那份，PASS 明细不能被 stdout 的瘦身策略吞掉。
+  const verbose = !!opts.verbose || !!opts.forLog
   const lines = []
   let pass = 0, fail = 0, skipN = 0
   for (const r of results) {
@@ -268,15 +286,17 @@ export function checkId(name) {
 // 下面两组常量是「实测慢」的独立来源，取自 _临时/20261111-0938/probe-3c-full.json
 // 的逐条 =Cxxx 真跑（202 条全量核）。C316 再逐条验证本轮新增条目 >= 3 秒，
 // C315 守它们全部进清单 —— 不是「数出多少就断言多少」的同义反复。
-//   SLOW_BY_TIMING  = 本轮按 10 秒线归位的分档条目（不含产出判据自身）；
+//   SLOW_BY_TIMING  = 按实测归慢档、C316 逐条验 >=3s 的条目（不含产出判据自身）。
+//     C721–C723 单跑实测约 9.6–11.3s（多次触及 10s 线、远高于 3s），归慢档；
+//     原 C248–C250 实测已回落至约 1.7–1.87s（<3s），移出本表并回快档。
 //   TIMING_PRODUCERS = 产出/执行实测的判据自身，按 1300 §三 必须 slowCheck 声明且在清单内。
-export const SLOW_BY_TIMING = Object.freeze(['C248', 'C249', 'C250'])
+export const SLOW_BY_TIMING = Object.freeze(['C721', 'C722', 'C723'])
 export const TIMING_PRODUCERS = Object.freeze(['C313', 'C314', 'C316'])
 
 export const SLOW_CHECKS = Object.freeze([
   'W-07', 'W-22', 'W-25', 'C20', 'C29', 'C133', 'C40', 'C53', 'C54', 'C115',
   'C116', 'C55', 'C56', 'C58', 'C59', 'C64', 'C65', 'C67', 'C68', 'C69',
-  'C78', 'C82', 'C83', 'C80', 'C87', 'C88', 'C93', 'C104', 'C107', 'C118',
+  'C78', 'C82', 'C83', 'C80', 'C87', 'C88', 'C93', 'C100', 'C104', 'C107', 'C118',
   'C119', 'C121', 'C122', 'C124', 'C124B', 'C125', 'C126', 'C127', 'C142', 'C146',
   'C151', 'C162', 'C163', 'C164', 'C166', 'C174', 'C177', 'C176', 'C182', 'C183',
   'C184', 'C186', 'C187', 'C188', 'C189', 'C193', 'C194', 'C195', 'C196', 'C197',
@@ -284,8 +304,8 @@ export const SLOW_CHECKS = Object.freeze([
   'C217', 'C219', 'C220', 'C221', 'C222', 'C225', 'C229', 'C230', 'C231', 'C232',
   'C233', 'C234', 'C245', 'C246', 'C253', 'C258', 'C261', 'C266', 'C267', 'C268',
   'C269', 'C270',
-  // 3c 新增（1300 §二②/§三）：全量核归位的实测慢条目 + 产出判据自身。
-  'C248', 'C249', 'C250', 'C313', 'C314', 'C316',
+  // 3c 新增（1300 §二②/§三）：按实测归位的慢条目 + 产出判据自身（0.5.0 计时实测由 C248–250 换为 C721–723）。
+  'C721', 'C722', 'C723', 'C313', 'C314', 'C316',
   // C437 起子进程回放夹具（fixtures/c437-probe.mjs），实测约 0.1 秒（单次 82ms）
   'C437',
   // E04-02：C547 用 runFixture 真跑多 P 产物夹具，登记为含子进程调用（C276 双向差集口径）
@@ -300,6 +320,95 @@ export const SLOW_CHECKS = Object.freeze([
   'C551',
   // Astra 1104 裁定：C552 真 CLI 空目录导出，验外部不落账本，含子进程调用。
   'C552',
+  // E16-01：C554 子进程真跑转写段，验文案分钟数与实际超时读同一份 tuning 配置。
+  'C554',
+  // 2321 首批「看完再保存」：C555 起子进程真跑夹具，验六条保存语义，含子进程调用。
+  'C555',
+  // 0016 复核返修：C556 起真 CLI 子进程，验自定义缓存根取根与三条 P2，含子进程调用。
+  'C556',
+  // 0805 退回：C557 起真 CLI + 纯函数，验内容指纹/拾取边界/段边界/随包入口，含子进程调用。
+  'C557',
+  // 1237 缓存切换步骤2：C558 起本地 http + 真锁 + 真 downloadTo，验共享源并发三情形，含子进程调用。
+  'C558',
+  // 2026-12-03 C569：doctor CLI 不传 home 真跑夹具，验旧缓存提示报真实可清档数，含子进程调用。
+  'C569',
+  'C570',
+  'C571',
+  // 2026-12-03 第一批步3：确认凭据真跑夹具，含子进程调用。
+  'C572',
+  // 2026-12-04 第一批步2：逐项提取三者互证真跑夹具，含子进程调用。
+  'C573',
+  // 2026-12-04 第一批步5：共享源真删保护夹具，含子进程调用。
+  'C575',
+  // 2026-12-04 1638 第二件：专用根按空间边界整根全清真跑夹具，含子进程调用。
+  'C577',
+  // 2026-12-04 1903 返修：执行层边界时间窗真跑夹具，含子进程调用。
+  'C578',
+  // 2026-12-05 2310 单：完整链 plan→token→面板渲染→执行→回执，真起路由夹具含子进程调用。
+  'C583',
+  // 2026-12-05 0146 返修：direct 字段完整链，真起路由真删+面板原样函数体真跑，含子进程调用。
+  'C584',
+  // 2026-12-05 1300 单：回收失败 why 人话，真调 recycleOne 起 powershell 的夹具，含子进程调用。
+  'C585',
+  // 2026-12-06 0101 单：前置接管四场景真跑夹具（pickCacheDir/initCachePath/删除资格），含子进程调用。
+  'C596',
+  // 2026-12-06 0259 拍板：/status 降级边界真起服务 + 真渲染面板两夹具，含子进程调用。
+  'C597',
+  // 2026-12-06 1421 单：文案归一真读盘造碰撞现场 + 真求值五类错误文案，含子进程调用。
+  'C598',
+  // 2026-12-06 1712 批次1：工作单元定位三件 + 纯 BV 命名，真 import 隔离根造现场，含子进程调用。
+  'C599',
+  // 2026-12-06 1712 批次A：search 落 _search 平铺，真跑 trimForModel 抠函数体在桩里写盘。
+  'C600',
+  // 2026-12-06 1712 批次B：两路 ASR/本地/通用落点收归工作单元，真 import 落点函数+读接线。
+  'C601',
+  // 2026-12-06 1712 批次C：成图落 BV 单元 + tmp 进单元，真跑 CLI sheet --dry-run + import 纯函数。
+  'C602',
+  // 2026-12-07 1850 实施：C618 六点生命周期分离真 import 夹具、C619 旧 frames 资格真判定夹具，含子进程调用。
+  'C618', 'C619',
+  // 2026-12-14 1946 单 + 2026-12-15 续修：C1946 用 runFixture 真跑 c1946-out-safety-probe.mjs，含子进程调用。
+  'C1946',
+  // 2026-12-15 2326 单：C1947 用 runFixture 真跑 c1947-v17-bv-clean-probe.mjs，含子进程调用。
+  'C1947',
+  // 2026-12-21 FFmpeg 两阶段施工：C1948/C1949/C1950/C1951/C1952 判据块里直接 spawnSync 跑隔离探针，含子进程调用。
+  'C1948', 'C1949', 'C1950', 'C1951', 'C1952',
+  // K5 CLI 行为探针；C59 和 C1949 已有登记。
+  'C94', 'C1979', 'C1980', 'C1981',
+  // 2026-12-22 FFmpeg 终验返修：C1954/C1955/C1956 判据块里直接 spawnSync 跑隔离探针，含子进程调用。
+  'C1954', 'C1955', 'C1956',
+  // 2026-12-22 0.5.0 Python 环境：C1961 用 runFixture 真跑 c1961-py-env-cli.mjs（look.mjs doctor 隔离现场），含子进程调用。
+  'C1961',
+  // 0.5.0 Python 安装器：C1963 调用 c1962Fetch()（内部 spawnSync 真跑 c1962-fetchdeps-script-probe.mjs），含子进程调用。
+  'C1963',
+  // 2026-12-23 R1 就绪判据统一：C1968 用 runFixture 真跑 r1-readiness-cli-probe.mjs（look.mjs asr/ocr/doctor 隔离现场），含子进程调用。
+  'C1968',
+  // 2026-12-24 K1-A：C1969 用 runFixture 真跑 k1a-lock-and-delete-boundary-probe.mjs。
+  'C1969',
+  // 2026-12-24 K1-B：C1970 直接 spawnSync 真跑 k1b-legacy-and-gen-residue-probe.mjs。
+  'C1970',
+  // 2026-12-24 K2-A：C1971 直接 spawnSync 真跑 k2a-input-contract-probe.mjs（工具/斜杠/CLI 三入口）。
+  'C1971',
+  // 2026-12-24 K2-B：C1972 跑 B 夹具（C1973 真起影子 look 进程，走既有 C435 同型 helper，不在静态子进程集合内）。
+  'C1972',
+  // 2026-12-24 K2-B：C1974 跑 B 宿主输出夹具（tool/slash search/hot head/full；入口/断言登记归 DSH）。
+  'C1974',
+  // 2026-12-24 K3：C1975 配置/来源/调参提示（A），C1976 空评论/选帧说明/where 来源/CLI 提示（B）；入口登记归 DSH。
+  'C1975',
+  'C1976',
+  // 2026-12-24 K4-A：C1977 错误/状态/缓存现场（A07-F02/F10-02/X08-F02/F03/D-O27/D-O31/D-O32）。
+  'C1977',
+  // 2026-12-24 K4-B：C1978 B 夹具（X06-F08/F10/F13、D-O17/G03-F04/B15-F02/C07-F06、D-O37、E05-F02 日志截尾）。
+  'C1978',
+  // 2026-12-25 K7-A：C1982 三入口状态矩阵（正常/半坏/恢复、面板 fresh/缓存 vs doctor vs CLI）。
+  'C1982',
+  // 2026-12-25 K7-A：C1983 模型快照 vocabulary.txt 必需性（三件套齐不误判完整，缺词表恢复闭环）。
+  'C1983',
+  // 2026-12-25 K7-C：C1984 旧缓存部分项默认不勾/范围提示/取消与混选保留/凭证变化重预览。
+  'C1984',
+  // 2026-12-25 K7-C：C1985 普通清理后二次预览空 BV 壳（预览计数、skipped(empty) 与 CLI/面板文案同源）。
+  'C1985',
+  // C426 判据块之后紧跟 withTextFrameMock 定义体（含 spawnSync），C276 静态切块把它算进 C426 块。
+  'C426',
 ])
 
 /**

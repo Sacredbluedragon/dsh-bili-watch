@@ -11,11 +11,13 @@
  *
  * stdout 只输出一个 JSON；任何 fatal 都进 notes.fatal，让 verify 红而不是静默绿。
  */
-import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, copyFileSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, copyFileSync, existsSync, rmSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { spawnPs51 } from './ps51-fixture-env.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -29,10 +31,16 @@ const notes = { probes: {}, b5: {}, ps: {} }
 let fatal = ''
 
 const out = (o) => JSON.stringify(o, null, 1)
+const boxes = []
+function fixtureBox(prefix) {
+  const box = mkdtempSync(join(tmpdir(), prefix))
+  boxes.push(box)
+  return box
+}
 
 /** 造一个最小但形态真实的仓库：files 只有干净的 index.js，look.mjs 不在包内面里 */
 function mkBox({ description = '把视频读成文本给 AI 用', keywords = ['video', 'asr'], help = null, brokenHelp = false } = {}) {
-  const box = mkdtempSync(join(tmpdir(), 'bw-bgroup-'))
+  const box = fixtureBox('bw-bgroup-')
   mkdirSync(join(box, 'tools'), { recursive: true })
   writeFileSync(join(box, 'README.md'), '# 最小测试包\n\n一个只用来跑文案闸的仓库。\n', 'utf8')
   writeFileSync(join(box, 'index.js'), 'module.exports = 1\n', 'utf8')
@@ -50,7 +58,10 @@ function mkBox({ description = '把视频读成文本给 AI 用', keywords = ['v
 
 function runPub(box, bodies = []) {
   const args = [PUB, '--repo', box, ...bodies]
-  const r = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120000 })
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([k]) => !['user', 'username', 'bili_watch_leak_ids'].includes(k.toLowerCase())))
+  env.USER = env.USERNAME = 'bw-fixture-user'
+  const r = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120000, env })
   return { rc: r.status, out: `${r.stdout || ''}${r.stderr || ''}` }
 }
 
@@ -69,12 +80,21 @@ try {
   const block = relSrc.slice(a, b)
   notes.ps.blockLines = block.split('\n').length
 
-  const psBox = mkdtempSync(join(tmpdir(), 'bw-b1ps-'))
+  const psBox = fixtureBox('bw-b1ps-')
   const psScripts = join(psBox, 'scripts')
   mkdirSync(psScripts, { recursive: true })
   copyFileSync(PUB, join(psScripts, 'check-public-text.mjs'))
+  // 默认路径仍由原段计算，但只读取本次写入的合成说明，不依赖真实历史文档。
+  const dev = join(psBox, 'dev', 'package')
+  const defaultNotesDir = join(psBox, '项目', 'bili-watch', '发布说明')
+  mkdirSync(dev, { recursive: true })
+  mkdirSync(defaultNotesDir, { recursive: true })
   const notesFile = join(psBox, 'notes.md')
-  writeFileSync(notesFile, '# 0.4.7\n\n- 修好了依赖锁竞争\n', 'utf8')
+  const noteText = '# 0.4.7\n\n- 修好了依赖锁竞争\n'
+  const defaultText = '# 0.4.7\n\n- 默认发布说明对照\n'
+  writeFileSync(notesFile, noteText, 'utf8')
+  writeFileSync(join(defaultNotesDir, '0.4.7.md'), defaultText, 'utf8')
+  const digest = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 
   const psText = [
     'param([string]$Dev, [string]$RelDir, [string]$Want, [string]$Notes)',
@@ -98,9 +118,10 @@ try {
   const ps1 = join(psScripts, 'b1-probe.ps1')
   writeFileSync(ps1, '\uFEFF' + psText, 'utf8')
 
-  const runPs = (notesPath) => spawnSync('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1,
-    '-Dev', ROOT, '-RelDir', join(psBox, 'rel'), '-Want', '0.4.7', '-Notes', notesPath,
+  const runPs = (notesPath) => spawnPs51([
+    '-ExecutionPolicy', 'Bypass', '-File', ps1,
+    '-Dev', dev, '-RelDir', join(psBox, 'rel'), '-Want', '0.4.7',
+    ...(notesPath ? ['-Notes', notesPath] : []),
   ], { encoding: 'utf8', timeout: 120000 })
 
   const r1 = runPs(notesFile)
@@ -113,7 +134,7 @@ try {
   const argTail = psJson?.calls?.[0] || ''
   defect.B1_notesPassedAsPositional = r1.status === 0
     && /--repo\s+"[^"]+"\s+"[^"]*notes\.md"/.test(argTail)
-  defect.B1_sha256Logged = (psJson?.out || []).some((l) => /sha256=[0-9a-f]{64}/.test(l))
+  defect.B1_sha256Logged = (psJson?.out || []).some((l) => l.includes(`sha256=${digest(noteText)} (`))
   // notes 只能被读，不许被复制/移动/删除；路径由 dev 侧拼出，不挂在发布树下
   defect.B1_notesReadOnly = !/Copy-Item|Move-Item|Remove-Item/.test(block)
     && /Join-Path \$Source/.test(block)
@@ -131,10 +152,7 @@ try {
 
   // 默认路径分支必须真跑一次，不能只测 -NotesFile 覆盖点。
   // 不传 -Notes 时 $NotesFile 为空，release.ps1 自己按 $Source 拼出 发布说明/<version>.md。
-  const r3 = spawnSync('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps1,
-    '-Dev', ROOT, '-RelDir', join(psBox, 'rel'), '-Want', '0.4.7',
-  ], { encoding: 'utf8', timeout: 120000 })
+  const r3 = runPs()
   let psJson3 = null
   try { psJson3 = JSON.parse(`${r3.stdout || ''}`.trim()) } catch {}
   const argTail3 = psJson3?.calls?.[0] || ''
@@ -143,7 +161,7 @@ try {
   notes.ps.defaultRc = r3.status
   capability.B1_defaultNotesPathWorks = r3.status === 0
     && /--repo\s+"[^"]+"\s+"[^"]*0\.4\.7\.md"/.test(argTail3)
-    && (psJson3?.out || []).some((l) => /sha256=[0-9a-f]{64}/.test(l))
+    && (psJson3?.out || []).some((l) => l.includes(`sha256=${digest(defaultText)} (`))
 
   // B1 的 argv 契约：干净 notes 作为位置参数，body 面真的多一份且 rc=0
   const b1box = mkBox()
@@ -257,6 +275,10 @@ try {
   capability.B0_baselineGreen = rBase.rc === 0 && /✓ 硬闸全过/.test(rBase.out)
 } catch (e) {
   fatal = String(e?.stack || e)
+} finally {
+  for (const box of boxes) {
+    try { rmSync(box, { recursive: true, force: true }) } catch { fatal ||= 'B 组夹具临时目录未清理' }
+  }
 }
 
 process.stdout.write(out({ fatal, defect, capability, notes }))

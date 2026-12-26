@@ -21,7 +21,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 // 2026-10-31：peek 的目录名搬进 lib/frames.mjs（纯函数）。
 //   只读原则不变：import 一个纯函数不写盘，比「正则抠源码写法」更耐改，也更接近它要断的行为。
-import { framesDirName, shotsDirName } from '../lib/frames.mjs'
+import { framesDirName, shotsDirName, sourceMp4 } from '../lib/frames.mjs'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 const ROOT =
@@ -373,15 +373,17 @@ guard('B8', '2-17 [text] 前缀硬编码', () => {
 // B9  8-2  /bili hint 漏列 flag
 // ══════════════════════════════════════════════════════════════════════
 guard('B9', '8-2 hint 漏列 flag', () => {
-  const hintM = /hint:\s*'([^']*)'/.exec(INDEX || '')
+  // 2026-12-17：命令段改由 SLASH_COMMAND_NAMES 派生为模板字面量（内部含单引号），
+  //   本体仍是一段文本；分别按单引号/反引号取引用，不跨引号截断。
+  const hintM = /hint:\s*(?:'([^']*)'|`([^`]*)`)/.exec(INDEX || '')
   if (!hintM) return bad('B9', '8-2 hint 漏列 flag', '未找到 hint 字符串')
-  const hint = hintM[1]
-  const body = fnBody(INDEX, 'parseCommandLine')
-  if (!body) return bad('B9', '8-2 hint 漏列 flag', '未找到 parseCommandLine()')
-  const flags = new Set()
-  const r = /'--([A-Za-z][A-Za-z0-9-]*)'/g
-  let m
-  while ((m = r.exec(body))) flags.add(m[1])
+  const hint = hintM[1] ?? hintM[2]
+  // 1544：parseCommandLine 改成表驱动后，函数体里只剩 `--${name}` 模板，抽不出 flag 字面量。
+  //   清单移到 SLASH_FLAGS（与 hint 同源的声明表），从那里取。
+  const decl = /const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(INDEX || '')
+  if (!decl) return bad('B9', '8-2 hint 漏列 flag', '未找到 SLASH_FLAGS（parseCommandLine 已是表驱动）')
+  const flags = new Set([...decl[1].matchAll(/'([a-z][a-z-]*)'/g)].map((m) => m[1]))
+  if (flags.size === 0) return bad('B9', '8-2 hint 漏列 flag', 'SLASH_FLAGS 里抽不出 flag（正则失效？）')
   const missing = [...flags].filter((f) => !hint.includes(`--${f}`))
   if (missing.length === 0)
     return ok('B9', '8-2 hint 漏列 flag', `hint 覆盖解析器全部 ${flags.size} 个 flag`)
@@ -501,52 +503,66 @@ guard('B15', '15-7 slugTitle 尾点与 emoji', () => {
 })
 
 // ══════════════════════════════════════════════════════════════════════
-// B16  4-3  peek 与 frames 各下一份 mp4
+// B16  peek/frames/已有帧探测共用 pN/source.mp4（v3 布局后重写）
 // ══════════════════════════════════════════════════════════════════════
-guard('B16', '4-3 peek/frames 各下一份 mp4', () => {
-  // 2026-10-31：peek 的目录名搬进 lib/frames.mjs 的 shotsDirName（纯函数，import 即真跑）。
-  //   原来这条判据是「正则抠 look.mjs 里 join(cacheDir(),'frames',`…`) 这个写法」——
-  //   写法一改就假红（今晚第 N 次同族），而它要断的行为其实很具体：
-  //   peek 的目录名必须落在 cachedMp4 认的 `<BV>-p<page>-` 前缀里，
-  //   否则 frames 永远复用不到 peek 下载的那份 mp4，两个命令各下一份。
-  const peekDir = shotsDirName('BV1aaaaaaaaa', 2)
-  const cache = fnBody(SRC.media || '', 'cachedMp4')
-  if (!cache) return bad('B16', '4-3 peek/frames 各下一份 mp4', '未找到 cachedMp4()（lib/media.mjs）')
-  const cachePrefix = /startsWith\(`([^`]*)`\)/.exec(cache)
-  if (!cachePrefix)
-    return bad('B16', '4-3 peek/frames 各下一份 mp4', 'cachedMp4 前缀未识别，需人工看')
-  // 把前缀模板换成真实目录名（`${bv}` → BV1aaaaaaaaa，`${page}` → 2），再问「这个目录名落在前缀里吗」
-  const real = cachePrefix[1].replace(/\$\{bv\}/g, 'BV1aaaaaaaaa').replace(/\$\{page\}/g, '2')
-  if (!peekDir.startsWith(real))
-    return bad(
-      'B16',
-      '4-3 peek/frames 各下一份 mp4',
-      `peek 落在 "${peekDir}"，cachedMp4 只认 "${real}" → peek 的 mp4 永不被 frames 复用，各下一份`,
-    )
-  // frames 自己的目录名也得落在同一前缀里：它把自己的 mp4 放在那儿，
-  // cachedMp4 找不回来就等于白下（这正是这条判据要防的「各下一份」）
-  const fdir = framesDirName('BV1aaaaaaaaa', 2, '5s')
-  if (!fdir.startsWith(real))
-    return bad('B16', '4-3 peek/frames 各下一份 mp4', `frames 目录 "${fdir}" 不在 cachedMp4 的前缀 "${real}" 里`)
-  // 目录构造不许在 look.mjs 里再抄一份（抄一份就迟早分叉）
-  if (/join\(\s*(?:CACHE|cacheDir\(\))\s*,\s*'frames'/.test(LOOK || ''))
-    return bad('B16', '4-3 peek/frames 各下一份 mp4', 'look.mjs 又自己拼了 frames 目录——目录模板会分成两份')
-  ok('B16', '4-3 peek/frames 各下一份 mp4', `peek 目录 "${peekDir}" 与 frames 目录 "${fdir}" 都能被 cachedMp4 的前缀 "${real}" 命中`)
+// 2026-12-02（1237）：v3 把源视频收成每 P 一份的 `<BV目录>/frames/pN/source.mp4`，
+//   旧「peek 抽完自删 → frames 重下」的各自为政不再成立。这条改守新语义：
+//   ① sourceMp4 算出的路径必须按 P 分开（p1/p10 不能拼错）；
+//   ② peek / grabFrames 两个写入端都读这个共享源，且都不在 tag 目录里另存 mp4；
+//   ③ peek 不再自己 unlink 源（共享源要留给同 P 其它批次）。
+//   纯函数 sourceMp4 真跑，静态断写入端行为——比抠字符串前缀更贴行为。
+guard('B16', 'peek/frames/已有帧探测共用 pN/source.mp4', () => {
+  const s1 = sourceMp4('BV1aaaaaaaaa', 1)
+  const s10 = sourceMp4('BV1aaaaaaaaa', 10)
+  if (s1 !== join('BV1aaaaaaaaa', 'frames', 'p1', 'source.mp4'))
+    return bad('B16', '共用 pN/source.mp4', `p1 源路径不对：${s1}`)
+  if (s10 !== join('BV1aaaaaaaaa', 'frames', 'p10', 'source.mp4'))
+    return bad('B16', '共用 pN/source.mp4', `p10 源路径不对（分 P 拼错）：${s10}`)
+  const peek = fnBody(SRC.look || '', 'peekFrames')
+  const grab = fnBody(SRC.look || '', 'grabFrames')
+  const media = fnBody(SRC.media || '', 'cachedMp4')
+  if (!peek || !grab || !media)
+    return bad('B16', '共用 pN/source.mp4', '没抠到 peekFrames/grabFrames/cachedMp4 函数体')
+  if (!/sourceMp4\s*\(/.test(peek))
+    return bad('B16', '共用 pN/source.mp4', 'peekFrames 没读共享源 sourceMp4')
+  if (!/sourceMp4\s*\(/.test(grab))
+    return bad('B16', '共用 pN/source.mp4', 'grabFrames 没读共享源 sourceMp4')
+  if (!/sourceMp4\s*\(/.test(media))
+    return bad('B16', '共用 pN/source.mp4', 'cachedMp4 没读共享源 sourceMp4')
+  // peek 不得再自己删源：共享源由 P 级统筹，谁都不能单独 unlink。
+  if (/unlinkSync\(\s*mp4\s*\)/.test(peek))
+    return bad('B16', '共用 pN/source.mp4', 'peekFrames 仍在抽完自删共享源 mp4')
+  ok('B16', '共用 pN/source.mp4', `p1/p10 源路径各自分开，peek/grabFrames/cachedMp4 均读 sourceMp4，peek 不自删`)
 })
 
 // ══════════════════════════════════════════════════════════════════════
-// B17  4-4  360p mp4 用完不删
+// B17  4-4  360p mp4 不堆积（v3 布局后重写）
 // ══════════════════════════════════════════════════════════════════════
-guard('B17', '4-4 mp4 用完不删', () => {
-  const bodies = [fnBody(LOOK, 'peekFrames'), fnBody(LOOK, 'grabFrames')].filter(Boolean)
-  if (!bodies.length) return bad('B17', '4-4 mp4 用完不删', '未找到抽帧函数')
-  const del = bodies.some((b) => /(unlinkSync|rmSync)\([^)]*mp4/i.test(b))
-  if (del) return ok('B17', '4-4 mp4 用完不删', '抽帧后删除了 mp4')
-  bad(
-    'B17',
-    '4-4 mp4 用完不删',
-    'peekFrames / grabFrames 内无针对 mp4 的 unlinkSync/rmSync；只删 jpg（fresh 分支）',
-  )
+// 2026-12-02（1237）：原判据守「抽完 unlink mp4」，那是旧布局每个 tag 目录各存一份
+//   源视频时的办法。v3 把源收成每 P 一份 `<BV目录>/frames/pN/source.mp4`，同 P 的
+//   peek / 各 tag 批次 / 复用探测共用这一份，谁都不能单独删（共享语义在 B16 守）。
+//   于是「用完就删」反转成「保留共享源、且不在 tag 目录另存副本」才是不堆积的答案。
+//   本条守占用角度（同 P 只有一份、默认布局不往 tag 目录落 mp4），与 B16 的共用角度分工。
+//   按 1340：守实际行为，不守「有没有某句 unlink」。
+guard('B17', '4-4 mp4 不堆积', () => {
+  // 真跑：同一 P 的两个不同 tag 批次算出的源路径必须是同一份；p10 另算一份。
+  const a = sourceMp4('BV1aaaaaaaaa', 1)
+  const b = sourceMp4('BV1aaaaaaaaa', 1)
+  const c = sourceMp4('BV1aaaaaaaaa', 10)
+  if (a !== b) return bad('B17', '4-4 mp4 不堆积', `同一 P 算出两个源路径：${a} / ${b}`)
+  if (a === c) return bad('B17', '4-4 mp4 不堆积', `p1 与 p10 共用同一源路径：${a}`)
+  const grab = fnBody(LOOK, 'grabFrames')
+  const peek = fnBody(LOOK, 'peekFrames')
+  if (!grab || !peek) return bad('B17', '4-4 mp4 不堆积', '未找到抽帧函数')
+  // 默认布局：grabFrames 的 mp4 必须走三元的 sourceMp4 分支，不能落进 tag 目录 dir。
+  if (!/const mp4\s*=\s*outDir\s*\?[^\n]*:\s*sourceMp4\s*\(/.test(grab))
+    return bad('B17', '4-4 mp4 不堆积', 'grabFrames 默认布局没走 pN/source.mp4，源视频可能落回 tag 目录堆积')
+  // peek 走共享源且不自删（与 B16 同守，但这里从占用角度再钉一次）。
+  if (!/sourceMp4\s*\(/.test(peek))
+    return bad('B17', '4-4 mp4 不堆积', 'peekFrames 没读 pN/source.mp4')
+  if (/unlinkSync\(\s*mp4\s*\)/.test(peek))
+    return bad('B17', '4-4 mp4 不堆积', 'peekFrames 抽完自删共享源，会连累同 P 其它批次')
+  ok('B17', '4-4 mp4 不堆积', `同 P 源唯一（${a.split(/[\\/]/).slice(-3).join('/')}），默认布局走 sourceMp4、peek 不自删`)
 })
 
 // ══════════════════════════════════════════════════════════════════════

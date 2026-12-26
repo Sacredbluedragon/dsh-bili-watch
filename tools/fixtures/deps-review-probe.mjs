@@ -12,10 +12,13 @@
 //      改坏方式：删掉 beforeRecheck 里的 resetGpu 调用，本节必红。
 //   H  两个精确边界：dropImportCacheUnder 的键匹配、downloadConflict 的互斥对称性。
 //      改坏方式：前缀判断去掉 `|`、或让 all 与单项只单向互斥，本节必红。
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { pyEnvPlan, pythonExecutable, resolveProjRoot } from '../../lib/py-env-plan.mjs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { classifyCudaState, CUDA_STATES, cudaRowFacts } from '../../lib/cuda-dep.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
@@ -37,7 +40,7 @@ function sliceFn(src, sig) {
 }
 function newCtx(extra) {
   // C227-B：同 deps-guards-probe，补真平台别名，别用恒 true 的假桩把平台分支测没了。
-  const ctx = { process, isWin: () => process.platform === 'win32', isMac: () => process.platform === 'darwin', hostPlatform: () => process.platform, console, Date, JSON, Math, Number, String, Array, Object, Set, Promise, setTimeout, clearTimeout, ...extra }
+  const ctx = { process, isWin: () => process.platform === 'win32', isMac: () => process.platform === 'darwin', hostPlatform: () => process.platform, cudaRuntimeSupported: () => true, classifyCudaState, CUDA_STATES, cudaRowFacts, console, Date, JSON, Math, Number, String, Array, Object, Set, Promise, setTimeout, clearTimeout, ...extra }
   ctx.globalThis = ctx
   return ctx
 }
@@ -57,81 +60,114 @@ function report(passMsg) {
 const src = readFileSync(join(root, 'index.js'), 'utf8')
 
 if (section === 'E') {
-  const cands = sliceFn(src, 'function nvidiaSmiCands() {')
-  const smiFn = sliceFn(src, 'async function probeNvidiaSmi() {')
-  const probeFn = sliceFn(src, 'async function probeGpu() {')
-
-  /** @param {'abs'|'libs'|'none'} mode */
+  // 运行的是 index.js 的真实探测及其 pyEnv 薄接线；模拟的只有系统观察和外部命令结果。
+  const code = [
+    'function nvidiaSmiCands() {', 'async function probeNvidiaSmi() {', 'async function probeGpu() {',
+    'function projDir() {', 'function pyEnv() {', 'function venvAsr() {',
+  ].map((sig) => {
+    // 这三层转发是单行定义，不能让旧的「行首 }」切法连带吞掉下一个函数。
+    if (/function (projDir|pyEnv|venvAsr)\(/.test(sig)) {
+      const line = src.split(/\r?\n/).find((s) => s.startsWith(sig) && s.endsWith('}'))
+      if (!line) broken('E 找不到单行定义 ' + sig)
+      return line
+    }
+    return sliceFn(src, sig)
+  }).join('\n')
+  const box = mkdtempSync(join(tmpdir(), 'bw-c147-'))
+  const deps = join(box, 'deps'), proj = join(box, 'proj'), system = join(box, 'sys')
+  const py = pythonExecutable(join(deps, '.venv-asr'), { win: true })
+  const script = join(proj, '_bili-asr.py')
+  const smi = join(system, 'System32', 'nvidia-smi.exe')
   const run = async (mode) => {
-    const stub = `
-      globalThis.__pyCalls = 0
-      globalThis.__smiCalls = []
-      const execFileP = async (cmd, args) => {
-        if (/nvidia-smi/.test(cmd)) {
-          globalThis.__smiCalls.push(cmd)
-          if (cmd === 'nvidia-smi') return { ok: false, stdout: '', err: { code: 'ENOENT' } }
-          if (__ABS) return { ok: true, stdout: 'GPU 0: NVIDIA GeForce RTX 4090 (UUID: x)\\n', err: null }
-          return { ok: false, stdout: '', err: { code: 'ENOENT' } }
-        }
-        globalThis.__pyCalls++
-        if (args && args[0] === '-c') return { ok: __LIBS === 1, stdout: '', err: {} }
-        if (args && args[1] === '--probe-gpu') return { ok: __DLL === 1, stdout: '', err: {} }
-        return { ok: false, stdout: '', err: {} }
-      }
-      const existsSync = () => true
-      const venvAsr = () => ['/stub/venv/python.exe']
-      const join = (...a) => a.join('/')
-      const DEPS = '/stub/deps'
-      const GPU_PROBE_TIMEOUT_MS = 1000
-      const probeWhy = () => 'stub'
-      const cudaLibsBytes = () => __LIBBYTES
-      ${cands}
-      ${smiFn}
-      ${probeFn}
-      globalThis.__ret = probeGpu()
-    `
+    const hasLibs = mode === 'libs' || mode === 'libs-nodll'
+    const calls = [], disk = []
+    const noCommand = { ok: false, stdout: '', err: { code: 'ENOENT' } }
     const ctx = newCtx({
-      __ABS: mode === 'abs',
-      __LIBS: mode === 'libs' || mode === 'libs-nodll' ? 1 : 0,
-      __DLL: mode === 'libs' ? 1 : 0,
-      __LIBBYTES: mode === 'libs' || mode === 'libs-nodll' ? 1300 * 1048576 : 0,
+      process: { env: { SystemRoot: system, BILI_WATCH_PROJ: proj } },
+      isWin: () => true, cudaRuntimeSupported: () => mode !== 'unsupported',
+      pyEnvPlan, resolveProjRoot, depsCfg: () => ({}), join, DEPS: deps, HERE: box,
+      existsSync,
+      GPU_PROBE_TIMEOUT_MS: 1000,
+      cudaLibsBytes: () => { disk.push('runtime-libs'); return hasLibs ? 1300 * 1048576 : 0 },
+      probeWhy: () => '模拟命令未通过',
+      execFileP: async (cmd, args) => {
+        calls.push([cmd, Array.from(args)])
+        if (cmd === 'nvidia-smi' && args[0] === '-L') return noCommand
+        if (cmd === smi && args[0] === '-L') {
+          return mode === 'abs' ? { ok: true, stdout: 'GPU 0: NVIDIA Test GPU (UUID: fixture)\n' } : noCommand
+        }
+        if (cmd === py && args[0] === '-c' && args[1].includes('find_spec')) return { ok: hasLibs }
+        if (cmd === py && args[0] === script && args[1] === '--probe-gpu') {
+          return { ok: mode === 'libs', err: { code: 1 } }
+        }
+        // 不把错传路径或参数当成功。记录后返回失败，交给下面的实际 argv 断言报红。
+        return noCommand
+      },
     })
     try {
-      vm.runInNewContext(stub, ctx, { timeout: 8000 })
+      const ret = await vm.runInNewContext(`${code}\nprobeGpu()`, ctx, { timeout: 8000 })
+      if (!ret?.val) throw Error('probeGpu 没返回 { val }（mode=' + mode + '）')
+      return { ...ret, calls, disk }
     } catch (e) {
-      broken('沙箱 E/' + mode + ' 抛了 ' + e.message)
+      throw new Error('沙箱 E/' + mode + ' 抛了：' + e.message, { cause: e })
     }
-    const ret = await ctx.__ret
-    if (!ret || !ret.val) broken('probeGpu 没返回 { val }（mode=' + mode + '）')
-    return { ret, smiCalls: ctx.__smiCalls, pyCalls: ctx.__pyCalls }
   }
+  const allowed = (v, ok, missing) => {
+    const facts = cudaRowFacts(v)
+    return facts.ok === ok && facts.missing === missing && facts.installable === true
+  }
+  const checkLoad = ({calls}, label) => {
+    must(calls.some(([cmd, args]) => cmd === py && args[0] === '-c' && args[1]?.includes('find_spec')),
+      label + ' 没有用 ASR venv 探 nvidia 包')
+    must(calls.some(([cmd, args]) => cmd === py && args[0] === script && args[1] === '--probe-gpu'),
+      label + ' 没有把选中的 PROJ ASR 脚本传给 --probe-gpu')
+  }
+  let harnessError = null
+  try {
+    mkdirSync(proj)
+    mkdirSync(dirname(py), { recursive: true })
+    writeFileSync(py, 'fixture marker, not an executable\n')
+    writeFileSync(script, '# fixture marker, never executed\n')
+    const abs = await run('abs')
+    must(JSON.stringify(abs.calls.slice(0, 2)) === JSON.stringify([['nvidia-smi', ['-L']], [smi, ['-L']]]),
+      '①绝对路径兜底：应先试 PATH 再试模拟 System32')
+    must(abs.val.deviceCount === 1 && abs.val.state === CUDA_STATES.MISSING && abs.val.noCard === false,
+      '①绝对路径兜底：应认一张卡并判缺库，实际 ' + JSON.stringify(abs.val))
+    must(allowed(abs.val, false, true), '①missing 应可安装且计缺')
 
-  // ① PATH 里没有 nvidia-smi，但 System32 里那份在 → 必须认到卡
-  const abs = await run('abs')
-  must(abs.ret.val.deviceCount === 1, '①绝对路径兜底：deviceCount 应为 1，实际 ' + abs.ret.val.deviceCount)
-  must(abs.ret.val.noCard === false, '①绝对路径兜底：noCard 应为 false，实际 ' + abs.ret.val.noCard)
-  must(abs.smiCalls.length === 2, '①应先试裸名再试绝对路径（2 次），实际 ' + abs.smiCalls.length + ' 次：' + JSON.stringify(abs.smiCalls))
+    const libs = await run('libs')
+    checkLoad(libs, '②有库可加载')
+    must(libs.disk.length === 1 && libs.val.state === CUDA_STATES.READY && libs.val.dllReady === true && libs.val.noCard === false,
+      '②有库且加载通过应为 ready，实际 ' + JSON.stringify(libs.val))
+    must(!/本机无 NVIDIA 显卡/.test(libs.val.note) && allowed(libs.val, true, false), '②ready 提示或行状态不正确')
 
-  // ② 哪儿都找不到 nvidia-smi，但 venv 里已有运行库 → 不许谎称「本机无显卡」，继续探加载能力
-  const libs = await run('libs')
-  must(libs.ret.val.noCard === false, '②已有运行库时 noCard 应为 false（不许谎称无卡），实际 ' + libs.ret.val.noCard)
-  must(libs.ret.val.dllReady === true, '②已有运行库时应继续探 --probe-gpu 并采用结论，实际 dllReady=' + libs.ret.val.dllReady)
-  must(!/本机无 NVIDIA 显卡/.test(String(libs.ret.val.note || '')), '②note 里仍写着「本机无 NVIDIA 显卡」：' + libs.ret.val.note)
+    const blind = await run('libs-nodll')
+    checkLoad(blind, '③有库但加载探测异常')
+    must(blind.val.state === CUDA_STATES.UNKNOWN && blind.val.unknown === true && blind.val.noCard === false,
+      '③有库但显卡/加载情况未证实，应为 unknown，实际 ' + JSON.stringify(blind.val))
+    must(/无法确认显卡/.test(blind.val.note) && !/加载失败|本机无 NVIDIA 显卡/.test(blind.val.note) && allowed(blind.val, false, false),
+      '③显卡/加载情况未证实不能误报为加载失败或没有显卡，仍可手动安装')
 
-  // ④ 有库、但 --probe-gpu 也验不出来 → 既不能说「没卡」，也不能说「加载失败」
-  const blind = await run('libs-nodll')
-  must(blind.ret.val.unknown === true, '④有库但验不出加载：unknown 应为 true，实际 ' + blind.ret.val.unknown)
-  must(blind.ret.val.noCard === false, '④有库但验不出加载：noCard 必须是 false（有库就证明不了没卡），实际 ' + blind.ret.val.noCard)
-  must(!/加载失败/.test(String(blind.ret.val.note || '')), '④note 里还写着「加载失败」（把「没法验证」说成「库坏了」）：' + blind.ret.val.note)
+    const none = await run('none')
+    must(none.val.state === CUDA_STATES.NOT_DETECTED && none.val.noCard === false && none.confident === true,
+      '④无可用探测且没库，应为未检出而非物理无卡，实际 ' + JSON.stringify(none.val))
+    must(none.calls.length === 2 && none.calls.every(([cmd]) => cmd === 'nvidia-smi' || cmd === smi),
+      '④未检出应早退（只试 PATH/绝对路径），不能启动 Python')
+    must(/无法确认/.test(none.val.note) && !/本机无 NVIDIA 显卡|加载失败/.test(none.val.note) && allowed(none.val, false, false),
+      '④未检出提示/行状态不正确')
 
-  // ③ 真没卡、也真没库 → 早退，一句「本机无 NVIDIA 显卡」，python 侧一次都不许调
-  const none = await run('none')
-  must(none.ret.val.noCard === true, '③没卡没库：noCard 应为 true，实际 ' + none.ret.val.noCard)
-  must(none.ret.confident === true, '③没卡没库：confident 应为 true，实际 ' + none.ret.confident)
-  must(none.pyCalls === 0, '③没卡没库：不该再探 python 侧，实际调用了 ' + none.pyCalls + ' 次')
-
-  report('没卡判定三态：绝对路径兜底认卡、有库时不谎称无卡、真无卡才早退（python 侧 0 次）')
+    const unsupported = await run('unsupported')
+    const facts = cudaRowFacts(unsupported.val)
+    must(unsupported.val.state === CUDA_STATES.NOT_APPLICABLE && unsupported.val.noCard === false &&
+      unsupported.calls.length === 0 && unsupported.disk.length === 0 && !facts.installable && !facts.missing && /CPU/.test(unsupported.val.note),
+      '⑤模拟不支持的平台：应不适用、不探测，不显示安装或缺项，并说明 CPU 路径')
+  } catch (e) {
+    harnessError = e
+  } finally { rmSync(box, { recursive: true, force: true }) }
+  if (harnessError) broken(harnessError.message)
+  report('模拟 Windows 四态和不支持平台：绝对路径兜底、PROJ 脚本探加载、早退及状态提示均实测')
 }
+
 
 if (section === 'F') {
   const cacheFn = sliceFn(src, 'function gpuCacheHit(cache, now, ttl, fresh) {')
@@ -279,17 +315,24 @@ if (section === 'H') {
 }
 
 if (section === 'I') {
-  // 这一节守的是 issue #10 与 discussion #9 的**原文要求**，不是我的理解。
+  // issue #23：CUDA 状态改成共享状态机（lib/cuda-dep.mjs）。I 节守兼容外壳 cudaRowNa 的
+  //   新语义 + 状态机直接观测真跑；旧「noCard 即不适用」的断言已按裁定移除。
   const csrc = readFileSync(join(root, 'client.js'), 'utf8')
   const stub = `
     ${sliceFn(src, 'function cudaRowNa(gpu) {')}
     ${sliceFn(csrc, 'function rowBusy(id, clickedId, downloading) {')}
     globalThis.__r = {
-      naNoCard: cudaRowNa({ noCard: true }),
+      naNotApplicable: cudaRowNa({ platformSupported: false }),
       naUnknownNoDll: cudaRowNa({ unknown: true, dllReady: false }),
       naUnknownWithDll: cudaRowNa({ unknown: true, dllReady: true }),
       naHasCard: cudaRowNa({ deviceCount: 1, dllReady: false }),
+      naNoCard: cudaRowNa({ noCard: true }),
       naEmpty: cudaRowNa(null),
+      factsMac: cudaRowFacts({ platformSupported: false }),
+      factsUnknown: cudaRowFacts({ platformSupported: true, smiState: 'error' }),
+      factsMissing: cudaRowFacts({ platformSupported: true, smiState: 'ok', deviceCount: 1, dllReady: false }),
+      factsNotDetected: cudaRowFacts({ platformSupported: true, smiState: 'missing' }),
+      factsReady: cudaRowFacts({ platformSupported: true, dllReady: true }),
       busyClicked: rowBusy('asr', 'asr', []),
       busyFromHost: rowBusy('asr', '', ['asr']),
       busyOther: rowBusy('ocr', '', ['asr']),
@@ -305,13 +348,23 @@ if (section === 'I') {
   const r = ctx.__r
   if (!r) broken('没拿到结果 I')
 
-  // issue #10 问题 1 建议 2：没卡 → 「不适用」
-  must(r.naNoCard === true, 'I/issue1-建议2：没有显卡时必须判「不适用」，实际 ' + r.naNoCard)
-  must(r.naHasCard === false, 'I/issue1-建议3：有卡（deviceCount>0）但库没装好，不许判「不适用」，实际 ' + r.naHasCard)
-  must(r.naEmpty === false, 'I：没有 gpu 数据时不该判「不适用」，实际 ' + r.naEmpty)
-  // 第三种状态：有库但没法确认显卡 → 也必须走「不适用」，否则只能报「加载失败」
-  must(r.naUnknownNoDll === true, 'I：找不找得到 nvidia-smi 都不知道且验不出加载时，应判「不适用」，实际 ' + r.naUnknownNoDll)
-  must(r.naUnknownWithDll === false, 'I：验出加载能力就该给绿，不该判「不适用」，实际 ' + r.naUnknownWithDll)
+  // issue #23：只有平台不支持才是 not_applicable；unknown/not_detected/有卡都不判「不适用」。
+  must(r.naNotApplicable === true, 'I/issue23：平台不支持（macOS）应判「不适用」，实际 ' + r.naNotApplicable)
+  must(r.naUnknownNoDll === false, 'I/issue23：unknown 不该判「不适用」（应保留可手选下载），实际 ' + r.naUnknownNoDll)
+  must(r.naUnknownWithDll === false, 'I/issue23：验出加载能力不该判「不适用」，实际 ' + r.naUnknownWithDll)
+  must(r.naHasCard === false, 'I/issue23：有卡但库没装好不许判「不适用」，实际 ' + r.naHasCard)
+  must(r.naNoCard === false, 'I/issue23：旧 noCard 观测不再直接判「不适用」（ENOENT 不是无卡证明），实际 ' + r.naNoCard)
+  must(r.naEmpty === false, 'I/issue23：没有 gpu 数据时不该判「不适用」，实际 ' + r.naEmpty)
+  must(r.factsMac.state === 'not_applicable' && r.factsMac.na === true && r.factsMac.installable === false,
+    'I/issue23：cudaRowFacts(mac) 应为 not_applicable/na=true/installable=false，实际 ' + JSON.stringify(r.factsMac))
+  must(r.factsUnknown.state === 'unknown' && r.factsUnknown.missing === false && r.factsUnknown.installable === true,
+    'I/issue23：cudaRowFacts(unknown) 应为 unknown/不计缺/可显式下载，实际 ' + JSON.stringify(r.factsUnknown))
+  must(r.factsMissing.state === 'missing' && r.factsMissing.missing === true && r.factsMissing.installable === true,
+    'I/issue23：cudaRowFacts(missing) 应为 missing/计缺/可下载，实际 ' + JSON.stringify(r.factsMissing))
+  must(r.factsNotDetected.state === 'not_detected' && r.factsNotDetected.missing === false && r.factsNotDetected.installable === true,
+    'I/issue23：cudaRowFacts(not_detected) 应为 not_detected/不计缺/可显式下载，实际 ' + JSON.stringify(r.factsNotDetected))
+  must(r.factsReady.state === 'ready' && r.factsReady.ok === true && r.factsReady.missing === false,
+    'I/issue23：cudaRowFacts(ready) 应为 ready/ok=true/不计缺，实际 ' + JSON.stringify(r.factsReady))
 
   // issue #10 问题 3 建议 1：面板把按钮置灰
   must(r.busyClicked === true, 'I/issue3-建议1：刚点的行应禁用，实际 ' + r.busyClicked)
@@ -324,7 +377,7 @@ if (section === 'I') {
   // 断言仍是「/status 把活性表以 downloading 字段发出去」，只跟着改接线字面；形状由 C177 真跑守。
   must(/downloading:\s*Array\.from\(DOWNLOADING\.keys\(\)\)/.test(src), 'I/契约：/status 没把 DOWNLOADING 以 downloading 字段发出去')
 
-  report('issue #10 三条建议逐条对上：没卡→不适用（有卡时不许）、无法确认→不适用且不报加载失败、下载中→面板禁用对应行')
+  report('issue #23：仅平台不支持→不适用；unknown/not_detected/missing 均可手选且只有 missing 计缺；旧 noCard 不再直接判不适用；下载中禁用保持')
 }
 
 // 未知节名必须显式失败：上面每一节都是 if(...)，拼错名字会什么都不跑、静默 exit 0，

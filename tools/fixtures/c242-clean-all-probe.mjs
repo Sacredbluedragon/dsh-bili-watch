@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -53,7 +54,7 @@ function seed(dir, opts = {}) {
     put(join(dir, '用户素材.psd'), 'U'.repeat(55))
     put(join(dir, 'sheet-tmp', '没有凭证目录', '用户文件.psd'), 'P'.repeat(44))
   }
-  put(join(dir, MARK), 'bili-watch cache root\n')
+  put(join(dir, MARK), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
 }
 
 function snap(dir) {
@@ -98,6 +99,8 @@ const run = (args, cache) => {
 }
 
 function experiment(cache, args, opts = {}) {
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  cache = join(cache, SPECIAL_ROOT_NAME)
   seed(cache, opts)
   const before = totals(cache)
   const snapBefore = snap(cache)
@@ -115,11 +118,12 @@ try {
   result.main = experiment(join(tmp, 'cache-main'), ['--permanent'])
   result.guarded = experiment(join(tmp, 'cache-guarded'), ['--permanent'], { guarded: true })
   // 常规 clean（不带 --all）：五类目录与 last-error 仍按保守口径，一个字不许放宽。
-  seed(join(tmp, 'cache-normal'))
-  result.normal = { before: totals(join(tmp, 'cache-normal')) }
-  result.normal.real = run(['clean', '--permanent'], join(tmp, 'cache-normal'))
-  result.normal.after = totals(join(tmp, 'cache-normal'))
-  result.normal.snapAfter = snap(join(tmp, 'cache-normal'))
+  const normalCache = join(tmp, 'cache-normal', SPECIAL_ROOT_NAME)
+  seed(normalCache)
+  result.normal = { before: totals(normalCache) }
+  result.normal.real = run(['clean', '--permanent'], normalCache)
+  result.normal.after = totals(normalCache)
+  result.normal.snapAfter = snap(normalCache)
 
   // 下载产物收尾：真调 lib（未落地时给 missing，判据据此红，不伪装成脚本崩）。
   let sc = null

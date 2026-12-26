@@ -45,13 +45,18 @@ try {
   result.runs.F = run(['doctor', '--format', 'json', '--grid', '4x4', '--cues'])
   // G：--help 只打帮助，不叠这一行。
   result.runs.G = run(['doctor', '--help', '--scene'])
+  // H：无文件也会走分派前告警，低成本区分 local 真接受的 --fresh 和不接受的 --scene。
+  result.runs.H = run(['local', '--fresh', '--scene'])
+  // I：cred 已迁出全局参数——doctor 不是 sub/sheet/text，不能再被静默放过。
+  result.runs.I = run(['doctor', '--format', 'json', '--cred', 'x'])
 
   // 纯函数真调用（不是造环境）：期望值写死在夹具里，不拿被测函数读的那张表当答案。
   result.pure = {
     doctorScene: unacceptedFlags('doctor', ['doctor', '--scene']),
     doctorAccepted: unacceptedFlags('doctor', ['doctor', '--format', 'json']),
     sheetAccepted: unacceptedFlags('sheet', ['sheet', '--grid', '4x4', '--dry-run', '--dur', '60']),
-    globalOk: unacceptedFlags('doctor', ['doctor', '--quiet', '--p', '2', '--step', '5', '--asr-max', '1000', '--cred', 'x', '--help']),
+    globalOk: unacceptedFlags('doctor', ['doctor', '--quiet', '--p', '2', '--step', '5', '--asr-max', '1000', '--help']),
+    doctorCred: unacceptedFlags('doctor', ['doctor', '--cred', 'x']),
     unknownCmd: unacceptedFlags('--help', ['--help']),
     unknownFlag: unacceptedFlags('doctor', ['doctor', '--notaflag']),
     multiSorted: unacceptedFlags('doctor', ['doctor', '--grid', '4x4', '--cues']),

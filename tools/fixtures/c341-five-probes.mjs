@@ -14,6 +14,9 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import vm from 'node:vm'
+import { sanitizeWhy } from '../../lib/diag.mjs'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
+import { SLASH_COMMAND_NAMES } from '../../lib/host-commands.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -22,7 +25,8 @@ const IDX = join(ROOT, 'index.js')
 const CACHE_PATH = pathToFileURL(join(ROOT, 'lib', 'cache-path.mjs')).href
 const tmp = mkdtempSync(join(tmpdir(), 'bw-c341-'))
 const home = join(tmp, 'home')
-const cache = join(tmp, 'cache')
+// 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+const cache = join(tmp, SPECIAL_ROOT_NAME)
 mkdirSync(home, { recursive: true })
 mkdirSync(cache, { recursive: true })
 const isolatedEnv = {
@@ -85,7 +89,8 @@ try {
   const stepNames = /function splitNextStep\(/.test(src) ? ['splitNextStep'] : []
   const { lookup } = runOriginal(src, ['lookup', ...stepNames], {
     runLook,
-    COMMANDS: ['text', 'clean', 'hot', 'login', 'search', 'comments'],
+    sanitizeWhy,
+    SLASH_COMMAND_NAMES,
     writeLastRun: () => {},
     extractWrittenPath: () => null,
     suggestFlag: (x) => String(x),

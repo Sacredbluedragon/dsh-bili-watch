@@ -41,7 +41,7 @@ console.log(JSON.stringify({
   anchorOk,
   callCount: (src.match(/asrCoverageNotice\(/g) || []).length,
   importOk: src.includes("import { asrCoverageNotice } from '../lib/asr-coverage.mjs'"),
-  placementOk: rateAt > src.indexOf('const a = await transcribe') && branchAt > rateAt,
+  placementOk: (() => { const cmd = src.indexOf('async function cmdText('); const a = src.indexOf('await transcribe(', cmd); return cmd >= 0 && a > cmd && rateAt > a && branchAt > rateAt })(),
   quietOk: /push\('--quiet'\)/.test(idx),
   filterOk: /filter\(\(l\) => l\.includes\('⚠'\)\)/.test(idx),
   snippet,

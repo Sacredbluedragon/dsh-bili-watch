@@ -14,12 +14,15 @@
 //      改坏方式：删掉 runDownload 里的 downloadConflict 判断、或让 lockState 恒 free、
 //      或把 moveSemiVenv 的 throw 改回只打印，本节必红。
 //   D  newVenv：--python 指定的解释器必须真的拿去做 `-m venv`。
-//      改坏方式：把 `plan.exe ||` 删掉，本节必红（桩的 systemPython 返回 PATH_STUB）。
-import { readFileSync } from 'node:fs'
+//      真 CLI 入参 → 规划 → spawn：PATH 另有可用解释器，仍须使用显式指定者。
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { depsLockVerdict } from '../../lib/deps-lock.mjs'
+import { classifyCudaState, CUDA_STATES, cudaRowFacts } from '../../lib/cuda-dep.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..', '..')
@@ -50,6 +53,11 @@ function newCtx(extra) {
     isWin: () => process.platform === 'win32',
     isMac: () => process.platform === 'darwin',
     hostPlatform: () => process.platform,
+    // issue #23：probeGpu 现在先查平台，再用共享状态机判定；这里给真函数，不写假桩。
+    cudaRuntimeSupported: () => true,
+    classifyCudaState,
+    CUDA_STATES,
+    cudaRowFacts,
     console,
     Date,
     JSON,
@@ -98,6 +106,9 @@ if (section === 'A') {
     }
     const existsSync = () => true
     const venvAsr = () => ['/stub/venv/python.exe']
+    // 2026-12-23：probeGpu 的 ASR 探测改读 pyEnv().asr.script（found/selected）；沙箱补同名桩，
+    //   否则 ReferenceError pyEnv is not defined，整段断言还没跑就 rc=1（test 桩漂移，不是产品 bug）。
+    const pyEnv = () => ({ asr: { script: { found: false, selected: '' }, python: { candidates: ['/stub/venv/python.exe'] } } })
     const join = (...a) => a.join('/')
     const DEPS = '/stub/deps'
     const GPU_PROBE_TIMEOUT_MS = 1000
@@ -116,21 +127,35 @@ if (section === 'A') {
   }
   const ret = await ctx.__ret
   if (!ret || !ret.val) broken('probeGpu 没返回 { val }')
-  must(ret.val.noCard === true, 'noCard 应为 true，实际 ' + JSON.stringify(ret.val.noCard))
+  // issue #23：ENOENT 不再等于「物理无卡」；没有运行库时是 not_detected，仍保留可显式下载资格。
+  must(ret.val.state === CUDA_STATES.NOT_DETECTED, 'ENOENT 无库时 state 应为 not_detected，实际 ' + JSON.stringify(ret.val.state))
+  must(ret.val.noCard === false, 'noCard 不应为 true（ENOENT 不是无卡证明），实际 ' + JSON.stringify(ret.val.noCard))
   must(ret.confident === true, 'ENOENT 是确定结论，confident 应为 true，实际 ' + JSON.stringify(ret.confident))
   must(!/加载失败/.test(String(ret.val.note || '')), 'note 里还带着「加载失败」：' + ret.val.note)
   must(!/nvidia 包/.test(String(ret.val.note || '')), 'note 里还带着 nvidia 包探测结论：' + ret.val.note)
   must(!/ASR 环境还没装/.test(String(ret.val.note || '')), 'note 里还带着「装完 ASR 才能判断」那句：' + ret.val.note)
-  must(ctx.__pyCalls === 0, '无卡时不该再探 python 侧（find_spec / --probe-gpu），实际调用了 ' + ctx.__pyCalls + ' 次')
+  must(!/本机无 NVIDIA 显卡/.test(String(ret.val.note || '')), 'note 里还宣称「本机无 NVIDIA 显卡」：' + ret.val.note)
+  must(ctx.__pyCalls === 0, '未检出时不该再探 python 侧（find_spec / --probe-gpu），实际调用了 ' + ctx.__pyCalls + ' 次')
 
-  // 面板侧：na 行不给下载按钮、也不计入「缺 N 个依赖」（issue #10 建议 2）
+  // 面板侧：not_applicable 不给下载按钮、也不计入「缺 N 个依赖」；unknown/not_detected 可显式下载但不计缺。
   const csrc = readFileSync(join(root, 'client.js'), 'utf8')
+  // 2026-12-23 面板首批：canDownloadRow 改走 actionGate/legacyDownloadGate（后端 actions 若在则以它为准，
+  //   这些用例都没有 actions）——夹具一起抠这两个产品函数，不另抄旧判据。
   const cStub = `
+    ${sliceFn(csrc, 'function actionGate(d, kind) {')}
+    ${sliceFn(csrc, 'function legacyDownloadGate(d) {')}
+    ${sliceFn(csrc, 'function downloadGate(d) {')}
     ${sliceFn(csrc, 'function canDownloadRow(d) {')}
     ${sliceFn(csrc, 'function missingDeps(deps) {')}
     globalThis.__c = {
-      naBtn: canDownloadRow({ id: 'cuda', ok: false, na: true, installable: true }),
-      naMissing: missingDeps([{ id: 'cuda', ok: false, na: true }]).length,
+      naBtn: canDownloadRow({ id: 'cuda', ok: false, state: 'not_applicable', na: true, missing: false, installable: false }),
+      naMissing: missingDeps([{ id: 'cuda', ok: false, state: 'not_applicable', na: true, missing: false, installable: false }]).length,
+      unknownBtn: canDownloadRow({ id: 'cuda', ok: false, state: 'unknown', missing: false, installable: true }),
+      unknownMissing: missingDeps([{ id: 'cuda', ok: false, state: 'unknown', missing: false, installable: true }]).length,
+      notDetectedBtn: canDownloadRow({ id: 'cuda', ok: false, state: 'not_detected', missing: false, installable: true }),
+      notDetectedMissing: missingDeps([{ id: 'cuda', ok: false, state: 'not_detected', missing: false, installable: true }]).length,
+      missingBtn: canDownloadRow({ id: 'cuda', ok: false, state: 'missing', missing: true, installable: true }),
+      missingMissing: missingDeps([{ id: 'cuda', ok: false, state: 'missing', missing: true, installable: true }]).length,
       normalBtn: canDownloadRow({ id: 'asr', ok: false, installable: true }),
       normalMissing: missingDeps([{ id: 'asr', ok: false }]).length,
     }
@@ -142,13 +167,20 @@ if (section === 'A') {
     broken('沙箱（client）抛了 ' + e.message)
   }
   const c = cctx.__c
-  must(c.naBtn === false, 'na 行仍给了下载按钮')
-  must(c.naMissing === 0, 'na 行仍被计入「缺 N 个依赖」')
-  must(c.normalBtn === true, '正常的缺依赖行不该被 na 判断误伤（按钮没了）')
-  must(c.normalMissing === 1, '正常的缺依赖行不该被 na 判断误伤（计数没了）')
+  must(c.naBtn === false, 'not_applicable 行仍给了下载按钮')
+  must(c.naMissing === 0, 'not_applicable 行仍被计入「缺 N 个依赖」')
+  must(c.unknownBtn === true, 'unknown 行应保留显式下载按钮')
+  must(c.unknownMissing === 0, 'unknown 行仍被计入「缺 N 个依赖」')
+  must(c.notDetectedBtn === true, 'not_detected 行应保留显式下载按钮')
+  must(c.notDetectedMissing === 0, 'not_detected 行仍被计入「缺 N 个依赖」')
+  must(c.missingBtn === true, '正常有卡缺库行应可下载')
+  must(c.missingMissing === 1, '正常有卡缺库行应计入「缺 N 个依赖」')
+  must(c.normalBtn === true, '正常的缺依赖行不该被状态判断误伤（按钮没了）')
+  must(c.normalMissing === 1, '正常的缺依赖行不该被状态判断误伤（计数没了）')
   // 2026-11-03 自审第二轮：na 的判定被抽成 cudaRowNa（要能同时覆盖「没卡」和「不知道有没有卡」），
   //   这里改成守「接线」——语义由 deps-review-probe 的 I 节逐条跑；这条只保证没人把它绕开。
-  must(/na:\s*cudaRowNa\(gpu\)/.test(src.replace(/\r\n/g, '\n')), 'index.js 的 cuda 行没把 na 交给 cudaRowNa（判定逻辑被绕开）')
+  must(/cudaFacts\s*=\s*cudaRowFacts\(gpu\)/.test(src.replace(/\r\n/g, '\n')), 'index.js 的 cuda 行没把 gpu 交给 cudaRowFacts（判定逻辑被绕开）')
+  must(/na:\s*cudaFacts\.na/.test(src.replace(/\r\n/g, '\n')), 'index.js 的 cuda 行没把 na 交给 cudaFacts（判定逻辑被绕开）')
   // 自审补的一条：早退会让 cudaLibs 恒 false，无卡机器上那行就失去「删除」按钮，
   //   已装的 1.4 GB 运行库清不掉。判据只能落在源码这一行（depRows 是 async 且要真查文件系统，
   //   抠不出来单独跑），所以这里明说是文本判据，不再假装是行为判据。
@@ -157,7 +189,7 @@ if (section === 'A') {
     'cuda 行的 removable 只看 cudaLibs：无卡早退后「删除」按钮会消失，已装的运行库清不掉',
   )
 
-  report('无卡早退（python 侧 0 次调用），note 只有一句「本机无 NVIDIA 显卡，ASR 走 CPU」；面板 na 行不给按钮、不计缺失')
+  report('ENOENT 未检出：state=not_detected、noCard=false、python 侧 0 次调用；面板 not_applicable 不给按钮不计缺，unknown/not_detected 可手选但不计缺，missing 计缺')
 }
 
 if (section === 'B') {
@@ -261,6 +293,7 @@ if (section === 'C') {
     const join = (...a) => a.join('/')
     const existsSync = () => true
     const appendFileSync = () => {}
+    const appendBoundedLog = () => ({ trimmed: false, size: 0 })
     const openSync = () => 3
     const closeSync = () => {}
     // 0.4.8 C4b 加的跨进程锁同步预检：本节只验进程内互斥，桩成「没人占锁」。
@@ -380,47 +413,45 @@ if (section === 'C') {
 }
 
 if (section === 'D') {
-  const src = readFileSync(join(root, 'scripts', 'fetch-deps.mjs'), 'utf8').replace(/\r\n/g, '\n')
-  const body = sliceFn(src, 'function newVenv(venv) {')
-  const PLAN_EXE = 'D:/RealPython/python.exe'
-  const stub = `
-    const calls = []
-    const VENV = '/stub/venv'
-    const pyPlan = () => ({ mode: 'python', version: '3.12', uv: '', exe: ${JSON.stringify(PLAN_EXE)}, desc: 'stub' })
-    const run = (cmd, args) => { calls.push([cmd, args]); return { code: 0, out: '' } }
-    const existsSync = () => true
-    const venvPy = (v) => v + '/Scripts/python.exe'
-    const log = () => {}
-    const moveSemiVenv = () => {}
-    const rmSync = () => {}
-    const bootstrapPip = () => true
-    const systemPython = () => 'PATH_STUB'
-    ${body}
-    globalThis.__r = (() => {
-      try {
-        const py = newVenv(VENV)
-        const venvCall = calls.find((c) => c[1] && c[1][0] === '-m' && c[1][1] === 'venv')
-        return { py, venvCall, calls }
-      } catch (e) {
-        return { threw: String(e && e.message) }
-      }
-    })()
-  `
-  const ctx = newCtx({})
+  const box = mkdtempSync(join(tmpdir(), 'bw-c146-'))
+  let result
   try {
-    vm.runInNewContext(stub, ctx, { timeout: 5000 })
-  } catch (e) {
-    broken('沙箱抛了 ' + e.message)
+    const paths = Object.fromEntries(['deps', 'home', 'dsh', 'bin', 'tmp', 'config', 'cache'].map((key) => {
+      const path = join(box, key)
+      mkdirSync(path)
+      return [key, path]
+    }))
+    const preferred = join(paths.bin, 'explicit-python.exe')
+    const fallback = join(paths.bin, 'fallback-python.exe')
+    for (const py of [preferred, fallback]) writeFileSync(py, 'fixture marker, not an executable\n')
+    const env = { HOME: paths.home, USERPROFILE: paths.home, APPDATA: paths.config, LOCALAPPDATA: paths.config,
+      XDG_CONFIG_HOME: paths.config, XDG_CACHE_HOME: paths.cache, TEMP: paths.tmp, TMP: paths.tmp, TMPDIR: paths.tmp,
+      DSH_HOME: paths.dsh, BILI_WATCH_DEPS: paths.deps, BILI_WATCH_PROJ: paths.deps, PATH: paths.bin,
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      K5_LEG1_CASE: JSON.stringify({ kind: 'venv', box, preferred, fallback }),
+    }
+    const target = join(paths.deps, '.venv-ocr')
+    const child = spawnSync(process.execPath, [
+      '--import', new URL('k5-leg1-boundary.mjs', import.meta.url).href,
+      join(root, 'scripts', 'fetch-deps.mjs'), 'ocr', '--no-proxy', '--mirror', 'global', '--python', preferred,
+    ], { encoding: 'utf8', timeout: 12000, windowsHide: true, env })
+    const receipt = child.stdout?.match(/^K5_LEG1_VENV=(.+)$/m)?.[1]
+    if (child.error || child.status !== 0 || !receipt) {
+      result = { broken: `安装器未到 venv 命令边界（rc=${child.status}）：${child.error || child.stderr || child.stdout || ''}` }
+    } else {
+      const { cmd, args, checked } = JSON.parse(receipt)
+      must(checked.includes(preferred), '安装器没有用 --python 选项做版本检查')
+      must(cmd === preferred, '`-m venv` 应使用 --python 指定解释器，实际用了 ' + (cmd === fallback ? 'PATH 后备解释器' : cmd))
+      must(args.length === 3 && args[0] === '-m' && args[1] === 'venv' && args[2] === target,
+        '`-m venv` 参数未指向受管 OCR 环境：' + JSON.stringify(args))
+      result = { captured: true }
+    }
+  } finally {
+    rmSync(box, { recursive: true, force: true })
   }
-  const r = ctx.__r
-  if (!r) broken('没拿到结果')
-  if (r.threw) {
-    console.log('FAIL: newVenv 抛了 —— ' + r.threw)
-    process.exit(1)
-  }
-  must(r.venvCall, 'newVenv 没调 `-m venv`（calls=' + JSON.stringify(r.calls) + '）')
-  must(r.venvCall && r.venvCall[0] === PLAN_EXE, '`-m venv` 用的解释器应是 --python 指定的 ' + PLAN_EXE + '，实际 ' + (r.venvCall && r.venvCall[0]))
-  report('--python 指定的解释器被真的用于建 venv')
+  if (result.broken) broken(result.broken)
+  report('--python 通过真 CLI 版本检查，首先启动指定解释器执行 `-m venv`；到边界即停，未运行 Python 或安装')
 }
+
 
 broken('未知的节名：' + (section || '(空)'))

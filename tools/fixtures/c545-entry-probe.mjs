@@ -48,6 +48,10 @@ const asrScript = `import os, sys, json\n` +
   `    open(r, 'w', encoding='utf-8').write(os.environ.get('HF_HOME', ''))\n` +
   `print(json.dumps({'text': 'c545', 'segments': []}))\n`
 writeFileSync(join(deps, '_bili-asr.py'), asrScript, 'utf8')
+// R1 起 CLI 就绪判定会真跑 `python -B -c "import faster_whisper"` 探针：
+//   临时 venv 里放一个空的 faster_whisper 包，让探针通过；真正转写仍由 _bili-asr.py 记录 HF_HOME。
+mkdirSync(join(deps, '.venv-asr', 'Lib', 'site-packages', 'faster_whisper'), { recursive: true })
+writeFileSync(join(deps, '.venv-asr', 'Lib', 'site-packages', 'faster_whisper', '__init__.py'), '', 'utf8')
 
 // 隔离 env：模块加载时 DEPS/PROJ/HF_HOME_DIR 都按这套算，四组合共用。
 process.env.BILI_WATCH_DEPS = deps
@@ -61,11 +65,15 @@ const bigFile = (p, size) => { const fd = openSync(p, 'w'); try { ftruncateSync(
 const mkHome = (base, kind) => {
   const h = join(base, '.hf-home')
   if (kind === 'absent') { try { rmSync(h, { recursive: true, force: true }) } catch {}; return h }
-  const snap = join(h, 'hub', 'models--Systran--faster-whisper-small', 'snapshots', 'rev')
+  const repoDir = join(h, 'hub', 'models--Systran--faster-whisper-small')
+  const snap = join(repoDir, 'snapshots', 'rev')
+  mkdirSync(join(repoDir, 'refs'), { recursive: true })
+  writeFileSync(join(repoDir, 'refs', 'main'), 'rev', 'utf8')
   mkdirSync(snap, { recursive: true })
   bigFile(join(snap, 'model.bin'), kind === 'complete' ? MODEL_MIN + 1024 : 1024)
   writeFileSync(join(snap, 'config.json'), '{}', 'utf8')
   writeFileSync(join(snap, 'tokenizer.json'), '{}', 'utf8')
+  writeFileSync(join(snap, 'vocabulary.txt'), 'v', 'utf8')
   return h
 }
 const setScene = (tag, depsKind, projKind) => ({

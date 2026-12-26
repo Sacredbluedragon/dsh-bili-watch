@@ -30,7 +30,7 @@ const out = { anchorHits: hits }
 try {
   const own = await import(pathToFileURL(path.join(libClone, 'cache-own.mjs')).href)
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'c502f-root-'))
-  fs.writeFileSync(path.join(r, '.bili-watch-root'), '')
+  fs.writeFileSync(path.join(r, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   // 散文件：顶层 tool.txt
   const f = path.join(r, 'top.mwxyz123.tool.txt')
   fs.writeFileSync(f, '1111')

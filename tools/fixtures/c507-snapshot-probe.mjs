@@ -11,6 +11,7 @@ import os from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '../..')
@@ -23,15 +24,15 @@ function mkSandbox(tag, marked) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'c507-' + tag + '-'))
   const home = path.join(base, 'home'); fs.mkdirSync(home, { recursive: true })
   const deps = path.join(base, 'deps'); fs.mkdirSync(deps, { recursive: true })
-  const cache = path.join(base, 'cache'); fs.mkdirSync(cache, { recursive: true })
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  const cache = path.join(base, SPECIAL_ROOT_NAME); fs.mkdirSync(cache, { recursive: true })
   let target = null
   if (marked) {
-    fs.writeFileSync(path.join(cache, '.bili-watch-root'), '')
+    fs.writeFileSync(path.join(cache, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
     const d = path.join(cache, 'httpsb23.tvC5070001')
     fs.mkdirSync(d, { recursive: true })
     target = path.join(d, 'a.mwxyz123.tool.txt')
     fs.writeFileSync(target, Buffer.alloc(2097169, 0x61))
-    fs.writeFileSync(path.join(cache, 'user.txt'), 'foreign')
   }
   return { base, home, deps, cache, target, marked }
 }

@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
+import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const TREE = join(HERE, '..', '..')
@@ -29,7 +30,8 @@ try {
 }
 
 try {
-  const home = join(tmp, 'home'), deps = join(tmp, 'deps'), cache = join(tmp, 'cache'), outDir = join(tmp, 'out')
+  // 新规则：工作根末段必须是专用名，否则 resolveCacheDir 会再拼一层，现场落到错位置。
+  const home = join(tmp, 'home'), deps = join(tmp, 'deps'), cache = join(tmp, SPECIAL_ROOT_NAME), outDir = join(tmp, 'out')
   for (const d of [home, deps, cache, outDir]) mkdirSync(d, { recursive: true })
   put(join(deps, '.bili-watch-root'), 'deps root\n')
   writeFileSync(join(deps, 'deps-config.json'), JSON.stringify({ defaultOut: outDir }) + '\n', 'utf8')

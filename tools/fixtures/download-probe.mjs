@@ -8,7 +8,7 @@
 //   任何一支被搬丢都不会在基线上留下痕迹。把它搬进 lib/media.mjs 时，
 //   上限文案还从写死的「512 MB」改成由 maxBytes 算出来——这里顺手把「上限=2 MB」钉住。
 import http from 'node:http'
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -65,7 +65,8 @@ const run = async (name, url, opts = {}) => {
     r.err = String(e?.message ?? e)
   }
   r.destExists = existsSync(dest)
-  r.partLeft = existsSync(`${dest}.part`)
+  // v3：.part 带 pid 唯一化；两种名字都查，旧名残留也算失败，新的按 pid 逐个查。
+  r.partLeft = existsSync(`${dest}.part`) || existsSync(`${dest}.part.${process.pid}`)
   out[name] = r
 }
 
@@ -81,6 +82,25 @@ await run('tiny', `${base}/tiny`)
 await run('net', 'http://127.0.0.1:1/x', {
   onNetError: (e, url) => new Error(`NETWRAP:${e?.cause?.code || e?.message}@${url}`),
 })
+
+// 步骤2a 独立核查必修：rename 失败（dest 已存在且是目录 → Windows EPERM）时，
+//   写 part 之后抛的这一支 C83 原来抓不到（其余失败都在写 part 之前）。
+//   单独字段（不用 ok）以免混进上面的失败分支零残留统计。
+{
+  const dest = join(dir, 'rename-fail.mp4')
+  mkdirSync(dest) // 文件 rename 到目录必然失败，逼出 rename 的 catch
+  const r = {}
+  try {
+    await downloadTo(`${base}/ok`, dest, { maxBytes: 2 * 1024 * 1024 })
+    r.threw = false
+  } catch (e) {
+    r.threw = true
+    r.err = String(e?.code || e?.message || e)
+  }
+  r.partLeft = existsSync(`${dest}.part`) || existsSync(`${dest}.part.${process.pid}`)
+  r.destStillDir = existsSync(dest)
+  out.renameFail = r
+}
 
 server.close()
 rmSync(dir, { recursive: true, force: true })

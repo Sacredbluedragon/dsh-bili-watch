@@ -30,7 +30,15 @@ const { rows } = collect(REPO)
 // 干净树只取「整行恰好命中一类禁词」的真实行，按**原相对路径**写回去：
 // 这些路径本来就在对应白名单里，守卫必须放行。行文本原样，不拼接、不改写。
 const single = rows.filter((r) => TOKENS.filter((t) => r.text.includes(t)).length === 1)
-const sample = TOKENS.map((t) => single.find((r) => r.token === t)).filter(Boolean)
+const dump = spawnSync(process.execPath, [guard, '--dump-legacy'], { encoding: 'utf8', timeout: 30000 })
+if (dump.status !== 0) throw new Error(`C226 cannot read guard allow files (rc=${dump.status})`)
+const { allowFiles } = JSON.parse(dump.stdout)
+const sample = TOKENS.map((t) => {
+  // 首个命中可能正是被 C226 拦下的新违规，不能拿它给干净组当白名单样本。
+  const row = single.find((r) => r.token === t && allowFiles[t]?.includes(r.rel))
+  if (!row) throw new Error(`C226 needs a real allowlisted source line for ${t}`)
+  return row
+})
 const cleanByFile = new Map()
 for (const r of sample) {
   if (!cleanByFile.has(r.rel)) cleanByFile.set(r.rel, [])

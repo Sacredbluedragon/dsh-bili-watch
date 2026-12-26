@@ -6,7 +6,7 @@
  * 子进程 async import，回传 C539_JSON= 给同步判据解析。
  */
 import { pathToFileURL } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdtempSync, writeFileSync, readFileSync, statSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -114,12 +114,29 @@ try {
       })
       const input = '取齐正文'.repeat(900) // ≈3600 码点 > cap 2000，必走落盘 + 截断
       const receipt = trimForModel(input, 'text', 'BV_C539', false, {})
-      const pathM = /全文已存：([^\s）)]+)/.exec(receipt)
-      const receiptPath = pathM ? pathM[1] : null
+      // 回执路径按真实边界取（0124 单）：回执尾行形如
+      //   `…（全文 N 字，只回了前 M 字；全文已存：<f>）\n要看完整版：…`
+      //   路径本身可含空格（如 `D:/007 Dsh工作区/_临时/…`），按 \s 截断会取到半截路径，
+      //   半截前缀可能恰好是别的真实文件（实测读回另一份日志）。真实边界是闭合括号「）」后接换行。
+      const receiptPath = (() => {
+        const at = receipt.indexOf('全文已存：')
+        if (at < 0) return null
+        const rest = receipt.slice(at + '全文已存：'.length)
+        const end = rest.indexOf('）\n要看完整版')
+        const raw = end >= 0 ? rest.slice(0, end) : rest.split('）')[0]
+        return String(raw || '').trim() || null
+      })()
+      // 读回前先确认目标确属本轮临时目录：路径不在 tmp 子树内一律不读，
+      //   避免把「取到半截前缀恰好命中别人文件」当成取齐证据。
+      const insideTmp = (() => {
+        if (!receiptPath) return false
+        const rel = relative(tmp, receiptPath)
+        return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+      })()
       const blocks = tool.output.render({}, { ok: true, text: receipt })
       const arr = Array.isArray(blocks) ? blocks : []
       let disk = null
-      if (receiptPath) {
+      if (receiptPath && insideTmp) {
         const body = readFileSync(receiptPath, 'utf8')
         disk = {
           bytes: statSync(receiptPath).size,
@@ -133,6 +150,9 @@ try {
         inputLen: cpLen(input),
         receiptLen: cpLen(receipt),
         receiptHasPath: !!receiptPath,
+        receiptPathInsideTmp: insideTmp,
+        // 该路径自身带空白（TEMP 含空格/中文时）就是旧写法会截断的现场，留作证据。
+        receiptPathHadSpace: !!receiptPath && /\s/.test(receiptPath),
         receiptPath: receiptPath ? receiptPath.replace(tmp, '<TMP>') : null,
         blockShapeOk: arr.length === 1 && arr[0]?.type === 'text',
         blocks: arr.length,

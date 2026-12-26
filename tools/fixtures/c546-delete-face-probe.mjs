@@ -3,10 +3,12 @@
 //   代价数据从 /status deps[].size 取，夹具不另写代价表副本（C543 假绿口子）。
 //   现场 1/3/4 真跑文件系统：用 compile 抠 index.js 的真 deleteDeps 注入受控 DEPS，对隔离目录真 rmSync。
 //   现场 5/6/7 真走 request()：受控 fetch 回不同 status，真点击删除按钮，读渲染树 data-bl-note 文案。
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, statSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, statSync, lstatSync, unlinkSync } from 'node:fs'
+import { join, dirname, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { makeDeleteResult, deleteGate, summarizeDeleteResults } from '../../lib/dep-actions.mjs'
+import { inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries, managedModelRepoPath } from '../../lib/model-delete.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -25,12 +27,27 @@ const fnBody = (src, name) => {
   if (end < 0) throw new Error('unbalanced ' + name)
   return src.slice(start, end)
 }
-const compileDeps = (idxSrc, { DEPS, SHARED_CRED, LEGACY_CRED, venvAsr }) => {
-  const body = fnBody(idxSrc, 'deleteDeps')
+const compileDeps = (idxSrc, { DEPS, SHARED_CRED, LEGACY_CRED }) => {
+  // 2026-12-23 面板首批：deleteDeps 拆成 deleteOneYtdlp/Model/Credential/Cuda + deleteDeps，
+  //   逐目标回执靠 lib/dep-actions.mjs 的 makeDeleteResult/deleteGate/summarizeDeleteResults。
+  //   夹具只验「真删只动勾选」，所以锁/探测/环境查询用同名静态桩，删除主体仍是产品源码。
+  const body = [
+    'deleteOneYtdlp', 'deleteOneModel', 'deleteOneCredential', 'deleteOneCuda', 'deleteDeps',
+  ].map((n) => fnBody(idxSrc, n)).join('\n') + '\nreturn deleteDeps'
   // 注入自由变量为 new Function 形参；existsSync/rmSync/join 用真 node 模块
-  const names = ['DEPS', 'SHARED_CRED', 'LEGACY_CRED', 'isWin', 'existsSync', 'rmSync', 'join', 'venvAsr', 'runExecFileSync', 'resetGpuCache']
-  const vals = [DEPS, SHARED_CRED, LEGACY_CRED, () => true, existsSync, rmSync, join, venvAsr, () => {}, () => {}]
-  const fn = new Function(...names, body + '\nreturn deleteDeps')
+  const names = ['DEPS', 'SHARED_CRED', 'LEGACY_CRED', 'isWin', 'existsSync', 'rmSync', 'lstatSync', 'unlinkSync', 'join', 'resolve',
+    'venvAsr', 'runExecFileSync', 'resetGpuCache', 'pyEnv', 'sanitizeDiagText', 'sanitizeWhy', 'cudaLibsBytes', 'dirStat',
+    'makeDeleteResult', 'deleteGate', 'summarizeDeleteResults', 'deleteBusyWhy', 'downloadLockBusy',
+    'acquireDepsLock', 'releaseDepsLock', 'invalidateDepsProbeCaches',
+    'inspectManagedModel', 'removeManagedModel', 'otherModelCopies', 'listKeptModelEntries', 'managedModelRepoPath']
+  const modelHome = join(DEPS, '.hf-home')
+  const vals = [DEPS, SHARED_CRED, LEGACY_CRED, () => true, existsSync, rmSync, lstatSync, unlinkSync, join, resolve,
+    () => [], () => { throw new Error('c546 不应真跑 pip') }, () => {}, () => ({ model: { installHome: modelHome, homes: [modelHome] } }),
+    (s) => String(s), (s) => String(s), () => 0, () => ({ bytes: 0 }),
+    makeDeleteResult, deleteGate, summarizeDeleteResults, () => '', () => null,
+    () => ({}), () => {}, () => {},
+    inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries, managedModelRepoPath]
+  const fn = new Function(...names, body)
   return fn(...vals)
 }
 
@@ -220,8 +237,9 @@ function makeHost(src, { confirmAnswer = true, deleteHandler = null, noConfirm =
 function makeIsoFs() {
   const root = mkdtempSync(join(tmpdir(), 'c546-iso-'))
   const deps = join(root, 'deps')
-  mkdirSync(join(deps, '.hf-home'), { recursive: true })
-  writeFileSync(join(deps, '.hf-home', 'model.bin'), Buffer.alloc(1024, 1))
+  const modelRepo = join(deps, '.hf-home', 'hub', 'models--Systran--faster-whisper-small')
+  mkdirSync(modelRepo, { recursive: true })
+  writeFileSync(join(modelRepo, 'model.bin'), Buffer.alloc(1024, 1))
   writeFileSync(join(deps, 'yt-dlp.exe'), Buffer.alloc(512, 2))
   const shared = join(root, 'shared-cred.json')
   const legacy = join(root, 'legacy-cred.json')
@@ -233,7 +251,7 @@ function makeIsoFs() {
   return {
     root, del,
     snapshot: () => ({
-      model: size(join(deps, '.hf-home', 'model.bin')),
+      model: size(join(deps, '.hf-home', 'hub', 'models--Systran--faster-whisper-small', 'model.bin')),
       ytdlp: size(join(deps, 'yt-dlp.exe')),
       shared: size(shared), legacy: size(legacy), keep: size(join(deps, 'keep.txt')),
     }),

@@ -26,7 +26,7 @@ function seed(root) {
     mkdirSync(dirname(p), { recursive: true })
     writeFileSync(p, body, 'utf8')
   }
-  put('.bili-watch-root', 'mark')
+  put('.bili-watch-root', JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   put('BV13hWj68ELy/meta.json', JSON.stringify({ bv: 'BV13hWj68ELy', files: [] }))
   put('BV13hWj68ELy/text.txt', 'hello')
   put('BV13hWj68ELy/text.json', JSON.stringify({ video: {}, source: {}, timeline: [], text: 'hello', chars: 5 }))

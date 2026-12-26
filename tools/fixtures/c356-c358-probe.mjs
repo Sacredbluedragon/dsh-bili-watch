@@ -34,7 +34,7 @@ const roots = []
 const mkRoot = () => {
   const root = mkdtempSync(join(tmpdir(), 'bw-c356-'))
   roots.push(root)
-  writeFileSync(join(root, '.bili-watch-root'), 'mark')
+  writeFileSync(join(root, '.bili-watch-root'), JSON.stringify({ version: 1, createdAt: new Date().toISOString() }))
   return root
 }
 const put = (p, body = 'x') => {
@@ -135,8 +135,9 @@ try {
   // 只取代码行：注释里写一遍同样的字样不该让静态守卫变绿。
   const codeLines = lookLines.filter((s) => !/^\s*(?:\/\/|\*|\/\*)/.test(s))
   out.c358.writeSite = {
-    manifestLine: (codeLines.find((s) => s.includes('files: [...produced, sourceVideo]')) || '').trim(),
-    artifactsLine: (codeLines.find((s) => s.includes('const artifacts = [...produced, sourceVideo]')) || '').trim(),
+    sourceVideoLine: (codeLines.find((s) => s.includes('const sourceVideo = outDir ?')) || '').trim(),
+    manifestLine: (codeLines.find((s) => s.includes('const manifestFiles = sourceVideo ?')) || '').trim(),
+    artifactsLine: (codeLines.find((s) => s.includes('const artifacts = manifestFiles.map(')) || '').trim(),
     ledgerLine: (codeLines.find((s) => s.includes('appendLedger(dir, artifacts)')) || '').trim(),
     freshSkipLine: (codeLines.find((s) => s.includes('if (f === basename(mp4)) continue')) || '').trim(),
   }

@@ -25,23 +25,25 @@ const cut = (startMark, endMark) => {
   const b = a >= 0 ? src.indexOf(endMark, a) : -1
   return a >= 0 && b > a ? src.slice(a, b) : ''
 }
-const ffmpegFn = cut('async function resolveFfmpeg() {', 'function hfHomes()')
+// 2026-12-21 第二阶段：ffmpeg 输入键函数在探测函数之前，切块起点前移到它（连同探测、缓存失效函数一起进 VM）。
+const ffmpegFn = cut('function ffmpegInputKey() {', 'function invalidateFfmpegPolicy()')
 // 结束锚用下游常量声明而不是注释：注释会被文本闸清理删掉，而这条常量行稳定，
 //   且正好在 GPU 状态注释块之后、ytdlp 函数体之外，切进来不会重复声明 GPU_CACHE_MS。
-const ytdlpFn = cut('async function ytdlpVersion() {', 'const GPU_CACHE_MS')
+// 2026-12-21 第二阶段：ytdlpVersion 加了参数（opts = {}）与 fresh/键/序号，起点按函数名前缀切，不锁签名。
+const ytdlpFn = cut('async function ytdlpVersion(', 'const GPU_CACHE_MS')
 const gpuFn = cut('function gpuStatus(fresh) {', '/** execFile 的 Promise 版')
 
 // 每个 case 独立 VM，变量互不干扰。stub 用数组 join 拼，
 //   避免外层模板字符串把 index.js 原样函数体里的 ${} 当成插值。
 const CASES = [
-  { key: 'ffmpeg', fn: 'resolveFfmpeg()', body: ffmpegFn, flight: '_ffmpegProbePromise',
-    clear: '_ffmpegProbePromise = null\n  _ffmpegProbeSeq++',
-    value: '{ ok: true, stdout: "2026.01.01" }' },
+  { key: 'ffmpeg', fn: 'resolveFfmpegInfo()', body: ffmpegFn, flight: '_ffmpegProbePromise',
+    clear: 'ffmpegPolicyCache = { at: 0, result: null, key: "" }\n  _ffmpegProbePromise = null\n  _ffmpegProbeFresh = false\n  _ffmpegProbeSeq++',
+    value: '{ ok: true, selected: { bin: "ffmpeg", source: "path" }, attempts: [], fallback: null }' },
   { key: 'ytdlp', fn: 'ytdlpVersion()', body: ytdlpFn, flight: '_ytdlpVerPromise',
-    clear: '_ytdlpVerPromise = null',
+    clear: 'ytdlpVerCache = { key: "", ver: "" }\n  _ytdlpVerPromise = null\n  _ytdlpVerPromiseKey = ""\n  _ytdlpVerPromiseFresh = false\n  _ytdlpVerSeq++',
     value: '{ ok: true, stdout: "2026.01.01" }' },
   { key: 'gpu', fn: 'gpuStatus(false)', body: gpuFn, flight: '_probePromise',
-    clear: '_probePromise = null\n  _gpuSeq++',
+    clear: '_probePromise = null\n  _gpuProbeFresh = false\n  _gpuSeq++',
     value: '{ val: { deviceCount: 1 }, confident: true }' },
 ]
 
@@ -53,20 +55,25 @@ const runCase = (spec) => {
     'const Date = { now: () => { globalThis.__now += 1000000000; return globalThis.__now } }',
     'const DEPS = "/stub"',
     'const join = (...a) => a.join("/")',
-    'const process = { platform: "linux" }',
+    'const process = { platform: "linux", env: {} }',
     'const existsSync = () => true',
-    'const statSync = () => { globalThis.__stamp += 1; return { size: 1, mtimeMs: globalThis.__stamp } }',
-    'const ffmpegCands = () => ["ffmpeg"]',
+    'const statSync = () => ({ size: 1, mtimeMs: 1 })',
+    'const depsCfg = () => ({ ffmpeg: "" })',
     'const gpuCacheHit = () => false',
     'const GPU_CACHE_MS = 300000',
     'const nextGpuCache = (cache, res) => (res && res.confident === true && res.val) ? { at: 1, val: res.val } : cache',
-    'let ffmpegProbeCache = { at: 0, path: "" }',
+    'let ffmpegPolicyCache = { at: 0, result: null, key: "" }',
     'let _ffmpegProbePromise = null',
+    'let _ffmpegProbeFresh = false',
     'let _ffmpegProbeSeq = 0',
     'let ytdlpVerCache = { key: "", ver: "" }',
     'let _ytdlpVerPromise = null',
+    'let _ytdlpVerPromiseKey = ""',
+    'let _ytdlpVerPromiseFresh = false',
+    'let _ytdlpVerSeq = 0',
     'let _gpuCache = { at: 0, val: null }',
     'let _probePromise = null',
+    'let _gpuProbeFresh = false',
     'let _gpuSeq = 0',
     'const __mk = () => {',
     '  let resolve',
@@ -75,6 +82,8 @@ const runCase = (spec) => {
     '  return promise',
     '}',
     'const execFileP = () => __mk()',
+    'const selectFfmpegAsync = () => __mk()',
+    'const statusOfExecResult = () => "ok"',
     'const probeGpu = () => __mk()',
     'globalThis.__resolve = (i, v) => globalThis.__defers[i].resolve(v)',
     spec.body,
@@ -112,9 +121,9 @@ try {
     report.fatal = 'index.js 里三处函数体有切不到的：' + JSON.stringify(report.notes.bodies)
   }
 
-  // 词法辅助：三处 finally 都必须带「判自身」。（主判据是下面的 VM 真跑）
+  // 词法辅助：三处 finally 都必须带「判自身」（第二阶段在自清分支里多清了 fresh/key，且 ytdlp 为多行写法，故兼容空白）。
   const selfChecks = ['_ffmpegProbePromise', '_ytdlpVerPromise', '_probePromise'].filter((v) =>
-    new RegExp(`\\.finally\\(\\(\\) => \\{ if \\(${v} === p\\) ${v} = null \\}`).test(src)).length
+    new RegExp(`\\.finally\\(\\(\\) => \\{\\s*if \\(${v} === p\\) \\{?\\s*${v} = null`).test(src)).length
   report.notes.selfChecks = selfChecks
   c.C187_lexicalSelfCheck = selfChecks === 3
 
