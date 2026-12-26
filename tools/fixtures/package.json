@@ -1,0 +1,16 @@
+{
+  "name": "dsh-bili-watch-dev-checks",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:ts": "node manual-root-build.mjs",
+    "build:ts": "node manual-root-build.mjs --write",
+    "check:list-doc": "node list-limit-readme.mjs",
+    "sync:list-doc": "node list-limit-readme.mjs --write",
+    "verify:ts": "node manual-root-build.mjs && node --test manual-root-contract.test.mjs list-input-contract.test.mjs && node list-limit-readme.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

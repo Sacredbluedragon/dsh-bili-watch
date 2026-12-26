@@ -76,6 +76,8 @@ function textOf(n) {
 
 const tick = () => new Promise((r) => globalThis.setTimeout(r, 0))
 
+const has = (n, k) => Object.prototype.hasOwnProperty.call(n.props || {}, k)
+
 function makeHost(initialStatus) {
   let hookIdx = 0
   const hookStore = []
@@ -130,7 +132,9 @@ function makeHost(initialStatus) {
     if (path.startsWith('/api/bili-watch/status')) payload = { ok: true, data: statusData }
     else if (path === '/api/bili-watch/download') {
       if (downloadGate) await downloadGate
-      payload = { ok: true, data: { results: [{ started: true, log: 'deps/download.log' }], started: true } }
+      const target=body.target, runId='click-'+reqs.length
+      statusData={ ...statusData, downloadRuns: { ...(statusData.downloadRuns || {}), [target]: { runId, state:'running' } } }
+      payload = { ok: true, data: { results: [{ target, runId, started: true, log: 'deps/download.log' }], started: 1 } }
     } else if (path.startsWith('/api/bili-watch/cache/preview')) {
       payload = { ok: true, data: { breakdown: { occupied: { bytes: 0, files: 0 }, removable: { bytes: 0, count: 0 }, unrecognized: { bytes: 0, files: 0 }, unrecognizedCount: 0 } } }
     } else if (path === '/api/bili-watch/config') payload = { ok: true }
@@ -209,7 +213,7 @@ function makeHost(initialStatus) {
     return renderComponent(name)
   }
 
-  const has = (n, k) => Object.prototype.hasOwnProperty.call(n.props || {}, k)
+
 
   function findButton(nodes, text) {
     return nodes.find((n) => n.type === 'button' && textOf(n).includes(text))
@@ -342,7 +346,7 @@ async function run() {
       const before = h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
       await h.click(nodes, '开始下载')
       const after = h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
-      out.cases.unknown.defaultConfirm = { before, after, msg: h.renderPanel().map(textOf).filter((t) => t.includes('没有勾选') || t.includes('已启动')).slice(0, 2) }
+      out.cases.unknown.defaultConfirm = { before, after, msg: h.renderPanel().filter(n => has(n, 'data-bl-note') && (has(n, 'data-bl-download-notice') || textOf(n) === '没有勾选可下载的项。')).map(textOf) }
       // 再打开，手动勾选 unknown 后确认。
       nodes = h.renderPanel()
       await h.click(nodes, '批量下载')
@@ -402,7 +406,7 @@ async function run() {
       if (cudaDlg && cudaDlg.input && typeof cudaDlg.input.props.onChange === 'function') cudaDlg.input.props.onChange()
       nodes = h.renderPanel()
       await h.click(nodes, '开始下载')
-      out.cases.mac.forced = { after: h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body), msg: h.renderPanel().map(textOf).filter((t) => t.includes('没有勾选') || t.includes('已启动')).slice(0, 2) }
+      out.cases.mac.forced = { after: h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body), msg: h.renderPanel().filter(n => has(n, 'data-bl-note') && (has(n, 'data-bl-download-notice') || textOf(n) === '没有勾选可下载的项。')).map(textOf) }
       out.cases.mac.throws = h.throws
     }
 
@@ -435,7 +439,7 @@ async function run() {
       out.cases.stale.afterReady = h.dlgRows(nodes).map(({ name, checked, disabled }) => ({ name, checked, disabled }))
       await h.click(nodes, '开始下载')
       out.cases.stale.after = h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
-      out.cases.stale.msg = h.renderPanel().map(textOf).filter((t) => t.includes('没有勾选') || t.includes('已启动')).slice(0, 2)
+      out.cases.stale.msg = h.renderPanel().filter(n => has(n, 'data-bl-note') && (has(n, 'data-bl-download-notice') || textOf(n) === '没有勾选可下载的项。')).map(textOf)
       out.cases.stale.throws = h.throws
     }
 
@@ -454,11 +458,16 @@ async function run() {
       nodes = h.renderPanel()
       const afterRows = h.dlgRows(nodes).map(({ name: n, checked, disabled }) => ({ name: n, checked, disabled }))
       await h.click(nodes, '开始下载')
+      const notices = () => h.renderPanel().filter(n => has(n, 'data-bl-download-notice')).map(textOf)
+      const msg=notices()
+      const old=statusWith(to, { ffmpegOk:false })
+      old.data.downloadRuns={ ffmpeg:{ runId:'previous-click', state:'ok' } }
+      h.setStatus(old); await h.runLoad(); await tick()
       out.cases[name] = {
         openDlgRows,
         afterRows,
         after: h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body),
-        msg: h.renderPanel().map(textOf).filter((t) => t.includes('没有勾选') || t.includes('已启动')).slice(0, 2),
+        msg, afterOld: notices(),
         throws: h.throws,
       }
     }
@@ -504,7 +513,7 @@ async function run() {
       }
       await h.click(nodes, '开始下载')
       out.cases.readyDlg.after = h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
-      out.cases.readyDlg.msg = h.renderPanel().map(textOf).filter((t) => t.includes('没有勾选') || t.includes('已启动')).slice(0, 2)
+      out.cases.readyDlg.msg = h.renderPanel().filter(n => has(n, 'data-bl-note') && (has(n, 'data-bl-download-notice') || textOf(n) === '没有勾选可下载的项。')).map(textOf)
       out.cases.readyDlg.throws = h.throws
     }
 

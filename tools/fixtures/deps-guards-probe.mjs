@@ -1,3 +1,4 @@
+import { downloadVmScope } from './run-download-probe.mjs'
 // 依赖安装四个 bug 的判据探针（issue #10 / discussion #9，2026-11-03）。
 //
 // 用法：node tools/fixtures/deps-guards-probe.mjs <A|B|C|D>
@@ -302,17 +303,17 @@ if (section === 'C') {
     const lockBusyText = () => ''
     const readFileSync = () => ({ subarray: () => ({ toString: () => '' }) })
     // C227-B：runDownload 现在调 runSpawn 这个别名，桩跟着改名。
-    const runSpawn = () => ({ pid: 4242, on() {}, once() {}, unref() {} })
+    let calls=0; const runSpawn = () => { calls++; return { pid: 4242, on() {}, once() {}, unref() {} } }
     ${runDownload}
     globalThis.__r = (() => {
       const a = runDownload('asr')
       const b = runDownload('asr')
       const c = runDownload('ocr')
       const d = runDownload('all')
-      return { a, b, c, d }
+      return { a, b, c, d, calls, session: downloadRuns.get("asr") }
     })()
   `
-  const ctx1 = newCtx({})
+  const ctx1 = newCtx(downloadVmScope(src))
   try {
     vm.runInNewContext(stub1, ctx1, { timeout: 5000 })
   } catch (e) {
@@ -321,6 +322,7 @@ if (section === 'C') {
   const r1 = ctx1.__r
   if (!r1) broken('没拿到结果①')
   must(r1.a && r1.a.started === true, '第一次下载应放行，实际 ' + JSON.stringify(r1.a))
+  must(r1.calls === 1 && r1.a.runId && r1.session?.runId === r1.a.runId && r1.session.state === 'running', '争抢后必须只有一个 spawn 和一个本次运行')
   must(r1.b && r1.b.started === false, '连点第二次必须被拒，实际 ' + JSON.stringify(r1.b))
   must(/正在下载中/.test(String(r1.b && r1.b.why)), '第二次拒绝理由没说「正在下载中」：' + (r1.b && r1.b.why))
   // 2026-11-04 发前审核 P1-1：口径反转。原来允许不同目标并发，但 .download-part.json

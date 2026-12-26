@@ -56,6 +56,7 @@ import { rootScopes, genScopeLockState } from '../lib/clean-scopes.mjs'
 //   只留 removeOwned；同理上面的 consts 两项也不再需要 import（CACHE_MARK 只被 pickCacheDir 用，
 //   OWN_CACHE_DIRS 只被 migrateLegacyCache 用，两者都搬进了 lib/cache-path.mjs）。
 import { provableNamesIn, removeOwned, removeAllOwned, genUnitScope, removeGenUnits, bvUnitScope, removeBvUnits, fullClearRootIdentity, entryInsideDedicatedRoot } from '../lib/cache-own.mjs'
+import { manualGate, manualPreview, manualExecution } from '../lib/manual-root.mjs'
 import { cleanupReceipt, normalizeDeleteMode, invalidDeleteModeOf } from '../lib/recycle.mjs'
 import { cleanKey, bvOf, cutCp, looksLikeOwnUrlDir } from '../lib/keys.mjs'
 // deps 路径判据与版本号读取搬进 lib/plugin-paths.mjs
@@ -177,6 +178,7 @@ import { classifyLoginError, classifyLoginResponse } from '../lib/login-check.mj
 //   不再在本文件手写一份 —— 原来 KNOWN_FLAGS 手写 27 项、cli-io 的 VALUE_OPTS 另手写 13 项、
 //   README 再写一份，三处各自漂移（--at 就不在 VALUE_OPTS 里，`help --at 12:30` 会把 12:30
 //   当成位置参数）。加一个 flag 只改 lib/params.mjs。
+import { listLimitUsage, resolveListLimit } from '../lib/list-input.mjs'
 import { COMMANDS, KNOWN_FLAG_NAMES, checkFlagValues, normalizeOrder, unacceptedFlags, unsupportedDryRun, unsupportedKeepSource, nearFlagHit, unsupportedNearFlag, unsupportedPreviewReject } from '../lib/params.mjs'
 // C242：通用 URL 下载的原视频 / 音轨谁写谁删。正常收尾主动清，
 // 抛错、process.exit(1)、SIGINT、SIGTERM 由退出钩子兜底；只有 --keep-source 才留。
@@ -1015,7 +1017,7 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
   // 第三级 isMember 原来只认 BV 形状，at 模式下会数出 0。
   // 直接传同一份 grabNames（已按 grabAt/grabBv 分流），第三级与命名规则同源。
   const batchCount = (m) => countAccepted(m, jpgs(), grabNames)
-  if (!fresh && framesCacheHit(m0, safeStep, scene, atTimes, jpgs(), null, grabNames)) return { dir, mp4, cached: true, frames: batchCount(m0), times: m0?.times ?? null }
+  if (!fresh && framesCacheHit(m0, safeStep, scene, atTimes, jpgs(), null, grabNames)) return { dir, mp4, cached: true, frames: batchCount(m0), step: m0.step, times: m0?.times ?? null }
   // B39：先按 时长/step 估一下要抽多少帧，超 maxFrames 就别下载/解码了
   const estFrames = atTimes ? atTimes.length : (v.dur > 0 ? Math.ceil(v.dur / safeStep) : 0)
   if (estFrames > maxFrames) throw new Error(`抽帧数超上限（预计 ${estFrames} 帧，上限 ${maxFrames}）：请改大 --step`)
@@ -1023,7 +1025,7 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
   if (!lock) {
     // 抢不到锁 = 另一个实例正在这目录里抽帧，等它的 manifest（等待逻辑搬进 lib/frames.mjs）
     const m = await waitManifest(dir, (mm) => framesCacheHit(mm, safeStep, scene, atTimes, jpgs(), null, grabNames), { tries: 60, sleep })
-    if (m) return { dir, mp4, cached: true, frames: batchCount(m), times: m?.times ?? null }
+    if (m) return { dir, mp4, cached: true, frames: batchCount(m), step: m.step, times: m?.times ?? null }
     throw new Error('同目录有另一个实例在抽帧，等不到结果')
   }
   try {
@@ -1226,7 +1228,7 @@ async function grabFrames(bv, { step = 0, outDir, ffmpeg, fresh = false, p: page
     //   让这批帧在自动清理里进得了 removable、重建/替换有实际字节凭证。存量老批次不回填。
     //   只登记本次产出的帧（produced）：--out 的 sourceVideo 是 basename(mp4)，不给他算帧凭证。
     recordFrameBindings(dir, produced)
-    return { dir, mp4, frames: n, sceneTh: scene ? sceneTh : 0, times: atTimes }
+    return { dir, mp4, frames: n, step: safeStep, sceneTh: scene ? sceneTh : 0, times: atTimes }
   } finally {
     unlock(lock)
   }
@@ -2479,9 +2481,9 @@ async function cmdDanmaku(bv, p = 1, opts = {}) {
 }
 
 // ── 搜索：自己想看点什么时，先搜再挑 ─────────────────────────────────
-async function cmdSearch(keyword, { limit = 10, order = '', days = 0 } = {}) {
+async function cmdSearch(keyword, { limit, order = '', days = 0 }) {
   if (!keyword) {
-    console.log('用法: node look.mjs search <关键词> [--limit 10] [--order pubdate|click]')
+    console.log(`用法: node look.mjs search <关键词> ${listLimitUsage('search')} [--order pubdate|click]`)
     return
   }
   const k = await wbiKeys()
@@ -2538,7 +2540,7 @@ async function cmdSearch(keyword, { limit = 10, order = '', days = 0 } = {}) {
 
 /** 综合热门榜：B 站自己按热度排的，用来兜底「今天有什么值得看」。
  *  ranking/v2 对匿名/低频号常返 -352（风控），降到 popular 接口；两者 list 项结构一致。 */
-async function cmdHot({ limit = 10 } = {}) {
+async function cmdHot({ limit }) {
   let j = await jget('https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all')
   let src = '综合热门榜'
   if (j.code !== 0) {
@@ -2952,7 +2954,8 @@ async function cmdSheet(bv, opts = {}) {
     }
     console.log(`拼图: ${out}（${(statSync(out).size / 1024).toFixed(0)} KiB，共 ${picked.length} 帧）`)
     // T42：九宫格没有时间轴，模型看图不知道「第几格是第几秒」；写一份 manifest 并打一行
-    const stepUsed = Number((/-([0-9]+)s$/.exec(r.dir) || [])[1] || opts.step || 0)
+    // 普通帧按该批次实际步长定位；--at 的文件名已指明时刻，保持原有显示区间。
+    const stepUsed = at ? Number(opts.step || 0) : r.step
     const cellSec = (f, i) => frameSecOf(f, i, stepUsed)
     const cells = picked.map((f, i) => { const sec = cellSec(f, i); return { cell: i + 1, file: basename(f), sec, mmss: sec == null ? '?' : fmtSec(sec) } })
     // C220：json 出口自报产物，散文「拼图:」「索引：」一行不动。
@@ -2996,7 +2999,7 @@ async function cmdSheet(bv, opts = {}) {
       const endSec = stepUsed > 0 ? startSec + stepUsed : startSec
       console.log('  ' + fmtIdxLine(row, col, startSec, endSec))
       // 台词的区间按「本格时间点 → 下一格时间点」切，**不是**索引行那个 [start, start+step)：
-      //   · 自动步长时 endSec === startSec，用它切一行都挂不上；
+      //   · --at 只给时刻时 endSec === startSec，用它切一行都挂不上；
       //   · picked 是 pickEven 从全部帧里均匀挑的，格间距远大于 step，
       //     用 step 切会把两格之间整段台词丢掉。
       //   索引行本身不动（不改既有输出），所以这里的「区间口径」只作用于台词。
@@ -5080,8 +5083,8 @@ try {
 } catch {}
 
 const HELP = `用法:
-  node look.mjs search <关键词> [--limit 10] [--order pubdate|click] [--days N]  搜视频（--days 不传或传 0 不限时间）
-  node look.mjs hot [--limit 10]              综合热门榜（B 站按热度排）
+  node look.mjs search <关键词> ${listLimitUsage('search')} [--order pubdate|click] [--days N]  搜视频（--days 不传或传 0 不限时间）
+  node look.mjs hot ${listLimitUsage('hot')}              综合热门榜（B 站按热度排）
   node look.mjs doctor${usageSuffix('doctor')}         七项环境检查：ffmpeg / ffprobe / ASR / B 站凭证 / 缓存 / deps / 模型
                                                每项给一条可复制的修复命令；不联网、不改文件、不写缓存
                                                BILI_WATCH_FFPROBE=<路径> 显式指定 ffprobe 时只验这一份，跑不通就报 ✗
@@ -5375,7 +5378,7 @@ try {
   //   连 `search` 都被这个分支截走（cmdSearch 里 :1731 那句「缺少搜索关键词」永远跑不到）。
   // 缺参提示里的格式和文件后缀由 lib/output-contract.mjs 的规则表派生。
   const NEEDS_TARGET = {
-    search: '缺少搜索关键词：node look.mjs search <关键词> [--limit 10] [--order pubdate|click] [--days N]',
+    search: `缺少搜索关键词：node look.mjs search <关键词> ${listLimitUsage('search')} [--order pubdate|click] [--days N]`,
     peek: '需要 BV 号或视频链接：node look.mjs peek <BV|链接>',
     view: '需要 BV 号或视频链接：node look.mjs view <BV|链接>',
     sub: `需要 BV 号或视频链接：node look.mjs sub <BV|链接>${usageSuffix('sub')}`,
@@ -5477,9 +5480,9 @@ try {
     else if (!process.argv.slice(2).length) console.log(HELP)
     else { const ex = '缺少 BV 号或视频链接。跑 node look.mjs help 看完整用法。'; emitFailureJson(ex, { format: OUT_PLAN.failureFormat }); console.error(ex); process.exitCode = 2 }
   } else if (cmd === 'search') {
-    await cmdSearch(pos[1], { limit: Number(opt('limit') || 10), order: normalizeOrder(opt('order')), days: Number(opt('days') || 0) })
+    await cmdSearch(pos[1], { limit: resolveListLimit('search', opt('limit')), order: normalizeOrder(opt('order')), days: Number(opt('days') || 0) })
   } else if (cmd === 'hot') {
-    await cmdHot({ limit: Number(opt('limit') || 10) })
+    await cmdHot({ limit: resolveListLimit('hot', opt('limit')) })
   } else if (src.type === 'generic') {
     // T37e-C：通用 URL 分支把入口计划的成功格式/out 透传下去（C07：格式已按小写归一）。
     await runGeneric(cmd, src, { step: STEP, p: P, format: OUT_PLAN.format, out: planOut, ffmpeg: opt('ffmpeg') })
@@ -5612,7 +5615,8 @@ try {
       const ls = lockState(cacheDir(), lockTtlMs(), { scopes: rootScopes(cacheDir(), 'cli-root') })
       const decision = cleanLockDecision(ls, forceUnknown)
       if (decision.action === 'refuse-live' || decision.action === 'refuse-unknown') {
-        console.error(`✗ ${decision.why}`)
+        const report = manualGate(all, decision.action === 'refuse-live', ls.state === 'unknown', false, true)
+        console.error(`✗ ${decision.why}；${report.manualRootSummary}`)
         process.exitCode = 1
       } else if (existsSync(cacheDir())) {
       // 清前后各打一行带 reason：让「忽略了什么」可查，不许只说「已强制清理」
@@ -5626,17 +5630,16 @@ try {
       //   一律拒绝并要求重预览，不返回默认根。普通清理与纯函数夹具契约不变。
       if (all) {
         const id = fullClearRootIdentity()
-        if (!id.ok) { console.error(id.why); process.exit(1) }
+        if (!id.ok) { console.error(id.why + '；' + manualGate(true, false, false, true, true).manualRootSummary); process.exit(1) }
       }
       const cleared = all
         ? removeAllOwned(cacheDir(), { dryRun, mode })
         : removeOwned(cacheDir(), { dryRun, mode, ttlMs: lockTtlMs() })
-      // --all 的 cleared.files 是计划数，容量溢出时真删 0 也会报 4；对外只说真删数。
-      //   dry-run 那支仍读 cleared.files（那里说的是「本次将删除」，本来就是计划数）。
-      const removedFiles = all ? (cleared.removedFiles ?? 0) : cleared.files
       if (dryRun) {
-        // 预演与真删共用上面同一轮枚举：这里只把结果说出来，一个删除动作都不调。
-        console.log(`[dry-run] 本次将删除 ${cleared.plan.length} 项 / ${cleared.files} 个文件 / ${cleared.bytes} 字节（方式 ${mode}）：`)
+        const report = manualPreview(cleared, all)
+        console.log(`[dry-run] ${report.manualRootSummary}（方式 ${mode}）：`)
+        if (cleared.refused) console.error(cleared.refused)
+        for (const item of cleared.failed) console.error(`⚠ ${item.name}：${item.why}`)
         for (const it of cleared.plan) console.log(`[dry-run]   ${it.name}（${it.files} 个文件 / ${it.bytes} 字节）`)
         const skippedEmpty = cleared.skipped.filter((s) => s.kind === 'empty')
         const skippedOther = cleared.skipped.filter((s) => s.kind !== 'empty')
@@ -5646,31 +5649,18 @@ try {
         if (skippedEmpty.length) {
           console.log('[dry-run] 空目录：' + skippedEmpty.map((s) => `${s.name}（${s.why}）`).join('；'))
         }
-        const emptyOnly = cleared.skipped.length > 0 && skippedOther.length === 0 && skippedEmpty.length > 0
-        if (cleared.plan.length === 0 && cleared.files === 0 && cleared.skipped.length) {
-          console.log(emptyOnly ? '[dry-run] 没有可清理的文件（空目录处理见上）' : '[dry-run] 没有可清理的文件（未清理内容及原因见上）')
-        }
+        if (report.note) console.log('[dry-run] ' + report.note)
         console.log('[dry-run] 预演结束：没有删除任何内容；去掉 --dry-run 才会真正执行。')
       } else {
+        const report = manualExecution(cleared, all, false)
+        const removedFiles = report.manualRoot.facts?.actual?.files ?? (all ? cleared.removedFiles : cleared.files)
         if (ls.state === 'unknown') say(`强制清理完成：已忽略 ${ls.reason}，实际清理 ${removedFiles} 个文件`)
         const receipt = cleanupReceipt(cleared, { removedFiles, removedItems: cleared.removedItems })
-        const itemNote = all ? `${receipt.removedItems ?? 0} 项 / ` : ''
-        console.log(`已清理 ${cacheDir()}（${itemNote}${receipt.removedFiles} 个文件 / ${(receipt.bytes / 1048576).toFixed(1)} MB；${receipt.bytes} 字节；方式 ${mode}）`)
+        console.log(`${report.manualRootSummary}（${cacheDir()}；${receipt.bytes} 字节；${(receipt.bytes / 1048576).toFixed(1)} MB；方式 ${mode}）`)
+        if (cleared.refused) console.error(cleared.refused)
         printCleanupDetails(receipt)
-        if (!all && removedFiles === 0 && (cleared.skipped.length || (cleared.emptyRemoved || []).length)) {
-          const skippedEmpty = cleared.skipped.filter((s) => s.kind === 'empty')
-          const skippedOther = cleared.skipped.filter((s) => s.kind !== 'empty')
-          const removedEmpty = Array.isArray(cleared.emptyRemoved) ? cleared.emptyRemoved : []
-          const emptyOnly = skippedOther.length === 0 && (skippedEmpty.length > 0 || removedEmpty.length > 0)
-          if (emptyOnly) {
-            console.log(removedEmpty.length && !skippedEmpty.length
-              ? '没有可清理的文件（空目录已移除）'
-              : '没有可清理的文件（仅剩空目录，已保留）')
-          } else console.log('没有可清理的文件（未清理内容及原因见上）')
-        }
-        if (cleared.failed.length || (!all && cleared.skipped.some(({ kind }) => kind === 'locked' || kind === 'unreadable'))) {
-          process.exitCode = 1
-        }
+        if (report.note) console.log(report.note)
+        if (report.cliFailed) process.exitCode = 1
       }
       } else {
         console.log(`没有可清的内容（${cacheDir()} 不存在）`)

@@ -120,7 +120,7 @@ function textOf(n) {
 
 function makeHost(src, {
   initialStatus = makeStatus(), confirmAnswer = true, noConfirm = false,
-  deleteHandler = null, loginResponse = null, clock = null,
+  deleteHandler = null, downloadHandler = null, loginResponse = null, clock = null,
 } = {}) {
   let hookIdx = 0
   const hookStore = []
@@ -176,6 +176,8 @@ function makeHost(src, {
       payload = next ? await next(init.signal) : { ok: true, data: statusData }
     } else if (path === '/api/bili-watch/delete') {
       payload = deleteHandler ? await deleteHandler(body, reqs) : { ok: true, data: { deleted: [], skipped: [] } }
+    } else if (path === '/api/bili-watch/download' && downloadHandler) {
+      payload = await downloadHandler(body)
     } else if (path === '/api/bili-watch/login/check') {
       const next = loginQueue.shift()
       payload = next ? await next() : (loginResponse || { ok: true, state: 'ok', why: '登录有效' })
@@ -209,12 +211,17 @@ function makeHost(src, {
   function renderOnce() {
     hookIdx = 0
     const buttons = [], inputs = [], notes = [], rows = [], allText = []
-    const pageParts = []
+    const pageParts = [], downloadNotices = [], visibleLeaves = []
     let tree
     try { tree = panel({}) } catch (e) { throws.push('render:' + e.message); return { buttons, inputs, notes, rows, text: '', pageText: '' } }
     const walk = (n, d, ctx) => {
       if (!n || typeof n !== 'object' || d > 80) return
       const p = n.props || {}
+      const hidden=ctx.hidden || p.hidden === true || p['aria-hidden'] === true || p['aria-hidden'] === 'true' ||
+        p.style?.display === 'none' || p.style?.visibility === 'hidden' || ['textarea','script','style','template'].includes(n.type)
+      if (!hidden && typeof n.type === 'string') for (const leaf of n.children || []) {
+        if (typeof leaf === 'string' || typeof leaf === 'number') visibleLeaves.push(String(leaf))
+      }
       if (typeof n.type === 'string') pageParts.push(textOf(n))
       const myRow = ('data-bl-row' in p) ? textOf(n) : (ctx.row || '')
       const myLabel = ('data-bl-dlgrow' in p)
@@ -223,18 +230,19 @@ function makeHost(src, {
       if (n.type === 'button') buttons.push({ node: n, text: textOf(n).trim(), row: myRow, disabled: !!p.disabled, title: p.title || '' })
       if (n.type === 'input') inputs.push({ node: n, label: myLabel, checked: !!p.checked, disabled: !!p.disabled })
       if ('data-bl-note' in p) notes.push(textOf(n))
+      if (!hidden && 'data-bl-download-notice' in p) downloadNotices.push(textOf(n))
       if ('data-bl-row' in p) rows.push(textOf(n))
       if (typeof n.type === 'function' && n.type !== panel) {
         let sub
         try { sub = n.type(n.props) } catch (e) { throws.push('sub:' + e.message); return }
-        walk(sub, d + 1, { row: myRow, label: myLabel })
+        walk(sub, d + 1, { row: myRow, label: myLabel, hidden })
       }
-      for (const c of (n.children || [])) walk(c, d + 1, { row: myRow, label: myLabel })
+      for (const c of (n.children || [])) walk(c, d + 1, { row: myRow, label: myLabel, hidden })
     }
     walk({ type: panel, props: {}, children: [tree] }, 0, {})
     const flat = (nodes) => nodes.map((x) => textOf(x)).join('')
     allText.push(flat(notes))
-    return { buttons, inputs, notes, rows, text: flat(notes) + flat(rows), pageText: pageParts.join('') }
+    return { buttons, inputs, notes, rows, visibleText:visibleLeaves.join(''), downloadNotice: downloadNotices.join(''), text: flat(notes) + flat(rows), pageText: pageParts.join('') }
   }
   async function hydrate() {
     hookIdx = 0
@@ -616,8 +624,114 @@ async function pollCases() {
       { failed, restored, throws: h.throws })
   }
 }
+async function downloadCases() {
+  // 真点一键下载与真实轮询回调；这里只控制传输，不复制组件的状态机。
+  const detail = '下载源 HTTP 500'
+  function status(runId, state) {
+    const busy = state === 'running'
+    const st = makeStatus({ locked: busy, noCred: true })
+    const model = st.data.deps.find((d) => d.id === 'model')
+    const ready = state === 'ok'
+    Object.assign(model, { ok: ready, missing: !ready, state: ready ? 'ready' : 'missing',
+      detail: ready ? '模型复检通过' : '未安装' })
+    Object.assign(model.actions.download, { allowed: !ready, busy })
+    if (state === 'failed') model.fail = { note: detail, tail: detail }
+    if (runId) st.data.downloadRuns = { model: { runId, state, note: model.fail?.note } }
+    if (busy) st.data.lock.target = 'model'
+    st.data.downloading = busy ? ['model'] : []
+    return st
+  }
+  const running1 = status('run-1', 'running'), failed1 = status('run-1', 'failed')
+  const running2 = status('run-2', 'running'), success2 = status('run-2', 'ok')
+  const starts = [running1, running2]
+  const h = makeHost(SRC, {
+    initialStatus: status(),
+    downloadHandler({ target }) {
+      const st = starts.shift()
+      if (target !== 'model' || !st) throw new Error('unexpected download')
+      h.setStatus(st)
+      const { runId } = st.data.downloadRuns[target]
+      return { ok: true, data: { started: 1, results: [{ target, runId, started: true, log: 'deps/download.log' }] } }
+    },
+  })
+  const click = () => h.fire(h.button('一键下载', '转写模型'))
+  const notice = () => h.renderOnce().downloadNotice || ''
+  const buttonDisabled = () => (h.buttonInfo('一键下载', '转写模型') || h.buttonInfo('下载中…', '转写模型'))?.disabled
+  async function show(st) { h.setStatus(st); await h.poll(); await ticks() }
+  function holdPoll() {
+    let release
+    h.queueStatus(() => new Promise((resolve) => { release = resolve }))
+    const pending = h.poll()
+    return async (st) => { release(st); await pending; await ticks() }
+  }
+
+  await h.hydrate()
+  const clicked = await click(), started = notice()
+  const busyReply = holdPoll()
+  await show(failed1)
+  const failed = notice(), retryable = buttonDisabled() === false
+  const rowHasDetail = h.renderOnce().rows.some((r) => r.includes('转写模型') && r.includes(detail))
+  check('download_failure_replaces_start', clicked && /正在下载/.test(started)
+    && /本次下载失败/.test(failed) && failed.includes(detail) && /可重试/.test(failed)
+    && !/正在下载|已受理/.test(failed) && rowHasDetail && retryable && !h.throws.length,
+  { clicked, started, failed, rowHasDetail, retryable, throws: h.throws })
+
+  await busyReply(running1)
+  const afterOldBusy = notice(), stillRetryable = buttonDisabled() === false
+  const failureReply = holdPoll()
+  const retried = await click(), newBusy = notice()
+  await failureReply(failed1)
+  const afterOldFailure = notice(), retryBusy = buttonDisabled() === true
+  await show(success2)
+  const success = notice(), posts = h.reqs.filter((r) => r.path === '/api/bili-watch/download')
+  check('download_retry_survives_reordering', afterOldBusy === failed && stillRetryable && retried
+    && /正在下载/.test(newBusy) && afterOldFailure === newBusy && !afterOldFailure.includes(detail) && retryBusy
+    && /本次下载完成.*复检通过/.test(success) && !/失败|正在下载|已受理/.test(success)
+    && posts.length === 2 && posts.every((r) => r.method === 'POST' && r.body?.target === 'model') && !h.throws.length,
+  { afterOldBusy, stillRetryable, retried, newBusy, afterOldFailure, retryBusy, success, posts, throws: h.throws })
+}
+
+async function noticeCases() {
+  // 同一屏的常驻行足以提醒等待中的人；当前运行的通知还要自己明确宿主退出中断。
+  for (const [name,batch,end] of [
+    ['single-ok',false,'ok'],['single-fail',false,'failed'],['unknown-old',false,'old'],
+    ['batch-partial',true,'ok'],['batch-failed',true,'failed'],
+  ]) {
+    const st=makeStatus({ noCred:true })
+    const fail='synthetic-error', refused='fixture-already-busy'
+    if (batch) st.data.deps.find(x=>x.id==='model').actions.download.allowed=true
+    if (batch) Object.assign(st.data.deps.find(x=>x.id==='model'), { ok:false,missing:true,state:'missing' })
+    const h=makeHost(SRC,{ initialStatus:st, downloadHandler: ({target}) => ({ok:true,data:{
+      started:target==='ffmpeg'?1:0, results:[target==='ffmpeg'?{target,started:true,runId:'current'}:{target,started:false,why:refused}] }}) })
+    await h.hydrate()
+    if (batch) await h.fire(h.button('批量下载'))
+    const gate=holdStatus(h)
+    const click=h.fire(batch?h.button('开始下载'):h.button('一键下载','ffmpeg'))
+    await ticks(8)
+    const screen=h.renderOnce(), waiting=screen.downloadNotice
+    const reminder=/退出宿主会中断/.test(screen.visibleText) && /关闭面板不会中断/.test(screen.visibleText)
+    const snapshot=(runId,state)=>({ok:true,data:{...st.data, downloadRuns:{ffmpeg:{runId,state,note:fail}},
+      downloading:state==='running'?['ffmpeg']:[] }})
+    gate.send(snapshot(end==='old'?'prior':'current',end==='old'?'ok':'running'))
+    const clicked=await click
+    const ongoing=h.renderOnce().downloadNotice
+    if(end!=='old') { h.setStatus(snapshot('current',end)); await h.poll(); await ticks() }
+    const done=h.renderOnce().downloadNotice
+    const posts=h.reqs.filter(x=>x.path==='/api/bili-watch/download').map(x=>[x.method,x.body.target])
+    check(name,clicked && /ffmpeg：请求已受理，等待本次结果/.test(waiting) && reminder &&
+      !/保持面板打开/.test(screen.pageText) &&
+      (end==='old'?/ffmpeg：未取得本次结果/.test(ongoing):/ffmpeg：正在下载或复检，退出宿主会中断/.test(ongoing)) &&
+      (end==='old'?!/完成|失败|正在下载/.test(done):end==='ok'?/ffmpeg：本次下载完成，复检通过/.test(done):
+      done.includes('ffmpeg：本次下载失败：'+fail)&&done.includes('可重试')) &&
+      (!batch || [waiting,ongoing,done].every(t=>t.includes('model 未启动：'+refused))) &&
+      JSON.stringify(posts)===JSON.stringify(batch?[['POST','ffmpeg'],['POST','model']]:[['POST','ffmpeg']]) && !h.throws.length,
+      {waiting,reminder,ongoing,done,posts,throws:h.throws})
+  }
+}
+
 async function run() {
   await pollCases()
+  await downloadCases()
   // 1. #19 占用 -> 解锁 -> 迟到旧响应不倒退 + 失败结果保留
   {
     const h = makeHost(SRC, { initialStatus: makeStatus({ locked: true }), confirmAnswer: true })
@@ -913,6 +1027,6 @@ async function run() {
   await timingCase({ name: 'timing_batch_fail', via: 'batch', refresh: 'fail' })
 }
 
-await run()
+if (process.env.BW_PANEL_NOTICE_ONLY === '1') { await downloadCases(); await noticeCases() } else await run()
 console.log(JSON.stringify({ ok: fails.length === 0, total: Object.keys(cases).length, failed: fails, cases, throws: [] }, null, 2))
 process.exit(fails.length ? 1 : 0)

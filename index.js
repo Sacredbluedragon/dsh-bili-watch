@@ -12,7 +12,7 @@
 import { execFile } from 'node:child_process'
 // C227-B：平台判定与子进程调用统一走这两个 lib；别名与守卫的禁词不同名。
 import { runSpawn, runExecFileSync } from './lib/exec.mjs'
-import { SLASH_COMMAND_NAMES, TOOL_COMMAND_NAMES } from './lib/host-commands.mjs'
+import { SLASH_COMMAND_NAMES, TOOL_COMMAND_NAMES, slashTargetOf } from './lib/host-commands.mjs'
 import { isWin, cudaRuntimeSupported } from './lib/platform.mjs'
 // issue #23：CUDA 行状态/缺项/安装资格的唯一判定（纯函数）。
 import { CUDA_STATES, classifyCudaState, cudaRowFacts } from './lib/cuda-dep.mjs'
@@ -22,8 +22,9 @@ import { isBareCommand, selectFfmpegAsync, sourceText, statusOfExecResult, statu
 import { resolveProjRoot, pyEnvPlan, ASR_IMPORT_CODE, OCR_IMPORT_CODE, pythonEnvReadiness } from './lib/py-env-plan.mjs'
 // 1544：斜杠层的参数表与布尔真假口径都从这里取。lib/params.mjs 是纯数据 + 纯函数，
 //   没有 IO 也没有副作用，宿主 import 它不会把 CLI 的顶层读取（argv / 环境 / 退出）带进来。
-import { FLAGS, flagKindOf, boolValueOf, orderError, flagValueError, unacceptedFlagNames, acceptedFlagsFor } from './lib/params.mjs'
-import { toolArgsError } from './lib/tool-args.mjs'
+import { toolLimitDescription } from './lib/list-input.mjs'
+import { FLAGS, flagKindOf, boolValueOf, orderError, flagValueError, unacceptedFlagNames, cliOptionArgv } from './lib/params.mjs'
+import { toolArgsError, toolOptionEntries } from './lib/tool-args.mjs'
 // C07：宿主工具 schema 与斜杠提示里的 format/out 说明由输出契约派生，不在 index.js 手写第二份规则。
 import { toolFormatDescription, toolOutDescription, slashOutputHint } from './lib/output-contract.mjs'
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeSync, writeFileSync } from 'node:fs'
@@ -56,6 +57,7 @@ import { readManifest, ledgerFilesOf } from './lib/frames.mjs'
 //   不要在 autoCleanCache 里自己拼 <tag>-NN 正则——判据只留一份。
 import { frameMembers } from './lib/frame-members.mjs'
 // C236b：三档 deleteMode 的唯一实现；手动 / 自动 / --all 三条路径都从这里取策略。
+import { manualGate, manualPreview, manualExecution } from './lib/manual-root.mjs'
 import { cleanupReceipt, normalizeDeleteMode, deletePaths, DELETE_MODES, invalidDeleteModeOf } from './lib/recycle.mjs'
 import { modelRow, MODEL_EXPECTED_MB } from './lib/model-integrity.mjs'
 // K1（D-O33/34/G02-F04）：模型只删实际受管的 hub 仓库；混放/链接/另一候选只读报告。
@@ -92,6 +94,7 @@ import { isSpecialRootName } from './lib/special-root.mjs'
 // 2026-12-03 C+D 合并步：旧缓存可见 + 可清理。与 cache-own 物理隔离，发现/规划/清理三件套同源。
 import { legacyHome, discover, plan, clear, captureLegacyItem, legacyItemStillMatches, itemId } from './lib/legacy-cache.mjs'
 import { randomUUID } from 'node:crypto'
+import { getSystemErrorName } from 'node:util'
 // 2026-10-31：凭证的位置 / 完整性判据 / 旧路径迁移搬进 lib/cred.mjs。
 //   本文件与 tools/look.mjs 原来各有一份迁移逻辑，四字段清单更是散在三处；
 //   现在只有一份，两个入口各自把结构化结果翻译成自己的文案（面板静默 → /status，CLI 打 stderr）。
@@ -1508,13 +1511,15 @@ function fullClearPreview(mode) {
   const data = cachePreview(dir, { logsDir: defaultLogsRoot() })
   // X-12 P1-F2：枚举失败/被拒的预览不签发凭据——确认框拿不到 previewId 就走
   //   「凭据缺失或已失效」拒绝，不给「将删除 0 个文件」的可继续清空假象。
-  if (data.enumerateError || data.refused) return { ...data, mode }
+  const { manualRoot, manualRootSummary } = manualPreview({ ...data, mode }, true, true)
+  const report = { manualRoot, manualRootSummary }
+  if (data.enumerateError || data.refused) return { ...data, mode, ...report }
   const now = Date.now()
   for (const [id, preview] of fullClearPreviews) if (preview.expires <= now) fullClearPreviews.delete(id)
   const previewId = randomUUID()
   fullClearPreviews.set(previewId, { dir, mode, tokens: new Set(data.tokens), expires: now + FULL_CLEAR_PREVIEW_TTL })
   if (fullClearPreviews.size > FULL_CLEAR_PREVIEW_LIMIT) fullClearPreviews.delete(fullClearPreviews.keys().next().value)
-  return { ...data, mode, previewId }
+  return { ...data, mode, previewId, ...report }
 }
 
 function fullClearConfirmationProblem(body, mode) {
@@ -2784,7 +2789,7 @@ function attachRowActions(rows, ctx = {}) {
 
 async function depRows(gpuVal, opts = {}) {
   // 0.4.15 T3：带上最近一次下载失败的 outLog 末几行，按目标 id 挂到下面的依赖行上。
-  const fails = readDownloadFails()
+  // Read failure records after the asynchronous probes, near the receipt snapshot.
   // W-57：用 resolveFfmpeg()（同 CLI 口径，含 PATH 试跑）而不是 existsSync 硬查文件
   // 2026-11-06：三处探测都改异步，调用方必须 await；漏一个 await 会把 Promise 当值拼进 detail。
   // B3：/status 先取一份 ffInfo 传进来，同一轮探测不跑两遍；没传时自己探。
@@ -2985,7 +2990,7 @@ async function depRows(gpuVal, opts = {}) {
     size: 0,
     estimate: '扫码登录',
   })
-  attachRowFails(rows, fails)
+  attachRowFails(rows, readDownloadFails())
   // 第二阶段：每行带上最近一次安装复检结果（只读字段，不改旧字段）；没有则 null。
   const installs = readInstallResults()
   for (const row of rows) row.install = installs.steps[row.id] || null
@@ -3009,6 +3014,13 @@ async function depRows(gpuVal, opts = {}) {
 //   第二个撞 EBUSY/EPERM；改名失败后脚本继续在原目录建，留下半成品。
 //   这里只做进程内的互斥（够用且零外部状态）；跨进程用 deps\.fetch-deps.lock（脚本自己抢）。
 const DOWNLOADING = new Map()
+// One current receipt per allowed target, independent of the lock. A new host has no past in-memory receipts.
+const downloadRuns = new Map()
+function downloadLaunchWhy(e) {
+  const known = { ENOENT: '找不到安装器或解释器', EACCES: '没有执行权限', EPERM: '系统拒绝执行' }
+  if (Object.hasOwn(known, e?.code)) return `启动失败：${known[e.code]}（${e.code}）`
+  return '启动失败：' + (sanitizeWhy(String(e?.message || ''), 240) || '未取得具体原因')
+}
 /**
  * 纯函数：这次点击该不该拒。抽出来是为了能真跑断言（C145），而不是「源码里有这行」。
  * 表里的值是 { at, pid }；传数组也认（旧调用方 / 真跑断言只给名字），只是文案里没有占用方细节。
@@ -3145,7 +3157,11 @@ function downloadVerdict(target, code, signal, rows, ctx = {}) {
   if (ctx.lockBusy) return { ok: false, note: ctx.lockBusy }
   if (signal) return { ok: false, note: `信号 ${signal}` }
   // 退出码为 null 且没有信号 = 子进程根本没起来（spawn 失败也发 close）；不能当成 0 放过去。
-  if (code !== 0) return { ok: false, note: `退出码 ${code ?? 'null'}` }
+  if (code !== 0) {
+    const steps = Object.values(ctx.install?.steps || {})
+    const why = steps.filter((s) => s.status === 'failed' || s.status === 'guide').map((s) => s.note).filter(Boolean).join('；')
+    return { ok: false, note: why ? `${why}（安装器退出码 ${code ?? '未知'}）` : `退出码 ${code ?? '未知'}；安装进程已结束，未取得完整结果，具体原因未知` }
+  }
   // issue #12 R：退出码 0、但子进程输出一个字节都没长 —— 这不是「装到一半」也不是
   //   「产物没就绪」，是脚本根本没被执行（Electron 宿主把 execPath 当成了 app 本体）。
   //   结论里带上 shell=，让人第一眼看出解释器不对；不许再写死「宿主被关掉时下载进程
@@ -3232,6 +3248,8 @@ function runDownload(target) {
   DOWNLOADING.set(target, { at: Date.now(), pid: process.pid })
   // 第二阶段：本次安装的起点 —— 收尾只认 at >= startedAt 且 target 匹配的逐项复检结果。
   const startedAt = Date.now()
+  const runId = randomUUID()
+  downloadRuns.set(target, { runId, state: 'running' })
   // A 批第 2 段：宿主侧下载日志单行脱敏/限长（rules all in lib/diag.mjs）。
   const dlLog = (msg) => {
     try {
@@ -3273,6 +3291,16 @@ function runDownload(target) {
   try { outSizeBefore = statSync(outLog).size } catch {}
   let outFd = null
   try { outFd = openSync(outLog, 'a') } catch {}
+  // Publish one terminal result before releasing the target. No old child may clear its successor.
+  const publish = (verdict, outText = '', steps = {}) => {
+    const run = downloadRuns.get(target)
+    if (run?.runId !== runId || run.state !== 'running') return
+    const note = sanitizeWhy(verdict.note, 600)
+    try { persistInstallFails(target, outText, { ...verdict, note }, steps) } catch {}
+    downloadRuns.set(target, { runId, state: verdict.ok ? 'ok' : 'failed', note })
+    dlLog(`${target} 结束，${note}${verdict.ok ? '（成功）' : '（失败）'}（详细输出见 deps\\download.out.log）`)
+    DOWNLOADING.delete(target)
+  }
   let child = null
   // stdout 和 stderr 分别持有解码器与行缓冲，避免不同流的字节或半行混接；
   //   完整行先按共享规则脱敏/限长，再立即写入 outLog（空行保留，outLog 增量口径不变）。
@@ -3288,9 +3316,10 @@ function runDownload(target) {
     })
   } catch (e) {
     if (outFd !== null) try { closeSync(outFd) } catch {}
-    DOWNLOADING.delete(target)
+    const why = downloadLaunchWhy(e)
     try { invalidateDepsProbeCaches() } catch {}
-    return { started: false, why: String(e?.message ?? e) }
+    publish({ ok: false, note: why })
+    return { started: false, why }
   }
   dlLog(`${target} 进程已拉起：pid=${child.pid ?? '?'} detached=${detached} ` +
     `shell=${cmd} electron=${isElectron} runAsNode=${runAsNode === '1'}`)
@@ -3312,15 +3341,23 @@ function runDownload(target) {
     if (outClosed) return
     outClosed = true
     if (outFd !== null) { try { closeSync(outFd) } catch {} outFd = null }
-    // 三个出口（error / exit / 复查完）都从这里走，互斥标志必须在这放掉，
-    //   否则一次失败之后这个目标就永远点不动了。
-    DOWNLOADING.delete(target)
+    // The guarded terminal publication owns the running-table entry, not the file descriptor.
   }
   // 非 detached 的子进程同样会异步报 spawn 失败（ENOENT/EACCES），必须接 error，否则带崩宿主
-  child.on('error', (e) => {
-    dlLog(`启动失败 ${target}：${e?.message ?? e}`)
+  let closing = false
+  const finishLaunchError = (e) => {
+    if (closing || outClosed) return
+    const why = downloadLaunchWhy(e)
+    dlLog(`启动失败 ${target}：${why}`)
     try { invalidateDepsProbeCaches() } catch {}
     closeOut()
+    publish({ ok: false, note: why })
+  }
+  child.on('error', (e) => {
+    if (closing || outClosed) return
+    // A post-spawn control error is not proof that the process exited.
+    if (child.pid) { dlLog(`${target} 进程事件：${sanitizeWhy(String(e?.message || '原因未知'), 240)}`); return }
+    finishLaunchError(e)
   })
   // A-下载黑洞（后半）：记退出码。以前脚本崩在 pip install / 模型下载中途，
   //   日志里既没有 stdout 也没有退出码，排障无路。
@@ -3328,6 +3365,17 @@ function runDownload(target) {
   //   resolveFfmpeg、在 venv 里真 import 一次）。异步，所以写完日志再 closeOut。
   //   失败路径不复查（省几秒），只有退出码 0 才值得问一句「东西真装上了吗」。
   child.on('close', (code, signal) => {
+    if (closing || outClosed) return
+    if (!child.pid && !signal) {
+      // Allow an adjoining error event to supply its cause. If none arrives, decode a native errno when possible.
+      let cause = {}
+      if (Number.isInteger(code) && code < 0) {
+        try { cause = { code: getSystemErrorName(code) } } catch {}
+      }
+      setImmediate(() => finishLaunchError(cause))
+      return
+    }
+    closing = true
     // 收尾：先把各流的解码器尾字节冲掉，再各自把管道里最后一行没有换行的输出
     //   也脱敏落盘，然后判空/判锁/落失败现场。
     for (const lines of outStreams) lines.end()
@@ -3361,15 +3409,15 @@ function runDownload(target) {
     const hasInstallSteps = Object.keys(installSteps).length > 0
     const runVerdictCtx = { ...verdictCtx, install: { steps: installSteps, target } }
     const finish = (rows) => {
-      let v = { ok: false, note: '' }
+      let v = { ok: false, note: '安装进程已结束，未能确认结果' }
       try {
         v = downloadVerdict(target, code, signal, rows, runVerdictCtx)
-        dlLog(`${target} 结束，${v.note}${v.ok ? '（成功）' : '（失败）'}（详细输出见 deps\\download.out.log）`)
+        // publish() records this verdict exactly once.
       } catch {}
       // 0.4.15 T3 + 第二阶段：失败记录按本次安装复检结果逐项归因 ——
       //   PATH/env 可用不能替安装目标证明成功；all 部分失败只标实际失败项；成功清对应项。
-      try { persistInstallFails(target, outText, v, installSteps) } catch {}
       closeOut()
+      publish(v, outText, installSteps)
     }
     if (code !== 0 || signal) {
       // 有逐项结果（例如 all 部分失败、或退出码非 0 但已写出各步结论）→ 按结果归因；
@@ -3395,7 +3443,7 @@ function runDownload(target) {
       .catch(() => finish(null))
   })
   child.unref()
-  return { started: true, log: DOWNLOAD_LOG, outLog }
+  return { started: true, target, runId, log: DOWNLOAD_LOG, outLog }
 }
 
 /** 删 yt-dlp：只 unlink 插件依赖目录里那一个文件/链接；目录保留并说明，绝不递归删。 */
@@ -3801,20 +3849,23 @@ async function readBodyOrReply(req, res) {
  *     不再把下一个选项吞成值（原来 `--step --fresh` 会把 `--fresh` 当成 step 的值）。
  */
 function parseCommandLine(raw) {
-  const tokens = String(raw ?? '').trim().split(/\s+/).filter(Boolean)
-  const command = tokens.shift() || ''
+  const input = String(raw ?? '')
+  const tokens = Array.from(input.matchAll(/\S+/g))
+  const command = tokens.shift()?.[0] || ''
+  const spans = []
   const positionals = []
-  const extra = []
   const opts = Object.create(null)
   const equalsValues = new Set()
   const unknownFlags = []
   const missingValues = []
   let badOut = false
   while (tokens.length) {
-    const t = tokens.shift()
+    const match = tokens.shift()
+    const t = match[0]
     if (!t.startsWith('--')) {
       // 非选项 token 都当位置参数收着：BV / 搜索词 / 评论条数都可能出现在选项前后
       positionals.push(t)
+      spans.push([match.index, match.index + t.length])
       continue
     }
     const eq = t.indexOf('=')
@@ -3834,8 +3885,8 @@ function parseCommandLine(raw) {
     let value
     if (eq >= 0) {
       value = t.slice(eq + 1)
-    } else if (tokens.length && !tokens[0].startsWith('--')) {
-      value = tokens.shift()
+    } else if (tokens.length && !tokens[0][0].startsWith('--')) {
+      value = tokens.shift()[0]
     } else {
       missingValues.push(`--${name}`)
       continue
@@ -3849,20 +3900,62 @@ function parseCommandLine(raw) {
     if (!(name in opts) || (eq >= 0 && !equalsValues.has(name))) opts[name] = value
     if (eq >= 0) equalsValues.add(name)
   }
-  // 只转发已经选定的有效值，宿主截断也读 opts。
-  // --head / --full 是宿主回复层参数：只有 CLI 自己接受该命令的 flag 时才交给子进程，
-  // 其余命令由 trimForModel 消费，别让 CLI 对不支持命令打 ⚠ 或误消费。
-  const cliAccept = acceptedFlagsFor(command, { entry: 'cli' })
-  for (const [name, value] of Object.entries(opts)) {
-    if (!cliAccept.has(name)) continue
-    if (SLASH_KIND.get(name) === 'bool') {
-      if (value) extra.push(`--${name}`)
-    } else if (value === '' || value.startsWith('--')) {
-      // 保留显式空值，以及以 -- 开头的值，避免被 CLI 当成缺值或另一个开关。
-      extra.push(`--${name}=${value}`)
-    } else extra.push(`--${name}`, value)
+  const { bv = '', targetError = '' } = slashTarget(command, input, positionals, spans)
+  return { command, bv, positionals, opts, badOut, unknownFlags, missingValues, targetError }
+}
+
+function slashTarget(command, raw, parts, spans) {
+  const role = slashTargetOf(command)
+  if (role === 'keyword') return { bv: slashSearchKeyword(parts) }
+  if (role === 'source-and-count') return { bv: parts[0] } // lookup 单独读取第二位置的评论数量
+  if (role !== 'source' && role !== 'path') return {}
+  if (!parts.length) return role === 'path' ? { targetError: '缺少文件路径：/bili local <文件路径>' } : {}
+  // 已独立给出裸号/URL 时，后续普通文字不是目标的一部分，兼容旧式选项位置。
+  // 仍禁止选项穿过标题（即使其值顺手吃掉标题的闭合括号），不改变选项的准入规则。
+  if (role === 'source' && /^(?:https?:\/\/\S+|BV[0-9A-Za-z]{10}|av\d+)$/i.test(parts[0])) {
+    const titles = spans.slice(1)
+    const interrupted = titles.some(([a], i) => i && /\S/.test(raw.slice(titles[i - 1][1], a)))
+    const closing = { '【': '】', '《': '》', '「': '」', '『': '』', '“': '”', '"': '"' }
+    const groupedFlag = titles.some(([a]) => {
+      const close = closing[raw[a]]
+      if (!close) return false
+      const end = raw.indexOf(close, a + 1)
+      return /\s--\S/.test(raw.slice(a + 1, end < 0 ? raw.length : end))
+    })
+    if (interrupted || groupedFlag) return { targetError: '目标中间含选项：请把选项放在完整路径或分享文案的前面或后面。' }
+    return { bv: parts[0] }
   }
-  return { command, bv: positionals[0] || '', positionals, extra, opts, badOut, unknownFlags, missingValues }
+  // 路径和分享文案是连续的一段原文。不得跨选项拼路径，或把标题里的 --out 等当作操作。
+  const start = spans[0][0], end = spans[spans.length - 1][1]
+  const target = raw.slice(start, end)
+  if (spans.some(([a], i) => i && /\S/.test(raw.slice(spans[i - 1][1], a)))) {
+    return { targetError: '目标中间含选项：请把选项放在完整路径或分享文案的前面或后面。' }
+  }
+  if (role === 'source') {
+    // 需要识别整段的分享文案交给 CLI resolveSource。
+    // 有尾随选项且多词目标不以链接或闭合标题结尾时，无法区分选项与文案，宁可提示重排。
+    if (parts.length > 1 && raw.slice(end).trim() && !/^https?:\/\//i.test(parts.at(-1)) && !target.endsWith('】'))
+      return { targetError: '分享文案与尾部选项的边界不明确：请将选项放在文案前，或只贴视频链接。' }
+    return { bv: target }
+  }
+  // 只去整条路径外的一对英文双引号；不做 shell 转义，不按文件存在性选路径。
+  const quoted = /^"([^"]*)"$/.exec(target)
+  if (target.includes('"') && !quoted) return { targetError: '路径引号不配对或有多组：请用一对英文双引号包住完整文件路径。' }
+  const bv = quoted ? quoted[1] : target
+  if (!bv.trim() || bv.startsWith('--')) return { targetError: '缺少可用文件路径。以 -- 开头的文件名请加目录前缀。' }
+  return { bv }
+}
+
+// 仅组合 search 的位置参数；选项及其值已分离，comments 等仍保留独立位置。
+function slashSearchKeyword(parts) {
+  const text = parts.join(' ')
+  if (text === '""') return ''
+  if (parts.length < 2) return text // 原先单词两侧的双引号是字面字符
+  const group = /^"([^"]*)"$/.exec(text)
+  if (!group) return text // 内部或未配对的双引号不猜测
+  const inner = group[1].trim()
+  // CLI 会把 -- 开头的 argv 当选项，不能因去引号把用户文本变成选项。
+  return inner.startsWith('--') ? text : inner
 }
 
 // 斜杠入口的 G06 严格校验：值域（与 CLI/工具共用 flagValueError）+ 命令接受度。
@@ -4031,7 +4124,7 @@ function registerSlashCommand(ctx) {
     },
     handler: async (invocation) => {
       const rawInput = String(invocation?.rawInput ?? '').trim()
-      const { command, bv, positionals, extra, opts, badOut, unknownFlags, missingValues } = parseCommandLine(rawInput)
+      const { command, bv, positionals, opts, badOut, unknownFlags, missingValues, targetError } = parseCommandLine(rawInput)
       const orderBad = orderError(opts.order)
       if (orderBad) return { kind: 'error', text: orderBad }
       // lookup 只会执行裸 clean。按原始输入检查，避免丢失预演、范围或删除方式。
@@ -4042,6 +4135,8 @@ function registerSlashCommand(ctx) {
       const slashBad = slashArgsError(command, opts)
       if (slashBad) return { kind: 'error', text: slashBad }
       // P2-18（2345 单）：unknownFlags 必须透给 lookup，否则拼错选项的 suggestFlag 提示永不触发。
+      if (targetError && !unknownFlags.length && !missingValues.length && !badOut) return { kind: 'error', text: targetError }
+      const extra = cliOptionArgv(command, Object.entries(opts))
       const r = await lookup({ command, bv, positionals, extra, badOut, unknownFlags, missingValues })
       // 直接返回清理回执，避免在刚清理过的缓存里再生成 clean.*.tool.txt。
       if (command === 'clean') return { kind: r.ok ? 'success' : 'error', text: r.text }
@@ -4219,7 +4314,7 @@ function registerTool(ctx) {
       },
       limit: {
         type: 'integer',
-        description: 'command=hot/search 的结果条数（正整数，hot 默认 10，search 默认 10）。',
+        description: toolLimitDescription(),
       },
       num: {
         type: 'integer',
@@ -4262,44 +4357,16 @@ function registerTool(ctx) {
       if (orderBad) return { ok: false, text: orderBad }
       // 14-7：模型取消这次工具调用时，把 abort signal 透传到看视频的子进程，1 秒内杀掉
       const signal = execCtx?.signal || null
-      const extra = []
-      extra.push('--quiet') // B33：工具层所有命令走 clean stdout（look.mjs 侧解析 --quiet）
-      // 校验通过后显式值一律透传（含 days=0 / step=0）；只有未传才省略，别让默认值吞掉显式 0。
-      if (args.p !== undefined) extra.push('--p', String(args.p))
-      if (args.step !== undefined) extra.push('--step', String(args.step))
-      if (args.ocr === true) extra.push('--ocr')
-      if (args.fast === true) extra.push('--fast')
-      if (args.scene === true) extra.push('--scene')
-      if (args.grid !== undefined) extra.push('--grid', args.grid.trim())
-      if (args.days !== undefined) extra.push('--days', String(args.days))
-      if (args.limit !== undefined) extra.push('--limit', String(args.limit))
-      if (args.format !== undefined && args.format.trim() !== '') extra.push('--format', args.format.trim())
-      // 2026-10-26（T01/T05/T06/T23 五份报告）：这三个之前只有斜杠命令能用，工具层 schema 没暴露，
-      //   等于降级链做了但模型没入口。补上透传。
-      // --head / --full 是宿主回复层参数：只有 CLI 自己接受该命令时才交给子进程，
-      // 其余命令（comments/search/view/frames/hot 等）由 trimForModel 消费，不污染 CLI 警告流。
-      const cliAccept = acceptedFlagsFor(args.command, { entry: 'cli' })
-      if (args.head !== undefined && cliAccept.has('head')) extra.push('--head', String(args.head))
-      if (args.full === true && cliAccept.has('full')) extra.push('--full')
-      if (args.verify === true) extra.push('--verify')
-      if (args.fresh === true) extra.push('--fresh') // T06-P2-6：fresh 强制重抽帧，schema 与透传一起暴露
       if (args.out !== undefined && args.out.trim() !== '') {
         const out = args.out.trim()
         // 工具层是模型可调的：只允许写工作区内的相对路径，挡住绝对路径 / 盘符 / .. 与家目录
         if (/^([/\\]|[A-Za-z]:|~)|\.\./.test(out)) {
           return { ok: false, text: '--out 只接受工作区内的相对路径（不能用绝对路径、盘符、~ 或 ..）' }
         }
-        extra.push('--out', out)
       }
-      // C201/C202/C203：与上面 schema 一一对应的透传。CLI 层本就消费这些 flag，
-      //   这里只负责把模型给的值原样拼进 argv，不做二次解释。
-      if (args.cred !== undefined) extra.push('--cred', args.cred.trim())
-      if (args.order !== undefined && args.order.trim() !== '') extra.push('--order', args.order.trim())
-      if (args.at !== undefined) extra.push('--at', args.at.trim())
-      if (args.ffmpeg !== undefined) extra.push('--ffmpeg', args.ffmpeg.trim())
-      if (args.asrMax !== undefined) extra.push('--asr-max', String(args.asrMax))
-      if (args.markSeen === true) extra.push('--mark-seen')
-      if (args.noTime === true) extra.push('--no-time')
+      const extra = []
+      extra.push('--quiet') // 工具专用：正文与进度分流；不是模型可提交的字段。
+      extra.push(...cliOptionArgv(args.command, toolOptionEntries(args)))
       if (args.command === 'hot') {
         const r = await lookup({ command: 'hot', bv: '', extra, signal })
         return { ok: r.ok, text: trimForModel(r.text, 'hot', '_hot', false, { full: args.full === true, head: args.head }) }
@@ -4422,6 +4489,7 @@ function registerPanelRoute(ctx) {
                     // issue #10 问题 3 建议 1 的后半句（「面板把按钮置灰」）：宿主内存里本来就有
                     //   这张表，暴露出去面板才知道该灰哪几行。只列目标名，不含 pid/路径。
                     downloading: Array.from(DOWNLOADING.keys()),
+                    downloadRuns: Object.fromEntries(downloadRuns),
                     // issue #11 问题 3：跨进程锁要在面板可见。复用 downloadLockBusy()
                     //   （与 /download 预检、CLI lockState 同一份三态判定），不另写一套。
                     //   只带三个标量字段，不把锁文件绝对路径带进面板回包。
@@ -4579,7 +4647,7 @@ function registerPanelRoute(ctx) {
                   if (problem) return sendJson(res, 200, {
                     ok: false,
                     why: `${problem}，没有删除任何文件。请重新预览后再确认`,
-                    data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true },
+                    data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true, ...manualGate(true, false, false, true) },
                   })
                 }
                 // 第三件（0.4.11）：includeUnknown = 用户在确认框勾选后一次性显式授权删第二类文件。
@@ -4634,7 +4702,7 @@ function registerPanelRoute(ctx) {
                   return sendJson(res, 200, {
                     ok: false,
                     why: `正在被占用：检测到正在运行的抽帧/转写任务（锁 ${maskAbs(held?.lockPath)}，pid ${held?.owner?.pid}），已取消清理。等任务跑完再清。${readWhy}`,
-                    data: { removed: 0, bytes: 0, skipped: [], failed: [], locked: true,
+                    data: { removed: 0, bytes: 0, skipped: [], failed: [], locked: true, ...manualGate(all, true, ls.state === 'unknown', false),
                       ...(ls.state === 'unknown' ? { unknown: true, reason: ls.reason, code: ls.code } : {}) },
                   })
                 }
@@ -4642,7 +4710,7 @@ function registerPanelRoute(ctx) {
                 if (ls.state === 'unknown' && !forceUnknown) {
                   return sendJson(res, 200, {
                     ok: false, why: unknownWhy,
-                    data: { removed: 0, bytes: 0, skipped: [], failed: [], unknown: true, reason: ls.reason },
+                    data: { removed: 0, bytes: 0, skipped: [], failed: [], unknown: true, ...manualGate(all, false, true, false), reason: ls.reason },
                   })
                 }
                 if (ls.state === 'unknown') {
@@ -4660,7 +4728,7 @@ function registerPanelRoute(ctx) {
                   if (!id.ok) {
                     return sendJson(res, 200, {
                       ok: false, why: id.why,
-                      data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true },
+                      data: { removed: 0, bytes: 0, skipped: [], failed: [], needRepreview: true, ...manualGate(true, false, false, true) },
                     })
                   }
                   // 闸已确认 id.dir 就是本进程权威根；这里仍读 cacheDir() 保持与后续清理同一取入口。
@@ -4669,9 +4737,9 @@ function registerPanelRoute(ctx) {
                 } else {
                   cleared = removeOwned(cacheDir(), { mode, ttlMs: clearTtlMs, ...cleanupProbeOf(ctx) })
                 }
-                // 两个入口的 files 语义不同：removeOwned 是真删文件数，removeAllOwned 是计划数。
-                //   --all 一律改读 removedFiles，让 removed 在这条接口上恒为「真删文件数」。
-                const removedFiles = all ? (cleared.removedFiles ?? 0) : cleared.files
+                const report = manualExecution(cleared, all, true)
+                const { partial, why, changedCount, clearState, needRepreview, locked, unreadable, manualRoot, manualRootSummary } = report
+                const removedFiles = manualRoot.facts?.actual?.files ?? (all ? cleared.removedFiles : cleared.files)
                 if (cleared.overflow?.count) {
                   lastSkippedOverflow = { count: cleared.overflow.count, bytes: cleared.overflow.bytes }
                   lastSkippedOverflowSource = 'manual'
@@ -4681,46 +4749,12 @@ function registerPanelRoute(ctx) {
                 }
                 // #11：清完立刻让占用缓存失效——面板紧接着那次 /status 要看到清完的真实体积
                 invalidateCacheStat()
-                // 9-8：有权限问题删不掉时不报成功；面板按 ok/why 显示「部分失败：N 项」。
-                //   removed 只数真删掉的文件，plannedFiles 另列计划数，不再共用一个字段。
-                //   容量溢出导致一项都没删时同样不算成功：否则调用方拿到 ok:true + removed:0
-                //   会以为已经清干净。失败项与容量跳过分开报数，各说各的后果。
-                // 1939 A 件：过期回执四态。skipped 每条带机器可读 kind（design/changed/empty/overflow），
-                //   不靠中文 why 正则。按 kind 统计出「真正空 / 全过期 / 部分过期 / 正常」，
-                //   全过期必须 ok:false（否则前端报「已彻底清空」、用户以为清完了）。
-                const skippedList = Array.isArray(cleared.skipped) ? cleared.skipped : []
-                const changedCount = skippedList.filter((s) => s?.kind === 'changed').length
-                const locked = skippedList.some((s) => s?.kind === 'locked')
-                const unreadable = skippedList.some((s) => s?.kind === 'unreadable')
-                const emptyList = skippedList.some((s) => s?.kind === 'empty')
-                const failedCount = cleared.failed.length
-                const overflowCount = cleared.overflow?.count || 0
-                let clearState = 'ok'
-                if (all && confirmed && Array.isArray(confirmedTokens)) {
-                  // 真正空必须「没有 changed 新增项」也成立。
-                  //   空预览之后有新增时，emptyList=true 但 changedCount>0，不能被抢先判成 empty，
-                  //   否则「实际清理 0 项 + 新增项保留 + 提示重新预览」这条回执拿不到。
-                  if (emptyList && removedFiles === 0 && changedCount === 0) clearState = 'empty'
-                  else if (changedCount > 0 && removedFiles === 0) clearState = 'all-stale'    // 全过期：一个没删、全因变化跳过
-                  else if (changedCount > 0 && removedFiles > 0) clearState = 'partial-stale'  // 部分过期：删了 N、跳过 M
-                }
-                const reasons = []
-                if (clearState === 'all-stale') reasons.push(`0 个已清理；${changedCount} 个在你确认之后新增或内容变了，已保留，请重新预览确认后再清理`)
-                if (failedCount) reasons.push(`部分失败：${failedCount} 项`)
-                if (overflowCount) reasons.push(`回收站空间不足跳过 ${overflowCount} 项`)
-                if (locked) reasons.push(all ? '有 gen 帧批次正在被占用，已保留相应条目，请等任务结束后重新预览'
-                  : '有视频帧批次或共享源正在使用，已保留相关视频，请等任务结束后再清理')
-                if (unreadable) reasons.push(all ? '有 gen 帧批次无法核实，已保留相应条目，请重新预览'
-                  : '有视频帧批次或共享源无法核对，已保留相关视频，请重试')
-                const partial = failedCount > 0 || overflowCount > 0 || clearState === 'all-stale' || locked || unreadable
-                const needRepreview = clearState === 'all-stale' || clearState === 'partial-stale' || locked || unreadable
-                const why = partial ? reasons.join('；') : undefined
                 // K4-B X06-F13：清理回执对顶层 why 与 data 内嵌套 why 统一按错误出口口径脱敏。
                 return sendJson(res, 200, sanitizeWhyFields({
                   ok: !partial,
                   why,
                   // 这里的 skipped 是 removeOwned 的清单**数组**，与 autoCleanCache 的布尔同名不同义，不许统一
-                  data: { removed: removedFiles, ...(all ? { plannedFiles: cleared.plannedFiles ?? 0 } : {}),
+                  data: { manualRoot, manualRootSummary, removed: removedFiles, ...(all ? { plannedFiles: cleared.plannedFiles ?? 0 } : {}),
                     bytes: cleared.bytes, skipped: cleared.skipped, failed: cleared.failed,
                     mode, items: cleared.items ?? cleared.plan?.length ?? 0,
                     // needRepreview 从这里起真被前端消费（缺/无效清单守卫那处也用它），不再是死字段。

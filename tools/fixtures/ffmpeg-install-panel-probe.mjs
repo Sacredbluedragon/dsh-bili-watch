@@ -107,9 +107,10 @@ function makeHost(initialStatus) {
     addEventListener() {}, removeEventListener() {},
     confirm: () => true,
   }
+  const injectedStyles=[]
   const documentStub = {
-    head: { appendChild() {} },
-    createElement: () => ({ textContent: '', setAttribute() {}, appendChild() {}, remove() {} }),
+    head: { appendChild(node) { if (node.tagName==='style') injectedStyles.push(node.textContent) } },
+    createElement: (tagName) => ({ tagName, textContent: '', setAttribute() {}, appendChild() {}, remove() {} }),
     querySelector: () => null,
     body: { appendChild() {} },
   }
@@ -201,7 +202,7 @@ function makeHost(initialStatus) {
       state: row.props['data-bl-state'] || null,
       detail: detail ? textOf(detail) : '',
       installLines: installs.map((n) => ({ text: textOf(n), status: n.props['data-bl-install-status'] || '', fp: has(n, 'data-bl-install-fp') })),
-      failLines: fails.map((n) => ({ id: n.props['data-bl-fail-id'] || '', text: textOf(n) })),
+      failLines: fails.map((n) => ({ id: n.props['data-bl-fail-id'] || '', text: textOf(n), inlineWhiteSpace: n.props.style?.whiteSpace ?? null })),
       text: textOf(row),
     }
   }
@@ -211,7 +212,7 @@ function makeHost(initialStatus) {
   }
 
   return {
-    throws, reqs, bailouts, pure: exported,
+    throws, reqs, bailouts, pure: exported, injectedStyles,
     setStatus(d) { statusData = d && d.data ? d.data : d },
     setDeferStatus(v) { deferStatus = v },
     pendingStatus,
@@ -244,7 +245,7 @@ async function run() {
 
     // ① PATH 可用（d.ok=true）但托管安装失败：当前状态 + 安装失败 + fail 现场三者并列
     {
-      const h = makeHost(baseStatus({
+      const st = baseStatus({
         deps: [
           dep('ffmpeg', 'ffmpeg（抽帧 / 取音轨）', true, {
             detail: '已就绪（系统 PATH，-version 跑通）',
@@ -254,10 +255,25 @@ async function run() {
           dep('ytdlp', 'yt-dlp（通用 URL）'), dep('asr', 'ASR 环境'), dep('ocr', 'OCR 环境'), dep('model', '转写模型'),
           dep('cuda', 'GPU 运行库', true, { state: 'ready' }), dep('credential', 'B 站登录凭证', true),
         ],
-      }))
+      })
+      const h = makeHost(st)
       await h.mountPanel()
       const nodes = h.renderPanel()
-      out.cases.okWithFail = { row: h.rowInfo(nodes, 'ffmpeg'), throws: h.throws.slice() }
+      // Capture the CSS that mod.apply actually appended, not a string from the file.
+      // Any failure-targeted whitespace rule that would collapse the display must be rejected.
+      const css=h.injectedStyles.join('\n').replace(/\/\*[\s\S]*?\*\//g,'')
+      const rules=[]
+      for (const m of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+        const selector=m[1].trim()
+        if (!/\[data-bl-fail(?:\]|[-=])/.test(selector)) continue
+        for (const ws of m[2].matchAll(/(?:^|;)\s*white-space\s*:\s*([^;]+)/gi))
+          rules.push({selector,value:ws[1].trim()})
+      }
+      out.failPresentation={stylesInjected:h.injectedStyles.length,whiteSpaceRules:rules}
+      const okRow = h.rowInfo(nodes, 'ffmpeg')
+      h.setStatus({ ...st.data, downloading: ['ffmpeg'], downloadRuns: { ffmpeg: { runId: 'new', state: 'running' } } })
+      await h.runLoad(false); await tick()
+      out.cases.okWithFail = { row: okRow, running: h.rowInfo(h.renderPanel(), 'ffmpeg'), throws: h.throws.slice() }
     }
 
     // ② 已跳过（复检通过）+ ffprobe 可选件未就绪

@@ -73,6 +73,8 @@ node tools/look.mjs view BV1EPnG6DEJC
 
 ### 命令一览
 
+斜杠 `/bili view --p 2 【海岸 星图】 https://www.bilibili.com/video/BV1xx411c7mD` 可直接粘贴标题在前的分享文案。标题里含独立的 `--选项` 或边界不清时请只贴链接，选项另放在链接前后。comments 的第二位置仍是评论条数。
+
 | 命令 | 说明 |
 |---|---|
 | `view <target>` | 元数据 + 简介 + 热评（热评仅 B 站分支）。不下载、不依赖 ffmpeg，匿名可用；通用 URL 需 yt-dlp，走通用源元数据（无 B 站热评） |
@@ -86,7 +88,7 @@ node tools/look.mjs view BV1EPnG6DEJC
 | `sheet <bv> [--grid 3x3] [--cues] [--dry-run --dur <秒>]` | 均匀抽帧拼图，默认 9 帧；`--cues` 每格下方附该时段台词。`--dry-run` 只出计划（时长、格子数、时间点、预计 token），不抽帧、不下载、不写图片或索引；CLI 仍会初始化缓存并记日志，短链/AV 输入可能先联网解析。离线用 `--dur <秒>` 提供时长才展开绝对时间点，不传则时长未知、不取元数据 |
 | `substrip <bv> [--step <sec>]` | 底部字幕竖拼 |
 | `danmaku <bv>` | 弹幕热区（按时间桶统计峰值） |
-| `local <path> [--ocr] [--frames] [--fresh]` | 本地视频/音频：先尝试转写；`--frames` 只是额外抽帧（不是「只抽帧」开关），`--ocr` 触发抽帧并 OCR；没有只抽帧的命令或工具入口。CLI 用法：`bili-watch local "我的视频.mp4" --frames`（含空格路径加引号；`--frames` 额外抽帧，再加 `--ocr` 才识别画面文字）；斜杠 `/bili local <路径>` 支持通用参数（含 `--ocr` / `--fresh`），但不支持 `--frames`，按空白分词，含空格路径请用 CLI 或工具层。工具层没有 `--frames` 开关，可在 `bv` 放本地路径并用 `ocr=true` 触发抽帧 OCR。若同一路径替换了文件且字节数和修改时间都没变，可能复用旧转写或抽帧；`--fresh` 强制重做，例如 `bili-watch local "我的视频.mp4" --fresh` |
+| `local <path> [--ocr] [--frames] [--fresh]` | 本地视频/音频：先尝试转写；`--frames` 只是额外抽帧（不是「只抽帧」开关），`--ocr` 触发抽帧并 OCR；没有只抽帧的命令或工具入口。CLI 用法：`bili-watch local "我的视频.mp4" --frames`（含空格路径加引号；`--frames` 额外抽帧，再加 `--ocr` 才识别画面文字）；斜杠 `/bili local <路径>` 支持通用参数（含 `--ocr` / `--fresh`），但不支持 `--frames`，路径可含空格，例如 `/bili local 月面 录音.wav` 或 `/bili local "月面  录音.wav" --fresh`；路径内空格、反斜杠原样保留。选项放完整路径前或后；不支持 shell 转义。工具层没有 `--frames` 开关，可在 `bv` 放本地路径并用 `ocr=true` 触发抽帧 OCR。若同一路径替换了文件且字节数和修改时间都没变，可能复用旧转写或抽帧；`--fresh` 强制重做，例如 `bili-watch local "我的视频.mp4" --fresh` |
 | `search <关键词> [--days N] [--limit 10] [--order pubdate\|click]` | 视频搜索。`--days` 不传或传 0 表示不限时间；传了则只留最近 N 天发布的，并按播放量降序（最多抓 3 页，结果仍按 `--limit` 截断） |
 | `hot [--limit 10]` | 综合热门榜 |
 | `doctor [--format json]` | 仅 CLI 的七项环境检查：ffmpeg / ffprobe / ASR / B 站凭证 / 缓存 / deps / 模型。每项给一条可复制的修复命令；不联网、不改文件、不写缓存 |
@@ -164,6 +166,7 @@ bili-save-frames --result frames-result.json --pick 0,2 --to ./素材
 三个入口共用 `lib/params.mjs` 的参数表与值域校验（工具 schema 字段分类在 `lib/tool-args.mjs`）；拒绝方式按入口分层：
 
 - **CLI**：未知参数、以及本命令不接受的已知参数仍只告警并忽略，退出码不因此改变。缺值（如 `--head` 尾随或 `--head --full`）与非法值（空串、非数字、非整数、数值越界）在分派前拒绝，错误走 stderr；`--format` / `--out` / `--order` 允许显式空值（按未提供或默认处理）。`--step 0`、`--days 0` 是合法显式值，会被保留而不是当成未传。
+- **多词搜索**：`/bili search Rust 异步编程 教程` 会把三个词作为一个关键词；可在词前、中、后写合法选项，如 `/bili search Rust --limit 3 异步编程 教程`。整组多词可包一对英文双引号（`/bili search "arch needle"` 等同于不加引号）；单词原有字面引号、内部或未配对引号保留，不按 shell 展开。命令行请把多词作为一个参数传入，工具则传一个完整的 `keyword` 字符串。
 - **斜杠 `/bili`**：未知参数、缺值、非法值，以及本命令不接受的已知参数，都在拉起子进程前直接拒绝（`kind: error`），不再告警后照常执行。`view --cred` 保留兼容（解析但不消费）；`--head` / `--full` 是宿主回复层参数：对所有可调用命令（含 `login`、`comments`、`search`、`hot`、`view`、`frames` 等）都接受，仅当 CLI 自己接受该命令的 flag 时才转发，其余由 `trimForModel` 消费；`/bili clean` 仍只支持无参数的全局普通清理。
 - **`bili_watch` 工具**：未知键、字段类型错误、数值域错误、命令不接受字段、缺失或互斥的目标（`keyword` / `bv`）、以及工具不支持的命令（`clean` / `login` / `help` / `doctor` 等）都直接返回 `ok: false`，不拉起子进程。命令白名单与字段清单见工具 schema 与 `lib/tool-args.mjs`；`days=0`、`step=0` 等显式零值同样原样下发。宿主回复层 `head` / `full` 对所有工具命令可用（`hot` 也走 `trimForModel`）；仅 CLI 接受的命令才转发给 CLI，其余命令只在宿主截断。
 

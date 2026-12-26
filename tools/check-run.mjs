@@ -1,3 +1,5 @@
+import { writeSync } from 'node:fs'
+
 /**
  * 断言执行器：一条断言怎么算「跑过」、怎么算「通过」。
  *
@@ -115,7 +117,28 @@ export function makeChecker(results, select = null, dryRun = false, timings = nu
       //   用 finally 而不是各分支各写一次——漏一个分支就会出现「某类判据永远不进耗时榜」，
       //   而它恰好可能是最慢的那条（失败的判据常是超时导致的）。
       if (timings) timings.push({ name, id: checkId(name), ms: Date.now() - t0 })
-      onCheckComplete?.()
+      onCheckComplete?.(before)
+    }
+  }
+}
+
+// 中途留痕只走 stderr，不是第二份成绩。短行同步写给外层记录器，不等下一次进度或正常收尾。
+export function makeFullProgress(results, writeLine = (line) => writeSync(2, line + '\n')) {
+  let completed = 0, observed = 0
+  // 非 check() 的确定失败可立即补记，但不占普通判据的 50 项进度计数。
+  return (before, countCheck = true) => {
+    if (results.length <= observed) return // 同一完成通知重复到达
+    const end = results.length
+    for (let i = Math.max(before, observed); i < end; i++) {
+      const r = results[i]
+      if (r.ok || r.skip) continue
+      const id = checkId(r.name)
+      if (/^(?:C\d+[A-Z]*|W-\d+)$/.test(id)) writeLine('[全量失败编号] ' + id)
+    }
+    observed = end
+    if (countCheck && ++completed % 50 === 0) {
+      const failed = results.filter((r) => !r.ok && !r.skip).length
+      writeLine(`[全量进度] 已完成 ${completed} 条，失败 ${failed} 条，耗时 ${process.uptime().toFixed(1)} 秒`)
     }
   }
 }
@@ -304,6 +327,8 @@ export const SLOW_CHECKS = Object.freeze([
   'C217', 'C219', 'C220', 'C221', 'C222', 'C225', 'C229', 'C230', 'C231', 'C232',
   'C233', 'C234', 'C245', 'C246', 'C253', 'C258', 'C261', 'C266', 'C267', 'C268',
   'C269', 'C270',
+  // C297 真渲染下载面板；C1986 在旧缓存上运行真实 sheet CLI。
+  'C297', 'C1986',
   // 3c 新增（1300 §二②/§三）：按实测归位的慢条目 + 产出判据自身（0.5.0 计时实测由 C248–250 换为 C721–723）。
   'C721', 'C722', 'C723', 'C313', 'C314', 'C316',
   // C437 起子进程回放夹具（fixtures/c437-probe.mjs），实测约 0.1 秒（单次 82ms）

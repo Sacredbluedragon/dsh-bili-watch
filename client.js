@@ -531,7 +531,10 @@ function fmtGenClearMsg(d, j, fmt, legacy = false) {
   const emptyShells = Array.isArray(r.empty) ? r.empty : []
   const emptyRemoved = Array.isArray(r.emptyRemoved) ? r.emptyRemoved : []
   const hasDetails = r.removedFiles || emptyRemoved.length || r.changed.length || r.retained.length || r.failed.length || r.overflow?.count
-  if (r.removedFiles > 0) {
+  // The root endpoint supplies its shared TS heading; scoped/older servers retain their own receipt.
+  const rootHeading = d?.manualRoot?.protocol === 'dsh.manual-root-cleanup.facts' && d.manualRoot.version === 1 && d.manualRootSummary
+  if (rootHeading) messages.push(rootHeading)
+  else if (r.removedFiles > 0) {
     const items = r.removedItems === null ? '' : `（涉及 ${r.removedItems} 个条目）`
     messages.push(`已清理 ${r.removedFiles} 个文件 / ${size(r.bytes)}${items}`)
   } else if (j?.ok === true && !hasDetails && emptyShells.length) {
@@ -549,7 +552,7 @@ function fmtGenClearMsg(d, j, fmt, legacy = false) {
   if (r.retained.length) messages.push(`保留 ${r.retained.length} 项（${describe(r.retained)}）`)
   if (r.failed.length) messages.push(`${r.failed.length} 项删不掉（${describe(r.failed)}）`)
   if (r.overflow?.count) messages.push(`回收站空间不足跳过 ${r.overflow.count} 项 / ${size(r.overflow.bytes)}，已原处保留`)
-  if ((d?.needRepreview || r.needRepreview || r.changed.length) && !messages.some((m) => m.includes('请重新预览'))) messages.push('请重新预览')
+  if (!rootHeading && (d?.needRepreview || r.needRepreview || r.changed.length) && !messages.some((m) => m.includes('请重新预览'))) messages.push('请重新预览')
   if (d?.outsideNote) messages.push(safeWhy(d.outsideNote))
   return messages.join('；')
 }
@@ -676,6 +679,28 @@ function readDownloadResp(j) {
   // results 为空（老宿主 / 只回 started 的形状）时退回整体 ok 判，别把成功退化成「启动失败」
   const allStarted = results.length ? good.length === results.length : !!(j?.ok || log)
   return { results, good, bad, log, why, allStarted }
+}
+
+// Follow only receipts returned to this click. An old failure, or another window’s run,
+// is not evidence that this operation finished.
+function followDownload(msg, status) {
+  if (!msg?.downloads) return msg
+  const downloads = msg.downloads.map((item) => {
+    if (!['waiting', 'running'].includes(item.state)) return item
+    const run = status.downloadRuns?.[item.target]
+    if (run?.runId === item.runId && item.runId) return { ...item, state: run.state, note: run.note }
+    return { ...item, state: 'unknown' }
+  })
+  return { ...msg, downloads }
+}
+function downloadNotice(msg) {
+  const lines = msg.downloads.map(({ target, state, note }) =>
+    state === 'ok' ? `${target}：本次下载完成，复检通过。`
+      : state === 'failed' ? `${target}：本次下载失败：${note || '原因未知'}。可重试。`
+      : state === 'running' ? `${target}：正在下载或复检，退出宿主会中断。`
+      : state === 'waiting' ? `${target}：请求已受理，等待本次结果。`
+      : `${target}：未取得本次结果，请查看依赖状态和日志。`)
+  return [...lines, ...msg.refused].join('；')
 }
 
 MODULE_LOADER.load({
@@ -1033,7 +1058,7 @@ MODULE_LOADER.load({
         // 0.4.15 T3：下载失败的 outLog 末几行（后端 /status 的 deps[].fail），原样透出，不另写措辞。
         //   第二阶段：d.ok 为 true 时也显示（系统副本可用但托管安装失败），与当前状态并列。
         d.fail
-          ? h('div', { 'data-bl-fail': '', 'data-bl-fail-id': d.id, 'data-bl-note': '' }, failRecordText(d.fail))
+          ? h('div', { 'data-bl-fail': '', 'data-bl-fail-id': d.id, 'data-bl-note': '' }, (busy ? '上次失败（非本次结果）：' : '最近一次失败：') + failRecordText(d.fail))
           : null,
         d.id === 'credential' ? null : h('span', { 'data-bl-size': '' }, d.na ? '—' : (d.ok ? fmtBytes(d.size) : d.estimate)),
         d.id === 'credential'
@@ -1210,6 +1235,8 @@ MODULE_LOADER.load({
       // 发出、发布、主动操作是三个不同的时点。发出后台请求不能使前一轮永远无法发布；
       // 手刷/写后回读则从发出起就作废更早的整页快照（含错误），不等收到响应。
       const statusOrder = React.useRef({ issued: 0, published: 0, action: 0, pendingAction: 0, probe: -1 })
+      const downloadClick = React.useRef(0)
+      const downloadBarrier = () => { const order = statusOrder.current; order.action = ++order.issued }
       const load = React.useCallback(async (fresh = false, background = false) => {
         const order = statusOrder.current
         const seq = ++order.issued
@@ -1222,10 +1249,13 @@ MODULE_LOADER.load({
           const tagged = Number.isFinite(probe)
           if (tagged && probe < order.probe) return
           if (seq < order.published && !(fresh && tagged && probe > order.probe)) return
+          // A slow manual FFmpeg probe may be fresher for FFmpeg, but cannot resurrect an older download.
+          if (seq < order.published && JSON.stringify(j.data?.downloadRuns) !== JSON.stringify(statusRef.current?.downloadRuns)) return
           order.published = Math.max(order.published, seq)
           if (tagged) order.probe = probe
           if (j.ok) {
             setSt(j.data)
+            setMsg((previous) => followDownload(previous, j.data))
             statusRef.current = j.data
             if (j.data.cache?.initFailed === true) {
               setCacheDlg((kind) => kind === 'legacyClear' ? kind : null)
@@ -1402,25 +1432,24 @@ MODULE_LOADER.load({
           setMsg('已有下载/清理在跑，等它结束再点。')
           return
         }
+        const click = ++downloadClick.current
+        downloadBarrier()
         setBusy(target)
         setMsg('')
         try {
-          const j = await jpost('/download', { target })
-          const r = readDownloadResp(j)
-          if (r.good.length && !r.bad.length) {
-            setMsg(`已开始下载（日志 ${r.log || 'deps/download.log'}）。退出宿主会中断下载；完成后点击刷新查看状态。`)
-          } else if (r.good.length && r.bad.length) {
-            setMsg(`部分已开始（${r.good.length} 项）；失败 ${r.bad.length} 项：${r.why || '原因未知'}`)
-          } else if (!r.results.length && (j?.ok || r.log)) {
-            // 老形状 / 空 results 但整体成功：别退化成「启动失败」
-            setMsg(`已开始下载（日志 ${r.log || 'deps/download.log'}）。退出宿主会中断下载；完成后点击刷新查看状态。`)
-          } else {
-            setMsg(r.why || '启动失败')
-          }
+          const r = readDownloadResp(await jpost('/download', { target }))
+          if (click !== downloadClick.current) return
+          const downloads = r.good.map((x) => ({ target: x.target || target, runId: x.runId, state: 'waiting' }))
+          if (!r.results.length && r.allStarted) downloads.push({ target, state: 'unknown' })
+          setMsg({ downloads, refused: r.bad.length || !downloads.length ? [r.why || '启动失败'] : [] })
         } catch (e) {
-          setMsg(String(e?.message || e))
+          if (click === downloadClick.current) setMsg({ downloads: [], refused: [String(e?.message || e)] })
         } finally {
-          setBusy('')
+          if (click === downloadClick.current) {
+            downloadBarrier()
+            setBusy('')
+            await load()
+          }
         }
       }
 
@@ -1501,7 +1530,7 @@ MODULE_LOADER.load({
         const kids = [
           h('span', { 'data-bl-sec-title': '' }, `确认${clearAllLabel(mode)}（两步确认）`),
           h('div', { 'data-bl-row': '' },
-            h('span', { 'data-bl-name': '' }, `将删除 ${allPreview?.files ?? 0} 个文件 / ${fmtBytes(allPreview?.bytes ?? 0)}`)),
+            h('span', { 'data-bl-name': '' }, allPreview?.manualRoot?.version === 1 && allPreview.manualRoot.protocol === 'dsh.manual-root-cleanup.facts' && allPreview.manualRootSummary || `将删除 ${allPreview?.files ?? 0} 个文件 / ${fmtBytes(allPreview?.bytes ?? 0)}`)),
           previewFailed
             ? h('div', { 'data-bl-note': '', 'data-bl-clearall-failed': '', style: { color: '#c0392b' } }, failedWhy)
             : null,
@@ -2058,23 +2087,26 @@ MODULE_LOADER.load({
           //   N 个目标全部失败，照样弹「已启动 N 个下载」。request() 已经把超时/非 2xx 变成人话，
           //   这里再一吞就全白改。按 saveCache 同款口径收失败清单：全失败说「一个都没启动」，
           //   部分失败报成功数 + 失败清单（带目标名与原因）。
-          const bad = []
+          const click = ++downloadClick.current
+          downloadBarrier()
+          const bad = [], downloads = []
           for (const t of pickedNow) {
+            if (click !== downloadClick.current) return
             try {
               const j = await jpost('/download', { target: t })
               // #9（2026-10-30，P1）：原来这里只看 j.ok / j.why——后端 ok:true 但这一项没启动时
               //   （宿主 Job Object 被杀、脚本不存在、目标名不认识），批量会把失败算成成功。
               const r = readDownloadResp(j)
-              if (!r.allStarted) bad.push(`${t}（${r.why || '后端未受理'}）`)
+              if (!r.allStarted) bad.push(`${t} 未启动：${r.why || '后端未受理'}`)
+              else downloads.push({ target: t, runId: r.good[0]?.runId, state: r.good[0]?.runId ? 'waiting' : 'unknown' })
             } catch (e) {
               bad.push(`${t}（${String(e?.message || e)}）`)
             }
           }
-          const okN = pickedNow.length - bad.length
-          const badTail = `${bad.slice(0, 5).join('、')}${bad.length > 5 ? ` 等 ${bad.length} 项` : ''}`
-          if (!okN) setMsg(`下载没有启动：${pickedNow.length} 个目标全部失败 —— ${badTail}。`)
-          else if (bad.length) setMsg(`已启动 ${okN} 个下载，${bad.length} 个失败 —— ${badTail}。稍后点击刷新查看状态。`)
-          else setMsg(`已启动 ${okN} 个下载（退出宿主会中断）。`)
+          if (click !== downloadClick.current) return
+          setMsg({ downloads, refused: bad })
+          downloadBarrier()
+          await load()
           return
         }
         if (!picked.length) {
@@ -2278,6 +2310,7 @@ MODULE_LOADER.load({
             h('span', { 'data-bl-sec-title': '' }, '运行依赖'),
             h('button', { 'data-bl-btn': '', onClick: () => openDlg('download') }, '批量下载'),
             h('button', { 'data-bl-btn': '', onClick: () => openDlg('clean') }, '批量清理')),
+          msg?.downloads ? h('div', { 'data-bl-note': '', 'data-bl-download-notice': '' }, downloadNotice(msg)) : null,
           lockNote(st) ? h('div', { 'data-bl-note': '' }, lockNote(st)) : null,
           allFailBanner(st) ? h('div', { 'data-bl-fail': '', 'data-bl-fail-id': 'all', 'data-bl-note': '' }, allFailBanner(st)) : null,
           ...deps.map((d) => h(DepRow, { key: d.id, d, busy: rowBusy(d.id, busy, st && st.downloading), locked: dlLocked, onDownload: download, onDelete: delOne, progress: st.download && st.download.dep === d.id ? st.download : null, loginCheck: d.id === 'credential' ? loginCheck : null, checking: !!checking, onCheckLogin: checkLogin })),
@@ -2671,7 +2704,7 @@ MODULE_LOADER.load({
           h('div', { 'data-bl-row': '' },
             h('span', { 'data-bl-name': '' }, lastRun.command || '—'),
             h('span', { 'data-bl-detail': '' }, lastRunDetail(lastRun)))),
-        msg ? h('div', { 'data-bl-note': '' }, msg) : null,
+        typeof msg === 'string' && msg ? h('div', { 'data-bl-note': '' }, msg) : null,
       )
     }
 

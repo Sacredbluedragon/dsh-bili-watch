@@ -10,7 +10,7 @@ const here=dirname(fileURLToPath(import.meta.url)), repo=resolve(here,'../..')
 const suite=process.argv[2]
 const windowsSuite = suite === 'gpu' || suite === 'proxy'
 if (windowsSuite) assert.equal(process.platform,'win32','Windows fixture (other platforms are simulated)')
-assert.ok(['gpu','proxy','cuda','ffmpeg','darwin'].includes(suite),'unknown installer fixture mode')
+assert.ok(['gpu','proxy','cuda','ffmpeg','darwin','feedback'].includes(suite),'unknown installer fixture mode')
 const sources=['scripts/fetch-deps.mjs',...fs.readdirSync(join(repo,'lib')).filter(n=>n.endsWith('.mjs')).map(n=>'lib/'+n)]
 const wheels=['nvidia-cublas-cu12','nvidia-cudnn-cu12','nvidia-cuda-nvrtc-cu12']
 const parentProxy='http://k5-parent.invalid:8', explicit='http://k5-user:k5-pass@k5-explicit.invalid:8'
@@ -48,6 +48,8 @@ function run(name,c,test){
     const deps=join(root,'dep'),py=join(root,'bin','python'), home=join(root,'home'), temp=join(root,'temp')
     for(const p of [...(c.emptyDeps ? [] : [deps]),home,temp,join(root,'cwd')]) fs.mkdirSync(p,{recursive:true})
     write(py)
+    const fakeUv = c.feedback === 'uv' || c.feedback === 'dll'
+    if(fakeUv) write(join(root,'bin','uv'))
     if(c.existing){write(join(deps,'_bili-asr.py'));write(join(deps,'.venv-asr',c.platform === 'darwin' || c.platform === 'linux' ? 'bin/python':'Scripts/python.exe'))}
     if(c.existingAll){write(join(root,'tools','ocr.py'),'# fixture');for(const f of ['ffmpeg','ffprobe','.venv-ocr/bin/python']) write(join(deps,f))}
     if(c.ffExisting){for(const f of ['ffmpeg','ffprobe']) write(join(deps,f))}
@@ -58,7 +60,7 @@ function run(name,c,test){
       AlL_PrOxY:parentProxy,BiLi_WaTcH_PrOxY:parentProxy,PiP_pRoXy:parentProxy}:{})}
     const parentBefore={...env}
     const before=c.dry?snapshot(root):null
-    const args=[c.target||'asr','--python',py,'--mirror',c.mirror||'global',...(c.flags||[]),...(c.dry?['--dry-run']:[])]
+    const args=[c.target||'asr',...(fakeUv ? [] : ['--python',py]),'--mirror',c.mirror||'global',...(c.flags||[]),...(c.dry?['--dry-run']:[])]
     const p=spawnSync(process.execPath,['--import',pathToFileURL(join(here,'k5-installer-guard.mjs')).href,join(root,sources[0]),...args],
       {cwd:join(root,'cwd'),env,encoding:'utf8',timeout:5000,windowsHide:true})
     const line=p.stderr?.split(/\r?\n/).find(s=>s.startsWith('K5='))
@@ -69,8 +71,10 @@ function run(name,c,test){
     assert.deepEqual(env,parentBefore,name+': parent launch environment mutated')
     assert.equal(process.env.HTTPS_PROXY,parentProxy,name+': parent sentinel changed')
     assert.ok(!out.includes('k5-pass'),name+': credential leaked in installer output')
+    assert.ok(!c.feedback || ![p.stdout,p.stderr].some(s=>s?.includes('FIXTURE-FEEDBACK-HEADER')), name+': fake header leaked in installer output')
     assert.equal(p.status,c.rc||0,name+': exit code; '+out.replaceAll(explicit,'<fixture>').replaceAll(parentProxy,'<fixture>').replaceAll(root,'<root>').slice(-1600))
-    const receipt=c.target==='ffmpeg'&&!c.dry ? JSON.parse(fs.readFileSync(join(deps,'.install-result.json'),'utf8')).steps.ffmpeg : null
+    const receipt=(c.target==='ffmpeg'||c.feedback)&&!c.dry
+      ? JSON.parse(fs.readFileSync(join(deps,'.install-result.json'),'utf8')).steps[c.target] : null
     test({out,deps,stderr:p.stderr.split('\nK5=')[0],receipt,a,of:k=>a.events.filter(e=>e.kind===k)})
     console.log('PASS '+name);count++
   } finally {
@@ -79,6 +83,50 @@ function run(name,c,test){
     fs.rmSync(root,{recursive:true,force:true})
   }
 }
+// Installer CLI and its per-item receipt are consumed by the user-facing panel.
+if (suite === 'feedback') {
+  const platform = process.platform === 'darwin' ? 'linux' : process.platform
+  const common = { platform, existing:true, flags:['--no-proxy'], rc:1 }
+  const feedbackCase = (name, c, test) => {
+    try { run(name, c, test) } catch (e) {
+      process.exitCode = 1
+      console.error('FAIL ' + name + ': ' + e.message)
+    }
+  }
+  feedbackCase('model-failure-keeps-independent-http-500',{...common,target:'model',feedback:'model'},({stderr,deps,receipt,of})=>{
+    assert.equal(of('model').length,1)
+    assert.equal(of('model')[0].modelEnv,true)
+    assert.equal(receipt?.status,'failed')
+    const leaf = fs.readFileSync(join(deps,'download.out.log'),'utf8')
+    const summary = fs.readFileSync(join(deps,'download.log'),'utf8')
+    assert.match(leaf,/Authorization: \[redacted\]/)
+    assert.match(leaf,/^HfHubHTTPError: HTTP 500/m)
+    assert.ok(![leaf,summary,JSON.stringify(receipt)].some(s=>s.includes('FIXTURE-FEEDBACK-HEADER')),'fake header leaked to a persisted surface')
+    assert.match(receipt.note,/HfHubHTTPError: HTTP 500/,'short failure receipt must keep independent diagnosis, not only the log')
+    assert.match(stderr,/HfHubHTTPError: HTTP 500/,'terminal failure must retain independent diagnosis')
+  })
+  feedbackCase('cuda-uv-failure-does-not-probe',{...common,target:'cuda',feedback:'uv'},({stderr,receipt,of})=>{
+    assert.equal(of('uv-pip').length,1)
+    assert.equal(of('load').length,0)
+    assert.equal(receipt?.status,'failed')
+    for(const result of [receipt.note,stderr]) {
+      assert.match(result,/GPU 运行库安装命令失败.*退出码 7.*fixture uv write failure/)
+      assert.doesNotMatch(result,/加载探测未通过/)
+    }
+  })
+  feedbackCase('cuda-successful-command-but-dll-failure',{...common,target:'cuda',feedback:'dll'},({stderr,receipt,a,of})=>{
+    assert.equal(of('uv-pip').length,1)
+    assert.equal(of('load').length,1)
+    assert.ok(a.events.indexOf(of('load')[0])>a.events.indexOf(of('uv-pip')[0]))
+    assert.equal(receipt?.status,'failed')
+    assert.equal(receipt.probe?.ok,false)
+    for(const result of [receipt.note,stderr]) {
+      assert.match(result,/安装命令已完成.*加载探测未通过.*fixture DLL load failure/)
+      assert.doesNotMatch(result,/安装命令失败/)
+    }
+  })
+}
+
 // Short cross-platform entry points; gpu/proxy retain their original Windows suite scope.
 if (suite === 'cuda') {
   const platform = process.platform === 'darwin' ? 'linux' : process.platform

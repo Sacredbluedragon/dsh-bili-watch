@@ -493,9 +493,18 @@ function slashFlagNames(idxSrc) {
   return [...m[1].matchAll(/'([a-z0-9-]+)'/g)].map((x) => x[1])
 }
 
-check('参数契约-13【静态审计】工具 schema 字段 = 显式宿主控制 + 真实 FLAGS 映射；每个字段在 execute 真实源码中有 args 消费/转发', () => {
+let hostMatrixResult
+function hostArgvMatrix() {
+  if (hostMatrixResult) return hostMatrixResult
+  const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'host-argv-matrix.mjs')], {
+    encoding: 'utf8', timeout: 30000, windowsHide: true,
+  })
+  must(r.status === 0, '两入口 argv 实测失败：' + String(r.stderr || r.error).slice(0, 1800))
+  return (hostMatrixResult = JSON.parse(r.stdout.trim().split('\n').at(-1)))
+}
+
+check('参数契约-13【对账＋行为】工具 schema 字段 = 显式宿主控制 + 真实 FLAGS 映射；核验两入口的实际 argv 与宿主参数', () => {
   const idxSrc = read('index.js')
-  const exBody = executeSource(idxSrc)
   const fields = schemaFieldNames(idxSrc)
   must(fields.length >= 20, `schema 只抽到 ${fields.length} 个字段，抽取器可能失效`)
   const host = Object.keys(TOOL_HOST_FIELDS)
@@ -510,26 +519,22 @@ check('参数契约-13【静态审计】工具 schema 字段 = 显式宿主控�
   must(extra.length === 0, `分类表有 schema 不存在的字段：${extra.join(', ')}`)
   const badTargets = Object.entries(TOOL_FIELD_FLAGS).filter(([, flag]) => !(flag in FLAGS))
   must(badTargets.length === 0, `字段映射到不存在的 FLAGS：${badTargets.map(([f, x]) => `${f}→${x}`).join(', ')}`)
-  const noConsume = []
-  const noForward = []
-  for (const field of actual) {
-    if (!new RegExp(`\\bargs\\.${field}\\b`).test(exBody)) noConsume.push(field)
-    const flag = TOOL_FIELD_FLAGS[field]
-    if (flag && !exBody.includes(`--${flag}`)) noForward.push(`${field}→--${flag}`)
-  }
-  must(noConsume.length === 0, `这些 schema 字段在 execute 源码中没有 args.<field> 消费：${noConsume.join(', ')}`)
-  must(noForward.length === 0, `这些映射 flag 在 execute 源码中没有转发：${noForward.join(', ')}`)
+  const behaviour = hostArgvMatrix()
+  const disk = spawnSync(process.execPath, [join(HERE, 'fixtures', 'host-export-probe.mjs')], {
+    encoding: 'utf8', timeout: 60000, windowsHide: true,
+  })
+  must(disk.status === 0, '两入口实际导出失败：' + String(disk.stderr || disk.error).slice(0, 1800))
+  const exports = JSON.parse(disk.stdout)
+  must(exports.length === 6 && exports.filter(r => r.ok && r.bytes > 0).length === 4,
+    '两入口各需特殊/普通文件真实落盘、越界零启动')
+  const tested = Object.keys(behaviour.fields).sort()
+  must(JSON.stringify(tested) === JSON.stringify([...mapped].sort()), '独立 argv 用例必须覆盖全部已映射字段')
   const orderBlock = schemaFieldBlock(idxSrc, 'order')
   must(/import \{[^\n]*\bFLAGS\b[^\n]*\} from '\.\/lib\/params\.mjs'/.test(idxSrc),
     'index.js 没有从 lib/params.mjs 引入 FLAGS')
   must(/enum:\s*FLAGS\.order\.values\b/.test(orderBlock),
     '工具 schema 的 order enum 没有直接来自 FLAGS.order.values')
-  // head/full 是宿主回复层参数：斜杠/工具只在 CLI 自己接受时才转发，CLI 不接受的命令（含 comments）不转发。
-  must(/const cliAccept = acceptedFlagsFor\(command, \{ entry: 'cli' \}\)[\s\S]*?if \(!cliAccept\.has\(name\)\) continue/.test(idxSrc),
-    'parseCommandLine 没按 CLI 接受度过滤 head/full 转发')
-  must(/const cliAccept = acceptedFlagsFor\(args\.command, \{ entry: 'cli' \}\)[\s\S]*?if \(args\.head !== undefined && cliAccept\.has\('head'\)\)[\s\S]*?if \(args\.full === true && cliAccept\.has\('full'\)\)/.test(exBody),
-    'execute 没按 CLI 接受度过滤 head/full 转发')
-  return `${actual.length} 个 schema 字段 = ${host.length} 宿主控制 + ${mapped.length} FLAGS 映射；execute 全部引用/转发；head/full 按 CLI 接受度隔离`
+  return `${actual.length} 个 schema 字段 = ${host.length} 宿主控制 + ${mapped.length} FLAGS 映射；两入口逐字段实测；head/full 按 CLI 接受度隔离`
 })
 
 check('参数契约-14【静态审计】SLASH_FLAGS 每项都对应真实 FLAGS 且 kind 一致（来源 index 字面量 × params.FLAGS）', () => {
@@ -841,10 +846,7 @@ check('参数契约-20【静态】G06 入口契约：CLI/斜杠/工具分层与�
     '斜杠层缺 slashArgsError 严格校验接线')
   must(!/Math\.floor\(args\.(?:p|step|days|limit|head|num|asrMax)\)/.test(ex),
     'execute 仍在静默 floor 数字参数（校验通过后的整数应原样转发）')
-  must(/if \(args\.days !== undefined\) extra\.push\('--days', String\(args\.days\)\)/.test(ex),
-    'execute 对显式 days=0 会被 truthy/正数判断吞掉')
-  must(/if \(args\.step !== undefined\) extra\.push\('--step', String\(args\.step\)\)/.test(ex),
-    'execute 对显式 step=0 会被正数判断吞掉')
+  hostArgvMatrix() // 工具 days/step 显式零、false、宿主参数及两入口拒绝/转发都真走注册入口。
   return '入口契约文档、三条 GAPS removeWhen、cred 迁出/view 兼容、blank 规则、三入口接线均同源在位'
 })
 

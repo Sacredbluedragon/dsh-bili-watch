@@ -10,10 +10,12 @@ import dgram from 'node:dgram'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { syncBuiltinESMExports } from 'node:module'
 import { basename, relative, isAbsolute, resolve, sep, join } from 'node:path'
 
 const c = JSON.parse(process.env.K5_CASE)
+const fakeUv = c.feedback === 'uv' || c.feedback === 'dll'
 const root = process.env.K5_ROOT
 if (!root || !isAbsolute(root) || !basename(root).startsWith('k5-installer-') ||
     resolve(process.argv[1]) !== join(root, 'scripts', 'fetch-deps.mjs')) throw Error('isolated copy required')
@@ -40,6 +42,9 @@ for (const name of ['writeFileSync','appendFileSync','renameSync','copyFileSync'
   fs[name] = (p,...rest) => {
     if (!inside(p) || (['renameSync','copyFileSync'].includes(name) && !inside(rest[0])) ||
         (dry && !(name === 'openSync' && rest[0] === 'r'))) return deny('write:' + name)
+    // 下载反馈样本只允许释放本轮自建的安装锁，拒绝所有产品清理分支。
+    if (c.feedback && ['rmSync','unlinkSync'].includes(name) &&
+        (resolve(p) !== join(root, '.fetch-deps.lock') || rest[0]?.recursive)) return deny('feedback-delete:' + name)
     return orig(p,...rest)
   }
 }
@@ -64,7 +69,11 @@ const stub=(status=0,stdout='')=>({status,stdout,stderr:'',signal:null})
 cp.spawnSync = (cmd,args,opts={}) => {
   if (['where','which'].includes(cmd)) {
     record('which:'+args[0],opts,args)
+    if (fakeUv && args[0] === 'uv') return stub(0,join(root,'bin','uv'))
     return args[0] === 'nvidia-smi' ? stub(0,join(root,'bin','nvidia-smi')) : stub(1)
+  }
+  if (fakeUv && cmd === join(root,'bin','uv') && args[0] === 'python' && args[1] === 'find') {
+    record('uv-python-find',opts,args);return stub(0,join(root,'bin','python'))
   }
   if (cmd === 'reg' && args[0] === 'query') { record('reg',opts,args); return stub(1) }
   if (basename(cmd) === 'nvidia-smi' && args[0].startsWith('--query-gpu=')) {
@@ -82,11 +91,15 @@ cp.spawnSync = (cmd,args,opts={}) => {
     record('archive-list',opts,args);const rows=['pkg/ffmpeg',...(c.missing?[]:['pkg/ffprobe'])]
     while(rows.length<6000)rows.push('item-'+rows.length);return stub(0,rows.join('\n'))
   }
-  if (inside(cmd) && args.includes('--probe-gpu')) {record('load',opts,args);return stub()}
+  if (inside(cmd) && args.includes('--probe-gpu')) {
+    record('load',opts,args)
+    return c.feedback === 'dll' ? { ...stub(9), stderr: 'fixture DLL load failure' } : stub()
+  }
   return deny('sync:'+basename(cmd))
 }
 cp.spawn = (cmd,args,opts={}) => {
-  const kind = args[0] === '-m' && args[1] === 'pip' && args[2] === 'install' && inside(cmd) ? 'pip' :
+  const kind = fakeUv && cmd === join(root,'bin','uv') && args[0] === 'pip' && args[1] === 'install' ? 'uv-pip' :
+    args[0] === '-m' && args[1] === 'pip' && args[2] === 'install' && inside(cmd) ? 'pip' :
     args[0] === '-c' && args[1]?.includes('snapshot_download') && inside(cmd) ? 'model' :
     /^curl(?:\.exe)?$/i.test(basename(cmd)) && args.includes('-o') ? 'curl' : ''
   if(c.archive && kind==='curl'){
@@ -97,7 +110,14 @@ cp.spawn = (cmd,args,opts={}) => {
   if (!kind && !unpack) return deny('async:'+basename(cmd))
   record(unpack?'unpack':kind,opts,args)
   const child=new EventEmitter()
-  queueMicrotask(()=>child.emit('close', kind === 'pip' || c.archive ? 0 : 1))
+  const err = kind === 'model' && c.feedback === 'model'
+    ? 'fixture metadata request\nAuthorization: Bearer FIXTURE-FEEDBACK-HEADER\nHfHubHTTPError: HTTP 500 (fixture metadata)\n'
+    : kind === 'uv-pip' && c.feedback === 'uv' ? 'fixture uv write failure\n' : ''
+  if (err) {
+    child.stderr = new PassThrough()
+    child.stderr.once('end', () => child.emit('close', kind === 'uv-pip' ? 7 : 1))
+    queueMicrotask(() => child.stderr.end(err))
+  } else queueMicrotask(()=>child.emit('close', kind === 'pip' || kind === 'uv-pip' || c.archive ? 0 : 1))
   return child
 }
 for (const k of ['exec','execSync','execFile','execFileSync','fork']) cp[k]=()=>deny(k)

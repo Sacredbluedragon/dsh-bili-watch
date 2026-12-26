@@ -1,9 +1,10 @@
+import { manualExecution } from '../../lib/manual-root.mjs'
 import { fullClearBody } from './cache-panel-action-body.mjs'
 // C360 取证夹具：清理口径与收口文案的真跑证据。
 //   A1 专用根（bili_watch_71675f71）同一自放样本：常规预演保留点名 / 全清预演纳入，
 //      两次干跑后样本仍在盘上。A2 兼容路径（随机根）includeUnknown 两向独立测试保留。
 //   B 抠 client.js 的 doClearAll 原样函数体 + 桩，真收 setMsg 的四类文案。
-//   C 抠 index.js 的 /cache/clear 回包判定原样片段 + 桩，真求 ok / why。
+//   C 用真实手动根解释器 + 四组源形回执，真求 ok / why。
 //   D 读 README「缓存路径」章的清理口径与警示（对外文案，只能静态）。
 // stdout 只吐一行 JSON；结论由 verify.mjs 的判据自己算。删除只落 mkdtemp 假根。
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
@@ -16,7 +17,6 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const own = await import(pathToFileURL(join(ROOT, 'lib', 'cache-own.mjs')).href)
 const clientSrc = readFileSync(join(ROOT, 'client.js'), 'utf8')
-const indexSrc = readFileSync(join(ROOT, 'index.js'), 'utf8')
 const readmeSrc = readFileSync(join(ROOT, 'README.md'), 'utf8')
 
 const USER_FILES = ['IMG_2043.jpg', '读书笔记.md', '我的素材']
@@ -78,25 +78,12 @@ const runPanel = (body, reply) => {
   return fn(ctx).then(() => ({ msgs })).catch((e) => ({ msgs, error: String(e?.message || e) }))
 }
 
-// ---------- C：抠回包判定原样片段，喂四类 cleared 桩 ----------
-const replyFragment = () => {
-  // 1939 A 件：前导多了 skippedList/changedCount/clearState 计算，起锚前移到 skippedList。
-  const a = indexSrc.indexOf('const skippedList = Array.isArray(cleared.skipped)')
-  const anchor = a >= 0 ? a : indexSrc.indexOf('const failedCount = cleared.failed.length')
-  if (anchor < 0) return ''
-  const b = indexSrc.indexOf("const why = partial ? reasons.join('；') : undefined", anchor)
-  return b > anchor ? indexSrc.slice(anchor, b + "const why = partial ? reasons.join('；') : undefined".length) : ''
-}
-const runReply = (fragment, cleared, opts = {}) => {
-  if (!fragment) return { error: '回包判定片段抠不出来' }
-  try {
-    // 前导用到 all/confirmed/confirmedTokens/removedFiles，给恒等桩（非面板确认路径，clearState 落 ok）。
-    const fn = new Function('cleared', 'all', 'confirmed', 'confirmedTokens', 'removedFiles',
-      `${fragment}\nreturn { ok: !partial, why, clearState }`)
-    return fn(cleared, opts.all ?? false, opts.confirmed ?? false, opts.confirmedTokens ?? null, opts.removedFiles ?? 0)
-  } catch (e) {
-    return { error: String(e?.message || e) }
-  }
+// C: the root HTTP route now takes its decision from the TS interpreter, not a substring of index.js.
+const runReply = ({failed, overflow}) => {
+  const raw = {dryRun:false,files:0,bytes:0,removedItems:0,plan:[],skipped:[],failed,
+    emptyRemoved:[],direct:[],recycled:[],overflow:{count:overflow.count,bytes:overflow.count}}
+  const report = manualExecution(raw, false, true)
+  return {ok: !report.partial, why: report.why, phase: report.manualRoot.facts?.phase}
 }
 
 try {
@@ -159,13 +146,11 @@ try {
   })
 
   // C
-  const frag = replyFragment()
-  out.fragmentLength = frag.length
   out.reply = {
-    overflowOnly: runReply(frag, { failed: [], overflow: { count: 3 } }),
-    failedOnly: runReply(frag, { failed: [{ name: 'x' }], overflow: { count: 0 } }),
-    clean: runReply(frag, { failed: [], overflow: { count: 0 } }),
-    both: runReply(frag, { failed: [{ name: 'x' }, { name: 'y' }], overflow: { count: 3 } }),
+    overflowOnly: runReply({ failed: [], overflow: { count: 3 } }),
+    failedOnly: runReply({ failed: [{ name: 'x' }], overflow: { count: 0 } }),
+    clean: runReply({ failed: [], overflow: { count: 0 } }),
+    both: runReply({ failed: [{ name: 'x' }, { name: 'y' }], overflow: { count: 3 } }),
   }
 
   // D：只截「缓存路径」本章，到下一个二级标题为止。固定字数会跨到「卸载后残留」，

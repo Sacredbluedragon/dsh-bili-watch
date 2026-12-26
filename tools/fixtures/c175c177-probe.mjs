@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { downloadVmScope } from './run-download-probe.mjs'
 import { depsLockFile } from '../../lib/plugin-paths.mjs'
 import { inspectDepsLockFile } from '../../lib/deps-lock.mjs'
 import { appendBoundedLog } from '../../lib/log-tail.mjs'
@@ -76,6 +77,7 @@ const hasOwner = (value, pid, target, lock) => {
 
 try {
   for (const dir of ['home', 'dsh', 'config', 'cache', 'tmp', 'bin', 'proj']) mkdirSync(join(box, dir))
+  if (process.env.BW_LOCK_PROBE_SECTION !== "C177") {
   // 真子进程 A 持锁，看到它写出的 pid 再启动 B；A 自己也必须成功退出并释放锁。
   {
     const { env, lock } = setup('race')
@@ -128,10 +130,12 @@ try {
       { status: a.status, released: !existsSync(lock), output: a.stdout }, capability)
   }
 
+  }
+  if (process.env.BW_LOCK_PROBE_SECTION !== 'C175') {
   const panel = join(box, 'panel'), lock = join(panel, '.fetch-deps.lock')
   const downloadLog = join(panel, 'download.log'), outLog = join(panel, 'download.out.log')
   const part = join(panel, 'x.part'), active = owner(process.pid, 'ffmpeg')
-  const bindings = { DEPS: panel, SCRIPTS: dirname(script), DEPS_LOCK_FILE: lock, DOWNLOAD_LOG: downloadLog,
+  const bindings = { ...downloadVmScope(idx), DEPS: panel, SCRIPTS: dirname(script), DEPS_LOCK_FILE: lock, DOWNLOAD_LOG: downloadLog,
     DOWNLOAD_TARGET_DEPS: {}, appendBoundedLog, sanitizeLogLine, DOWNLOADING: new Map() }
   mkdirSync(panel)
   writeFileSync(join(panel, '.download-part.json'), JSON.stringify({ dep: 'ffmpeg', label: 'FFmpeg', part, at: Date.now() }))
@@ -139,6 +143,7 @@ try {
 
   {
     bindings.DOWNLOADING.set('ffmpeg', { at: active.startedAt, pid: panelPid })
+    bindings.downloadRuns.set('ffmpeg', { runId: 'holder-1', state: 'running' })
     const r = runPanel("runDownload('ytdlp')", bindings)
     note('C177_inProcessConflictHasOwner', !r.started && hasOwner(r.why, panelPid, active.target), { result: r })
     // 求值 /status 生产回包的三项字段，不把「测试自己映射了 keys」当成路由证据。
@@ -151,7 +156,7 @@ try {
       ({ ${idx.slice(start, end)}
       })
     `, { ...bindings, lockNow: { ...active, path: lock } })
-    const shape = JSON.stringify(result.downloading) === '["ffmpeg"]' &&
+    const shape = result.downloadRuns?.ffmpeg?.runId === "holder-1" && result.downloadRuns.ffmpeg.state === "running" && JSON.stringify(result.downloading) === '["ffmpeg"]' &&
       Object.keys(result.lock || {}).sort().join(',') === 'pid,startedAt,target' &&
       result.lock.pid === active.pid && result.lock.startedAt === active.startedAt && result.lock.target === active.target &&
       result.download?.basis === 'live' && result.download?.bytes === 3
@@ -176,9 +181,12 @@ try {
     const newLine = '已经有一个安装进程在跑（pid=4242，目标 ffmpeg，开始于 now）\n'
     writeFileSync(outLog, staleLine)
     const child = Object.assign(new EventEmitter(), { pid: 4241, unref() {}, stderr: new EventEmitter() })
-    const persisted = []
+    const persisted = [], rawVerdicts = []
     let spawned = 0
-    const r = runPanel("runDownload('ytdlp')", { ...bindings, isWin: () => process.platform === 'win32',
+    // 旁路观察原判词；原函数、参数、返回和实际 publish 仍逐字执行。
+    const r = runPanel(`const decide = downloadVerdict
+      downloadVerdict = (...args) => { const v = decide(...args); observe(v); return v }
+      runDownload('ytdlp')`, { ...bindings, observe: v => rawVerdicts.push(v), isWin: () => process.platform === 'win32',
       runSpawn: () => { spawned++; return child }, openSync, closeSync, writeSync, createStreamLineSanitizer,
       readInstallResults: () => ({}), installStepsForRun: () => ({}),
       persistInstallFails: (target, out, verdict) => persisted.push({ target, out, verdict }),
@@ -191,14 +199,19 @@ try {
     const log = readFileSync(downloadLog, 'utf8')
     const receipt = persisted[0], verdict = receipt?.verdict
     const endLine = log.split(/\r?\n/).find((line) => line.includes(' 结束，')) || ''
-    const goodNote = verdict?.ok === false && hasOwner(String(verdict?.note), 4242, 'ffmpeg', lock)
+    const raw=rawVerdicts[0], run=bindings.downloadRuns.get('ytdlp'), safe='$ABS/.fetch-deps.lock'
+    const goodNote = rawVerdicts.length===1 && raw?.ok===false && hasOwner(raw.note,4242,'ffmpeg',lock) &&
+      verdict?.ok === false && hasOwner(verdict.note,4242,'ffmpeg',safe) && !verdict.note.includes(lock) &&
+      run?.note === verdict.note && endLine.includes(safe) && !endLine.includes(lock)
     // verdict 里保留路径；人看的宿主日志随后按 diag 规则遮绝对路径。
     note('C177_verdictCarriesLockBusy', goodNote && hasOwner(endLine, 4242, 'ffmpeg') &&
       !/退出码 3|pid=1111/.test(`${verdict.note}\n${endLine}`),
-      { started: r.started, spawned, note: verdict?.note?.replace(lock, '<fixture-lock>'), endLine })
+      { started: r.started, spawned, rawHasExactPath:raw?.note?.includes(lock), stored:verdict?.note, publicRun:run, endLine })
     note('C177_outLogIncrementWired', r.started && spawned === 1 && persisted.length === 1 && receipt.out === newLine &&
+      bindings.downloadRuns.get('ytdlp')?.runId === r.runId && bindings.downloadRuns.get('ytdlp').state === 'failed' &&
       receipt.target === 'ytdlp' && readFileSync(outLog, 'utf8') === staleLine + newLine && bindings.DOWNLOADING.size === 0,
       { spawn: spawned, out: receipt?.out, released: bindings.DOWNLOADING.size === 0 })
+  }
   }
 } catch (e) {
   notes.fatal = String(e?.stack || e)

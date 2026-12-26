@@ -132,6 +132,10 @@ const server = createServer((req, res) => {
         },
       })
     case 'api.bilibili.com/x/web-interface/view':
+      // 独立 BV 用于未知时长保护；不改变其它夹具视频的分 P 或总长。
+      if (u.searchParams.get('bvid') === 'BV1mock00000') {
+        return send({ code: 0, data: { ...VIEW.data, bvid: 'BV1mock00000', duration: 0, pages: [{ ...VIEW.data.pages[0], duration: 0 }] } })
+      }
       return send(VIEW)
     case 'api.bilibili.com/x/v2/reply/main':
       return send(REPLIES)

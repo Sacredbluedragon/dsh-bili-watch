@@ -364,6 +364,16 @@ function cleanResultText(v, max = 400) {
   s = s.split(DEPS).join('<deps>').split(ROOT).join('<plugin>')
   return s.slice(0, max)
 }
+// The full, already-sanitized output remains in download.out.log. Do not concatenate
+// an authorization header with unrelated diagnostic lines: a later sanitizer can
+// treat the remainder of that combined line as the header value.
+function commandFailureDetail(r) {
+  const candidates = String(r.outLog || '').split(/\r?\n/).slice(-12).map((line) => cleanResultText(line, 200).trim())
+  // runLogged.err is a launch/timeout reason, not the raw stderr. Keep its original
+  // whole-string sanitization and prefer it over the leaf output when informative.
+  candidates.push(cleanResultText(r.err || '', 200).trim())
+  return candidates.reverse().find((line) => line && !line.includes('[redacted]')) || ''
+}
 function cleanResultValue(v) {
   if (typeof v === 'string') return cleanResultText(v)
   if (Array.isArray(v)) return v.map(cleanResultValue)
@@ -1458,12 +1468,16 @@ async function installCudaLibs(py = '') {
     console.log(`    [dry-run] "${asrPy}" -m pip install ${CUDA_PACKAGES.join(' ')} -i ${PY_INDEX}`)
     return { status: 'ok', note: 'dry-run：未执行安装复检' }
   }
-  await pipInstall(asrPy, ['install', ...CUDA_PACKAGES])
+  const installed = await pipInstall(asrPy, ['install', ...CUDA_PACKAGES])
+  if (installed.code !== 0) {
+    const detail = commandFailureDetail(installed)
+    throw new Error(`GPU 运行库安装命令失败（退出码 ${installed.code}）${detail ? '：' + detail : ''}`)
+  }
   // 与面板 /status 的 ok 判据同一口径：不看 pip 包名，真加载一次 DLL。
   const probe = plan.asr.script.selected
   if (!existsSync(probe)) {
     console.log(`    ! 找不到 ${probe}，没法自检运行库。ASR 转写时会自己加载，跑一次就知道`)
-    return { status: 'ok', note: 'GPU 运行库已安装；未找到自检脚本，加载状态未证实', probe: { ok: null, note: '未找到自检脚本' } }
+    throw Object.assign(new Error('GPU 安装命令已完成，但未找到自检脚本，加载状态未证实'), { installDetails: { probe: { ok: null, note: '未找到自检脚本' } } })
   }
   const r = run(asrPy, [probe, '--probe-gpu'])
   if (r.code === 0) {
@@ -1471,11 +1485,10 @@ async function installCudaLibs(py = '') {
     return { status: 'ok', note: 'GPU 运行库已安装并加载通过', probe: { ok: true, rc: 0 } }
   } else {
     console.log('    ! 运行库装了但探测没通过（缺驱动 / 卡不可见 / CUDA 版本不匹配）；ASR 继续用 CPU，功能不受影响')
-    return {
-      status: 'ok',
-      note: 'GPU 运行库已安装，但加载探测未通过（ASR 继续用 CPU）',
-      probe: { ok: false, rc: r.code, note: cleanResultText(r.err || `退出码 ${r.code}`, 200) },
-    }
+    const detail = cleanResultText(r.err || `退出码 ${r.code}`, 200)
+    throw Object.assign(new Error(`GPU 安装命令已完成，但加载探测未通过（ASR 可用 CPU）：${detail}`), {
+      installDetails: { probe: { ok: false, rc: r.code, note: detail } },
+    })
   }
 }
 
@@ -1547,7 +1560,10 @@ async function ensureAsr() {
     }
     if (install) {
       console.log(`    检测到 NVIDIA 显卡，补装 CUDA 12 运行库（${CUDA_LABEL}）…`)
-      await installCudaLibs(py)
+      // A requested GPU step must not disappear behind the already-verified CPU ASR.
+      try { await installCudaLibs(py) } catch (e) {
+        throw Object.assign(new Error(`ASR 环境已复检通过；GPU 步骤失败：${e.message}`), { installDetails: e.installDetails })
+      }
     } else {
       console.log(`    ${skipReason || '按你的选择'}：跳过 GPU 运行库，ASR 走 CPU`)
     }
@@ -1634,7 +1650,8 @@ async function ensureModel() {
     const raw = [r.outLog || '', r.err || ''].filter(Boolean).join('\n')
     const tail = raw.split(/\r?\n/).map((s) => s.trimEnd()).filter((s) => s.trim()).slice(-12)
     log(`模型下载失败（退出码 ${r.code}，HF_ENDPOINT=${env.HF_ENDPOINT}）：${tail.slice(-3).join(' / ')}`)
-    throw new Error(`模型下载失败（rc=${r.code}，输出末 ${tail.length} 行）：${tail.length ? tail.join(' / ') : '命令没打出任何输出（进程可能被系统杀掉）'}`)
+    const detail = commandFailureDetail(r)
+    throw new Error(`模型下载失败（rc=${r.code}）：${detail || (tail.length ? '未取得可显示的具体原因；详见 deps/download.out.log' : '命令没打出任何输出（进程可能被系统杀掉）')}`)
   }
   const after = inspectModelHomes([hfHome])
   if (after.state !== 'complete') {

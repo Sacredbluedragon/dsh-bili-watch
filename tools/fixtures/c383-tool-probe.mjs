@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
-import { acceptedFlagsFor } from '../../lib/params.mjs'
+import { toolArgvs } from './host-entry-probe.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -29,27 +29,11 @@ const accepts = acceptsM ? acceptsM[1].split(',').map((s) => s.trim().replace(/^
 const lookSrc = readFileSync(LOOK, 'utf8')
 const warnText = lookSrc.slice(lookSrc.indexOf('const UNACCEPTED = unacceptedFlags'), lookSrc.indexOf('function crashDump'))
 
-// ── G：execute 的 extra / positionals 与 lookup 的 argv 拼接，全是源码原样段 ──
-const extraA = src.indexOf('      const extra = []')
-const extraB = src.indexOf("      if (args.command === 'hot')", extraA)
-const posA = src.indexOf('      // 0.4.12 G：')
-const posB = src.indexOf('      const r = await lookup(', posA)
-if ([extraA, extraB, posA, posB].some((x) => x < 0)) throw new Error('index.js 的 execute 抽取点变了')
-const extraFor = (args) => new Function('args', 'acceptedFlagsFor', src.slice(extraA, extraB) + '\nreturn extra')(args, acceptedFlagsFor)
-const positionalsFor = (args) => new Function('args', src.slice(posA, posB) + '\nreturn positionals')(args)
-const lookupFn = src.indexOf('async function lookup(')
-const lookupA = src.indexOf('  const args =', lookupFn < 0 ? 0 : lookupFn)
-const lookupB = src.indexOf('  const r = await runLook(args', lookupA)
-if (lookupA < 0 || lookupB < 0) throw new Error('index.js 的 lookup 抽取点变了')
-const argsFor = (command, bv, positionals, extra) =>
-  new Function('command', 'bv', 'positionals', 'extra', src.slice(lookupA, lookupB) + '\nreturn args')(command, bv, positionals, extra)
-const buildArgv = (args) => {
-  const extra = extraFor(args)
-  const positionals = positionalsFor(args)
-  return argsFor('comments', args.bv, positionals, extra)
-}
-const withNum = buildArgv({ command: 'comments', bv: BV, num: 3, format: 'json' })
-const withoutNum = buildArgv({ command: 'comments', bv: BV, format: 'json' })
+// 观察真实工具入口发给 CLI 的完整 argv，再用同一组 argv 真跑 CLI。
+const [withNum, withoutNum] = await toolArgvs([
+  { command:'comments',bv:BV,num:3,format:'json' },
+  { command:'comments',bv:BV,format:'json' },
+])
 
 // ── G：用工具层拼出来的 argv 真跑 CLI（many 桩给 12 条顶层）────────────────
 const tmp = mkdtempSync(join(tmpdir(), 'bw-c383-'))
