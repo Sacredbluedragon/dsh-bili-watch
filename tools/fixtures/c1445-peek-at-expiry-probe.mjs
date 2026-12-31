@@ -1,3 +1,7 @@
+import {businessPorts,board} from './bv-fixture-ports.mjs'
+import { acquirePeek } from '../../lib/media-acquisition.mjs'
+import {peekNames,peekSlots} from '../../lib/peek-observation.mjs'
+import {hashesOf} from '../../lib/save-frames.mjs'
 /**
  * 派单 20261212-1445-DSH：核实后台期限淘汰（autoCleanCache）对 BV 的 peek/--at 产物是否漏收。
  *
@@ -17,7 +21,7 @@
  *
  * stdout 一行 C1445_JSON=<json>。
  */
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync, truncateSync, statSync, readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync, truncateSync, statSync, readFileSync, readdirSync, lstatSync, copyFileSync, constants as fsConstants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename, relative } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -55,6 +59,7 @@ function fnBody(src, name) {
 function makePeekWriteSide(d, times) {
   const made = times.map((_, i) => `peek-${String(i + 1).padStart(2, '0')}.jpg`)
   const stubs = {
+    acquirePeek,peekNames,peekSlots,hashesOf,mkdtempSync,tmpdir,rmSync,fsConstants,copyFileSync,readdirSync,lstatSync,statSync,
     frameMembers,
     tagDir: () => d, videoDir: () => join(d, 'bv'),
     ensureDir: (dd) => mkdirSync(dd, { recursive: true }),
@@ -64,19 +69,15 @@ function makePeekWriteSide(d, times) {
     tryLock: async () => ({}), waitManifest: async () => null, sleep: async () => {},
     findFfmpeg: () => '/fake/ffmpeg', FFMPEG_HINT: 'fake',
     unprovenOverwrites: () => [], ledgerFilesOf,
-    peekViaVideoShot: async (_bv, _v, dir) => {
-      for (const n of made) { const p = join(dir, n); writeFileSync(p, 'fake'); truncateSync(p, 64) }
-      return { times }
-    },
+    videoShot:async()=>board(times),download:async(_url,path)=>writeFileSync(path,"board"),
+    ffExec:(_bin,args)=>{const p=args.at(-1);writeFileSync(p,"fake");truncateSync(p,64)},
     track: () => {}, sourceMp4: () => join(d, 'source.mp4'),
     ensureSourceMp4: async () => {}, jget: async () => ({}), downloadTo: async () => {},
     fmtSec: (t) => String(t), basename: (s) => String(s).split(/[\\/]/).pop(), join,
     existsSync, writeManifest: (dd, info, at) => writeManifest(dd, info, at),
     recordFrameBindings: () => {}, unlock: () => {}, console: { log() {}, error() {} },
   }
-  const keys = Object.keys(stubs)
-  const body = fnBody(lookSrc, 'peekFrames') + '\nreturn { peekFrames }'
-  return { grab: new Function(...keys, body)(...keys.map((k) => stubs[k])).peekFrames, made }
+  return {grab:businessPorts(stubs).peekFrames,made}
 }
 
 // 抠 index.js 的 walkEntries 真函数体，注入真 isOwnedEntry，看批次帧是否进 entries。
@@ -166,7 +167,7 @@ try {
     mkdirSync(wd, { recursive: true })
     const p = makePeekWriteSide(wd, [3, 13, 26, 39, 52])
     let ran = true, err = ''
-    try { await p.grab(BV, {}) } catch (e) { ran = false; err = String(e && e.stack || e).slice(0, 300) }
+    try { await p.grab(BV, {cid:123,p:1,pages:1}) } catch (e) { ran = false; err = String(e && e.stack || e).slice(0, 300) }
     const m = readManifest(wd) || {}
     out.writeSide.peek = {
       ran, err, files: Array.isArray(m.files) ? m.files : [], times: Array.isArray(m.times) ? m.times : [],

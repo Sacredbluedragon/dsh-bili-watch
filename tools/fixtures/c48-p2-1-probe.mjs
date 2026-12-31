@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { depsLockVerdict } from '../../lib/deps-lock.mjs'
+import {observeCliLock} from './installer-lock-gate-probe.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -48,14 +49,9 @@ const runVM = (code, extra = {}) => {
 }
 
 try {
-  const busyFn = sliceFn(idx, 'function downloadLockBusy() {')
+  if (!/export const DEPS_LOCK_STALE_MS = 6 \* 60 \* 60 \* 1000/.test(pp)) throw Error('唯一锁TTL常量缺失')
+  const busyFn = sliceFn(idx, 'function downloadLockBusy(logCorrupt = true) {')
   const acquireBody = sliceFn(idx, 'function acquireDepsLock(dir')
-  const lockStateFn = sliceFn(fd, 'function lockState(cur, opts = {}) {')
-  const mapFn = sliceFn(fd, 'function verdictToLockState(verdict) {')
-  const lockConst = (fd.match(/const LOCK_STALE_MS = [^\n]+/) || [''])[0]
-  const staleDecl = (pp.match(/export const DEPS_LOCK_STALE_MS = [^\n]+/) || [''])[0].replace(/^export /, '')
-  if (!lockConst || !staleDecl) throw new Error('常量行抽不出来（单点被删了？）')
-
   const now = Date.now()
   const pid = process.pid
   const cases = [
@@ -72,35 +68,18 @@ try {
     const panelCode = `
       const DEPS_LOCK_FILE = '/stub/.fetch-deps.lock'
       const DOWNLOAD_LOG = '/stub/download.log'
+      const state={snapshot:()=>({dir:'/stub/deps',downloadLog:DOWNLOAD_LOG})}
       const appendFileSync = (p, s) => { LOG.push(String(s)) }
       const appendBoundedLog = (p, s) => { LOG.push(String(s)); return { trimmed: false, size: String(s).length } }
-      const inspectDepsLockFile = () => {
-        if (RAW === null) return { state: 'absent', cur: null, why: 'no-lock' }
-        let cur = null
-        try { cur = JSON.parse(RAW) } catch {}
-        const v = depsLockVerdict(cur)
-        if (v.state === 'live') return { state: 'live', cur, why: v.why }
-        if (v.state === 'stale') return { state: 'stale', cur, why: v.why }
-        return { state: 'corrupt', cur: null, why: 'corrupt' }
-      }
       ${busyFn}
       globalThis.__busy = downloadLockBusy()
     `
-    const pc = runVM(panelCode, { depsLockVerdict, RAW: cse.raw, LOG: logLines, sanitizeLogLine: (s) => String(s) })
-    let cur = null
-    try { cur = cse.raw === null ? null : JSON.parse(cse.raw) } catch {}
-    const cliCode = `
-      ${staleDecl}
-      ${lockConst}
-      ${mapFn}
-      ${lockStateFn}
-      globalThis.__cli = lockState(CUR)
-    `
-    const cc = runVM(cliCode, { CUR: cur, depsLockVerdict })
+    const cli = observeCliLock(cse.raw, inspect => runVM(panelCode, { inspectDepsLockFile: inspect, LOG: logLines, sanitizeLogLine: s => String(s) }))
+    const pc = cli.before
     rows.push({
       tag: cse.tag,
       panelBusy: Boolean(pc.__busy),
-      cliState: cc.__cli,
+      cliState: cli.state,
       corruptLogged: logLines.some((s) => /corrupt/.test(s)),
       logs: logLines,
     })
@@ -127,6 +106,8 @@ try {
   })()
   capability.C183_bothCallSitesWired = /inspectDepsLockFile\(DEPS_LOCK_FILE\)/.test(busyFn)
     && /inspectDepsLockFile\(DEPS_LOCK_FILE\)/.test(acquireBody)
+    && /inspect:\s*\(\)\s*=>\s*inspectDepsLockFile\(LOCK_FILE\)/.test(fd)
+    && /createInstallLock\(LOCK_FILE, process.pid, TARGET,/.test(fd)
   capability.C183_singleStaleConst = !/DEPS_MIGRATION_STALE_MS/.test(idx)
     && (idx.match(/6 \* 60 \* 60 \* 1000/g) || []).length === 0
     && (fd.match(/6 \* 60 \* 60 \* 1000/g) || []).length === 0

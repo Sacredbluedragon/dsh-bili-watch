@@ -1,3 +1,5 @@
+import { frameView, slotRange } from '../../lib/frame-view.mjs'
+import { frameMembers } from '../../lib/frame-members.mjs'
 // C220/A·B6：frames / ocr / sheet / substrip 的 --format json 新出口。
 // 四层取证：
 //   ① 真 lib/command-json.mjs 对四个 source 各跑一次，验 json 形状与散文收集；
@@ -11,7 +13,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import vm from 'node:vm'
+import { ocrOutcome } from '../../lib/text-acquisition.mjs'
 import { runCommandJson } from '../../lib/command-json.mjs'
+import { runDirectOcr, runAttachedOcr } from '../../lib/bv-ocr-command.mjs'
 import { successFormatsOf } from '../../lib/output-contract.mjs'
 // C231：cmd 函数体里新增的两个落点 helper 是模块级自由变量，vm 切片跑不到定义，
 //   补的是**真 lib 实现**（无配置时与旧路径逐字节相同），不是恒值假桩、也不放宽任何断言。
@@ -23,7 +27,11 @@ import { budgetWarnLine, tokenEstimateLine } from '../../lib/sheet-token.mjs'
 // E04-02 二次返修：cmdOcr 函数体新增 partSuffix 调用，注入产品真函数。
 import { partSuffix } from '../../lib/text-naming.mjs'
 // 0844：cmdSheet 函数体新增 parseGrid(grid) 依赖，vm 切片跑不到定义，补真 lib 实现（与 sheetPlan 同源）。
-import { parseGrid } from '../../lib/sheet-plan.mjs'
+import { parseGrid,gridProblem,sheetPlan } from '../../lib/sheet-plan.mjs'
+import { bvSheet } from '../../lib/bv-sheet.mjs'
+import { renderSubstrip } from '../../lib/bv-substrip.mjs'
+import { runFrameCommand } from '../../lib/bv-cli-frames.mjs'
+import { createHash } from 'node:crypto'
 const norm = (p) => String(p).replace(/\\/g, '/')
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -32,7 +40,7 @@ const src = readFileSync(look, 'utf8').replace(/\r\n/g, '\n')
 const paramsSrc = readFileSync(join(root, 'lib', 'params.mjs'), 'utf8').replace(/\r\n/g, '\n')
 const BV = 'BV19dJQ6sE9F'
 const SOURCES = ['frames', 'ocr', 'sheet', 'substrip']
-const V = { title: '测试标题', owner: '测试UP', dur: 123, p: 1, pages: 2 }
+const V = { title: '测试标题', owner: '测试UP', dur: 123, p: 1, pages: 2, cid: 789 }
 
 // ── ① 真 lib：四个 source 各一次 ────────────────────────────────────────────
 const lib = {}
@@ -89,6 +97,8 @@ const extractFn = (name) => {
 const makeSandbox = (opts, logs) => ({
   console: { log: (...a) => logs.push(a.map(String).join(' ')), error: () => {} },
   process: { exitCode: 0 },
+  bvSheet, runFrameCommand, retainedFrameVideo:async()=>null, guardExportBoundary:()=>{}, cacheRootForGuard:()=>'<TMP>', renderSubstrip:(bv,opts,io)=>renderSubstrip(bv,opts,io,{rmSync:()=>{},mkdirSync:()=>{},copyFileSync:()=>{},statSync:()=>({size:2048}),ffExec:()=>{}}), gridProblem, createHash, tuning:()=>({maxFrames:500}), sheetOutAliasConflictOf:()=>null, manifestConflictOf:()=>null,
+  acquireSheetLease:async()=>({render:()=>({kind:"image",bytes:2048}),close:()=>{}}), fetchSubtitle:async()=>({ok:false}), credFor:()=>null, headersFor:()=>({}),
   opts, bv: BV, partSuffix,
   join: (...a) => a.join('/'),
   basename: (p) => String(p).split('/').pop(),
@@ -109,23 +119,20 @@ const makeSandbox = (opts, logs) => ({
   statSync: () => ({ size: 2048 }),
   mkdirSync: () => {}, rmSync: () => {}, copyFileSync: () => {}, writeFileSync: () => {},
   checkOutDir: () => {},
-  grabFrames: async () => ({ dir: '<TMP>/frames', mp4: '<TMP>/frames/v.mp4', frames: 2, cached: true, times: [], sceneTh: 0 }),
-  framesToShow: () => [],
+  grabFrames: async () => ({ dir: '<TMP>/frames', mp4: '<TMP>/frames/v.mp4', view: V, fileHashes: ['test-digest', 'test-digest'], frames: 2, step:2, ...frameView(frameMembers('bv',{bv:'x'}),{frames:2,step:2},['x-01.jpg','x-02.jpg']), cached: true, times: [], sceneTh: 0 }),
+  hashesOf: (_, names) => names.map(() => 'test-digest'),
   fmtIdxLine: () => 'r1c1 00:00-00:05 @00:02',
   fmtSec: (s) => String(s),
-  frameSecOf: () => 5,
+  slotRange,
   ocrReady: () => true,
-  runOcr: async () => ({ ok: true, text: '画面文字' }),
+  ocrOutcome, runOcr: async () => ({ ok: true, text: '画面文字', chars:4, inferred:4, loadFail:0, empty:0, total:1 }),
   printText: () => {},
-  sheetFrameFiles: () => ['<TMP>/frames/x-01.jpg', '<TMP>/frames/x-02.jpg'],
-  frameList: () => ['<TMP>/frames/x-01.jpg', '<TMP>/frames/x-02.jpg'],
-  pickEven: (a) => a,
   tryLock: async () => ({}), unlock: () => {},
   findFfmpeg: () => 'ffmpeg', ffExec: () => {}, ffTimeoutMs: () => 1000,
   writeSheetManifest: () => '<TMP>/out.manifest.json',
   manifestLine: (p) => `格位索引: ${p}`,
   manifestPathOf: (p) => String(p).replace(/\.jpg$/, '.manifest.json'),
-  sheetPlan: () => ({ lines: [] }), parseGrid,
+  sheetPlan, parseGrid,
   atTagOf: (s) => String(s),
   warn: () => {},
   fetchSheetCues: async () => ({ ok: false, why: '' }),
@@ -140,10 +147,19 @@ for (const [source, name] of [['frames', 'cmdFrames'], ['ocr', 'cmdOcr'], ['shee
   const opts = { p: 1, step: 2, grid: '3x3', at: '' }
   let error = ''
   if (found) {
-    try { await vm.runInNewContext(code, makeSandbox(opts, logs), { timeout: 3000 }) } catch (e) { error = String(e.message || e) }
+    try {
+      const box=makeSandbox(opts,logs)
+      box.runDirectOcr=runDirectOcr
+      box.runAttachedOcr=runAttachedOcr
+      box.bvOcrRuntime=()=>({readiness:()=>({ok:true}),grab:box.grabFrames,run:box.runOcr,say:box.console.log,log:box.console.log,error:box.console.error,fail:()=>{box.process.exitCode=1},costOf:box.costOf,costProse:box.costProse,textOut:box.textArtifactOut,print:box.printText,warnForeign:()=>{}})
+      await vm.runInNewContext(code, box, { timeout: 3000 })
+      if (source === 'ocr' && opts.result?.cost?.bytes !== Buffer.byteLength(opts.result?.text ?? '', 'utf8')) {
+        throw new Error('OCR cost.bytes must equal the UTF-8 byte length of the returned body')
+      }
+    } catch (e) { error = String(e.message || e) }
   }
   vmOut[source] = {
-    found, length, error,
+    found, length:source==='ocr'?length+runDirectOcr.toString().length:length, error,
     hasResult: !!opts.result && typeof opts.result === 'object',
     resultKeys: opts.result ? Object.keys(opts.result).sort().join(',') : '',
     logs: logs.length,
@@ -175,11 +191,11 @@ try {
 rmSync(tmp, { recursive: true, force: true })
 
 // ── ④ 静态守卫（放最后） ────────────────────────────────────────────────────
-const lines = src.split('\n')
+const lines = readFileSync(join(root,'lib','cli-dispatch.mjs'),'utf8').split('\n')
 const segmentOf = (cmd) => {
-  const st = lines.findIndex((l) => l.includes(`} else if (cmd === '${cmd}')`))
+  const st = lines.findIndex((l) => l.includes(`else if (cmd === '${cmd}')`))
   if (st < 0) return ''
-  const en = lines.findIndex((l, i) => i > st && /^\s*\} else if \(cmd ===/.test(l))
+  const en = lines.findIndex((l, i) => i > st && /^\s*(?:\}\s*)?else if \(cmd ===/.test(l))
   return lines.slice(st, en > st ? en : st + 12).join('\n')
 }
 const helpAt = src.indexOf('const HELP = `')
@@ -187,6 +203,7 @@ const helpEnd = src.indexOf('`', helpAt + 'const HELP = `'.length)
 const help = helpAt >= 0 ? src.slice(helpAt, helpEnd) : ''
 // C07 2229：HELP 用法行改为从规则派生，静态源里不再有字面 --format；改看真实渲染的 HELP。
 const helpRendered = spawnSync(process.execPath, [look, 'help'], { encoding: 'utf8', timeout: 30000 }).stdout || ''
+const owners={frames:readFileSync(join(root,'lib','bv-cli-frames.mjs'),'utf8'),ocr:readFileSync(join(root,'lib','bv-ocr-command.mjs'),'utf8')}
 const stat = {}
 for (const c of SOURCES) {
   const seg = segmentOf(c)
@@ -196,7 +213,7 @@ for (const c of SOURCES) {
     //   不再在 COMMANDS[].accepts / overrides 里重复登记。
     passesFormat: /format:\s*(?:OUT_PLAN|plan)\.format/.test(seg),
     usesWrapper: seg.includes('runCommandJson({') && seg.includes(`source: '${c}'`),
-    fnReportsResult: src.includes(`opts.result = {`) && new RegExp(`async function ${fnName}\\(`).test(src),
+    fnReportsResult: /opts\.result\s*=/.test(owners[c]??extractFn(fnName).code) && extractFn(fnName).found,
     contractHasJson: (successFormatsOf(c) || []).includes('json'),
     noOverrides: !/overrides\s*:/.test(paramsSrc),
     helpHasFormat: new RegExp(`node look\\.mjs ${c} [^\\n]*--format [^\\n]*json`).test(helpRendered),
@@ -206,7 +223,7 @@ for (const c of SOURCES) {
 const resultLines = {}
 for (const [c, name] of [['frames', 'cmdFrames'], ['ocr', 'cmdOcr'], ['sheet', 'cmdSheet'], ['substrip', 'cmdSubstrip']]) {
   const f = extractFn(name)
-  resultLines[c] = (f.code.match(/opts\.result\s*=/g) || []).length
+  resultLines[c] = ((owners[c]??f.code).match(/opts\.result\s*=/g) || []).length
 }
 
 origWrite.call(process.stdout, JSON.stringify({ lib, textMode, vmOut, cli, stat, resultLines }) + '\n')

@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import vm from 'node:vm'
+import { createOptionalRecognitionInstaller } from '../../lib/installer-model-gpu.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -29,18 +29,6 @@ const out = { ok: false, fatal: null, checks: [], failures: [], facts: {} }
 const check = (name, cond, detail) => {
   out.checks.push({ name, pass: !!cond, detail })
   if (!cond) out.failures.push(name)
-}
-
-function sliceFn(src, header) {
-  const a = src.indexOf(header)
-  if (a < 0) throw new Error('找不到函数头：' + header)
-  const open = src.indexOf('{', a)
-  let depth = 0
-  for (let i = open; i < src.length; i++) {
-    if (src[i] === '{') depth++
-    else if (src[i] === '}' && --depth === 0) return src.slice(a, i + 1)
-  }
-  throw new Error('函数体大括号不闭合：' + header)
 }
 
 function bigFile(p, size) {
@@ -67,47 +55,31 @@ function makeSite(deps, vocab) {
   return { home, repo, snap }
 }
 
-const fdSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'fetch-deps.mjs'), 'utf8')
-const ensureBody = sliceFn(fdSrc, 'async function ensureModel() {')
-
 async function runEnsure({ mi, home, deps, vocabFillOnDownload }) {
   const logs = []
-  const ensureBodyLocal = ensureBody
-  // 与改前/改后模块无关地调用同一个 ensureModel 代码，注入不同的 inspectModelHomes
-  const ctx = {
-    DEPS: deps, FORCE: false, DRY: false,
-    IS_WIN: process.platform === 'win32',
-    HF_ENDPOINT: 'https://example.invalid', PROXY: '',
-    pythonInstallPlan: () => ({
-      install: { asrPython: path.join(deps, '.venv-asr', 'Scripts', 'python.exe'), modelHome: home },
-      asr: { script: { selected: path.join(deps, '_bili-asr.py') } },
+  const deny=()=>{throw Error('K7-A rejects unexpected external effects')}
+  const installer=createOptionalRecognitionInstaller({
+    force:false,dry:false,win:process.platform==='win32',cudaSupported:true,gpu:'no',inAll:false,pyIndex:'https://example.invalid/simple',hfEndpoint:'https://example.invalid',proxy:'',proxySafe:'',
+  },{
+    plan:()=>({
+      install:{asrPython:path.join(deps,'.venv-asr','Scripts','python.exe'),modelHome:home},
+      asr:{script:{selected:path.join(deps,'_bili-asr.py')}},
     }),
-    join: path.join, sep: path.sep, existsSync: fs.existsSync, MODEL_REPO_DIR: mi.MODEL_REPO_DIR,
-    rmSync: fs.rmSync,
-    step: (s) => logs.push('STEP ' + String(s)),
-    log: (s) => logs.push(String(s)),
-    skip: (s) => logs.push('SKIP ' + String(s)),
-    run: () => {
+    env:()=>({}),isTTY:()=>false,exists:fs.existsSync,which:deny,run:deny,pipInstall:deny,ask:deny,
+    removeSnapshot:deny,step:s=>logs.push('STEP '+String(s)),log:s=>logs.push(String(s)),skip:s=>logs.push('SKIP '+String(s)),print:s=>logs.push(String(s)),
+    runLogged:async()=>{
       logs.push('RUN')
-      if (vocabFillOnDownload) {
-        const snapsDir = path.join(home, 'hub', mi.MODEL_REPO_DIR, 'snapshots')
-        for (const s of fs.readdirSync(snapsDir)) {
-          fs.writeFileSync(path.join(snapsDir, s, 'vocabulary.txt'), 'vocab', 'utf8')
-        }
+      if(vocabFillOnDownload){
+        const snapsDir=path.join(home,'hub',mi.MODEL_REPO_DIR,'snapshots')
+        for(const s of fs.readdirSync(snapsDir))fs.writeFileSync(path.join(snapsDir,s,'vocabulary.txt'),'vocab','utf8')
       }
-      return { code: 0, out: '', err: '' }
+      return {code:0,out:'',err:''}
     },
-    console: { log: (s) => logs.push(String(s)) },
-    inspectModelHomes: mi.inspectModelHomes,
-    process: { env: {} },
-  }
-  let error = ''
-  try {
-    await vm.runInNewContext(ensureBodyLocal + '\n(async () => { await ensureModel() })()', ctx, { timeout: 10000 })
-  } catch (e) {
-    error = String(e && e.message ? e.message : e)
-  }
-  return { logs, error }
+    cleanResultText:v=>String(v),commandFailureDetail:r=>r.err,
+  })
+  let error=''
+  try{await installer.ensureModel()}catch(e){error=String(e&&e.message?e.message:e)}
+  return {logs,error}
 }
 
 try {
@@ -194,29 +166,8 @@ try {
   const siteB = makeSite(baseB, false)
   fs.writeFileSync(path.join(siteB.snap, 'vocabulary.txt'), 'vocab', 'utf8')
   // 下载桩清空 vocabulary.txt（模拟下载后仍缺 vocabulary.txt）
-  const rNoFill = await (async () => {
-    const logs = []
-    const ctx = {
-      DEPS: baseB, FORCE: false, DRY: false, IS_WIN: true,
-      HF_ENDPOINT: 'https://example.invalid', PROXY: '',
-      pythonInstallPlan: () => ({
-        install: { asrPython: path.join(baseB, '.venv-asr', 'Scripts', 'python.exe'), modelHome: siteB.home },
-        asr: { script: { selected: path.join(baseB, '_bili-asr.py') } },
-      }),
-      join: path.join, sep: path.sep, existsSync: fs.existsSync, MODEL_REPO_DIR: mi.MODEL_REPO_DIR,
-      rmSync: fs.rmSync, step: (s) => logs.push('STEP ' + s), log: (s) => logs.push(String(s)), skip: (s) => logs.push('SKIP ' + s),
-      run: () => { logs.push('RUN'); fs.rmSync(path.join(siteB.snap, 'vocabulary.txt'), { force: true }); return { code: 0, out: '', err: '' } },
-      console: { log: (s) => logs.push(String(s)) },
-      inspectModelHomes: mi.inspectModelHomes, process: { env: {} },
-    }
-    // 先让下载跑起来：先删掉 vocabulary.txt
-    fs.rmSync(path.join(siteB.snap, 'vocabulary.txt'), { force: true })
-    let error = ''
-    try {
-      await vm.runInNewContext(ensureBody + '\n(async () => { await ensureModel() })()', ctx, { timeout: 10000 })
-    } catch (e) { error = String(e && e.message ? e.message : e) }
-    return { logs, error }
-  })()
+  fs.rmSync(path.join(siteB.snap,'vocabulary.txt'),{force:true})
+  const rNoFill=await runEnsure({mi,home:siteB.home,deps:baseB,vocabFillOnDownload:false})
   check('ensure_model_fails_when_download_still_lacks_vocab', rNoFill.logs.includes('RUN') && /仍不完整/.test(rNoFill.error), rNoFill)
 
   // doctor 四件齐时再测一次（补齐后不借别的项报错）

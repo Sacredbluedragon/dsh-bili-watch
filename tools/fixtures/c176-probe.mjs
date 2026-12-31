@@ -18,9 +18,9 @@ import {
   openSync, readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import vm from 'node:vm'
+import { createOptionalRecognitionInstaller } from '../../lib/installer-model-gpu.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -65,19 +65,6 @@ const mkHome = (name, { bytes = null, hubAsFile = false, refAsDir = false, missi
   if (!missingFiles.includes('vocabulary.txt')) writeFileSync(join(snap, 'vocabulary.txt'), 'v', 'utf8')
   return home
 }
-// 按大括号计数切出原样函数体（含签名行），不做正则近似。
-const sliceFn = (src, header) => {
-  const a = src.indexOf(header)
-  if (a < 0) throw new Error('找不到函数头：' + header)
-  const open = src.indexOf('{', a)
-  let depth = 0
-  for (let i = open; i < src.length; i++) {
-    if (src[i] === '{') depth++
-    else if (src[i] === '}' && --depth === 0) return src.slice(a, i + 1)
-  }
-  throw new Error('函数体大括号不闭合：' + header)
-}
-
 try {
   const mod = await import(pathToFileURL(join(ROOT, 'lib', 'model-integrity.mjs')).href)
   const { modelRow, inspectModelHomes, MODEL_MIN_BYTES, MODEL_EXPECTED_MB, MODEL_FORCE_CMD, MODEL_REPO_DIR } = mod
@@ -122,9 +109,7 @@ try {
     && /没找到模型目录/.test(rows.missing.detail)
   capability.C176_blobsEmptyIsFine = notes.blobsEmpty === true
 
-  // ── C3c：原样 ensureModel 函数体 + 最小桩，真跑 --force 与干跑 ──────────────
-  const fdSrc = readFileSync(join(ROOT, 'scripts', 'fetch-deps.mjs'), 'utf8')
-  const ensureBody = sliceFn(fdSrc, 'async function ensureModel() {')
+  // C3c：直接执行迁移后的唯一 TS 生成模块，真实文件，受控命令端口。
   // 0.5.0：ensureModel 下载后新增「受管快照必须 complete」复检。夹具的 run 桩必须模拟
   //   snapshot_download 真正把快照写完整（否则命令 rc0 但目录仍空 → 复检报错，是夹具没跟上）。
   const fillComplete = (home) => {
@@ -144,31 +129,27 @@ try {
     const logs = []
     const fakePy = join(sandbox, 'fake-python')
     writeFileSync(fakePy, '', 'utf8')
-    const ctx = {
-      DEPS: dirname(home), FORCE: force, DRY: dry,
-      IS_WIN: process.platform === 'win32',
-      HF_ENDPOINT: 'https://example.invalid', PROXY: '',
-      // 0.5.0（2005）：ensureModel 不再调 venvPy，改为 pythonInstallPlan() 取 asrPython/modelHome。
-      pythonInstallPlan: () => ({
+    const deny = () => { throw new Error('C176 unexpected external call') }
+    const installer = createOptionalRecognitionInstaller({
+      force,dry,win:process.platform === 'win32',cudaSupported:true,gpu:'no',inAll:false,
+      hfEndpoint:'https://example.invalid',pyIndex:'https://example.invalid/simple',proxy:'',proxySafe:'',
+    },{
+      plan: () => ({
         install: { asrPython: fakePy, modelHome: home },
-        asr: { script: { selected: join(dirname(home), '_bili-asr.py') } },
+        asr: {script: {selected: join(dirname(home), '_bili-asr.py')}},
       }),
-      join, sep, existsSync, MODEL_REPO_DIR,
-      rmSync: (p, opts) => { rmCalls.push(String(p)); return rmSync(p, opts) },
-      step: (s) => logs.push('STEP ' + String(s)),
-      log: (s) => logs.push(String(s)), skip: () => {},
-      run: () => { logs.push('RUN'); if (!noFill) fillComplete(home); return { code: 0, out: '', err: '' } },
-      console: { log: (s) => logs.push(String(s)) },
-      inspectModelHomes,
-      process: { env: {} },
-    }
-    try {
-      await vm.runInNewContext(ensureBody + '\n(async () => { await ensureModel() })()', ctx, { timeout: 10000 })
-    } catch (e) {
-      return { rmCalls, logs, error: String(e && e.message ? e.message : e) }
-    }
-    return { rmCalls, logs }
+      env: () => ({}), isTTY: () => false, exists: existsSync,
+      which:deny,run:deny,pipInstall:deny,ask:deny,
+      removeSnapshot: p => {rmCalls.push(String(p));return rmSync(p,{recursive:true,force:true})},
+      step:s=>logs.push('STEP '+String(s)),log:s=>logs.push(String(s)),skip:()=>{},print:s=>logs.push(String(s)),
+      runLogged:async()=>{logs.push('RUN');if(!noFill)fillComplete(home);return {code:0,out:'',err:''}},
+      cleanResultText:v=>String(v),commandFailureDetail:r=>r.err,
+    })
+    try {await installer.ensureModel()}
+    catch(e){return {rmCalls,logs,error:String(e&&e.message?e.message:e)}}
+    return {rmCalls,logs}
   }
+
 
   const forceHome = mkHome('force-partial', { bytes: PARTIAL_BYTES })
   const forceRepo = join(forceHome, 'hub', 'models--Systran--faster-whisper-small')
@@ -250,20 +231,23 @@ try {
 
   // ── 单点常量 + /status 接线（词法断言，防「夹具真跑但面板没接上」）──────────
   const libSrc = readFileSync(join(ROOT, 'lib', 'model-integrity.mjs'), 'utf8')
-  const otherFiles = ['index.js', 'scripts/fetch-deps.mjs', 'tools/verify.mjs', 'tools/fixtures/c176-probe.mjs']
+  const otherFiles = ['index.js', 'scripts/fetch-deps.mjs', 'tools/verify.mjs', 'tools/fixtures/c176-probe.mjs', 'lib/installer-model-gpu.mjs']
   const leaked = otherFiles.filter((f) => /400_?000_?000/.test(readFileSync(join(ROOT, f), 'utf8')))
   notes.constantLeakedTo = leaked
   defect.C176_singleSourceConstant = leaked.length === 0
     && (libSrc.match(/export const MODEL_MIN_BYTES\s*=/g) || []).length === 1
 
   const idx = readFileSync(join(ROOT, 'index.js'), 'utf8')
-  const a = idx.indexOf("id: 'model'")
-  const b = idx.indexOf('estimate: ESTIMATES.model', a)
-  const modelLine = a > 0 && b > a ? idx.slice(a, b) : ''
+  const panelSrc = readFileSync(join(ROOT, 'lib', 'dependency-panel.mjs'), 'utf8')
+  const a = panelSrc.indexOf("id: 'model'")
+  const b = panelSrc.indexOf('estimate: ESTIMATES.model', a)
+  const modelLine = a > 0 && b > a ? panelSrc.slice(a, b) : ''
   notes.modelLine = modelLine
   // 0.5.0：模型候选改由 lib/py-env-plan.mjs 的计划给出（与运行时/doctor 同源）
-  defect.C176_indexWired = /const pythonPlan = pyEnv\(\)/.test(idx)
-    && /const modelStatus = modelRow\(pythonPlan\.model\.homes, \{ mask: maskAbs, dirStat \}\)/.test(idx)
+  defect.C176_indexWired = /import\s+\{\s*modelRow[,\s]/.test(idx)
+    && /dependencyPanelSnapshot\(\{[^\n]*\bpyEnv\b[^\n]*\bmodelRow\b/.test(idx)
+    && /const pythonPlan = pyEnv\(\)/.test(panelSrc)
+    && /const modelStatus = modelRow\(pythonPlan\.model\.homes, \{ mask: maskAbs, dirStat, selected: pythonPlan\.model\.selected \}\)/.test(panelSrc)
     && /ok:\s*modelStatus\.ok/.test(modelLine)
     && /detail:\s*modelStatus\.detail/.test(modelLine)
     && /path:\s*modelStatus\.path/.test(modelLine)

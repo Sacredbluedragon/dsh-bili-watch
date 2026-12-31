@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import vm from 'node:vm'
+import { exerciseSheet } from './bv-sheet-fixture.mjs'
 import { manifestPathOf, writeSheetManifest, manifestLine } from '../../lib/sheet-manifest.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -38,28 +38,11 @@ const grid33 = runCli(['--dur', '60'])
 const grid44 = runCli(['--dur', '120', '--grid', '4x4'])
 const names = (o) => o.out.includes('格位索引将写') && o.out.includes('.manifest.json') && o.out.includes('dry-run 不落盘')
 
-// ③ 原样切出「写索引 + 打提示」两行，vm 里跑，收集 console.log
-const aMark = '      const mp = writeSheetManifest('
-const bMark = '      console.log(manifestLine(mp))'
-const a = src.indexOf(aMark)
-const b = src.indexOf(bMark, a)
-const fragment = a >= 0 && b > a ? src.slice(a, src.indexOf('\n', b)) : ''
-const logs = []
-if (fragment) {
-  const sandbox = {
-    writeSheetManifest: () => '<TMP>/out.manifest.json', manifestLine,
-    bv: 'BV-C219', grid: '3x3', at: '', stepUsed: 10, cells: [], out: '<TMP>/out.jpg',
-    // C220 之后这两行之间多了一句 opts.result.manifest = mp；沙箱要认得它，
-    // 否则整段抛 ReferenceError 被吞掉，提示行反而没跑到（红错地方）。
-    opts: { result: {} },
-    console: { log: (...x) => logs.push(x.join(' ')), error: () => {} },
-  }
-  try { vm.runInNewContext(fragment, sandbox, { timeout: 2000 }) } catch {}
-}
-
-// 既有散文输出行必须一字未改
-const proseUntouched = src.includes('    console.log(`拼图: ${out}（${(statSync(out).size / 1024).toFixed(0)} KiB，共 ${picked.length} 帧）`)')
-const appendInSource = src.includes('console.log(manifestLine(mp))')
+const actual = await exerciseSheet()
+const logs = actual.logs
+const fragment = readFileSync(join(root,'lib/bv-sheet.mjs'),'utf8')
+const proseUntouched = logs.includes('拼图: <TMP>/BV19dJQ6sE9F-p2-3x3.jpg（2 KiB，共 2 帧）')
+const appendInSource = actual.outcome.kind === 'made' && logs.includes(manifestLine(actual.outcome.detail.manifest))
 rmSync(tmp, { recursive: true, force: true })
 
 console.log(JSON.stringify({

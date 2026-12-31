@@ -20,7 +20,8 @@ import { EventEmitter } from 'node:events'
 import { spawn } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { fakeCtx } from './fake-ctx.mjs'
-import { makeDeleteResult, summarizeDeleteResults } from '../../lib/dep-actions.mjs'
+import {summarizeDeleteResults,requestDelete} from '../../lib/delete-protocol.mjs'
+import {deleteCredentials} from '../../lib/delete-targets.mjs'
 import { adoptLegacyCred } from '../../lib/cred.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -319,24 +320,17 @@ try {
     out.realLockWindow = { sawLock, lock: lockBody, deleteDuring: resOf(delDuring, 'ytdlp'), downloadDuring: dlDuring.json.data.results[0], childModel: resOf({ json: childJson }, 'model') }
   }
   // 11) 合成错误覆盖删除回执剩余分支（一处失败/全失败/被跳过不写成「不存在」）与失败时锁释放。
-  //     · deleteOneCredential 从真源码抽出，fs 换成受控桩，验两处逐位置结果；
-  //     · deleteDeps 从真源码抽出，deleteOneYtdlp 抛错，验 finally 一定释放锁（失败释放）。
+  //     · deleteCredentials 从真实模块导入，fs 换成受控桩，验两处逐位置结果；
+  //     · requestDelete 从真实模块导入，执行端口抛错，验 finally 一定释放锁（失败释放）。
   {
-    const delCred = new Function(
-      'SHARED_CRED', 'LEGACY_CRED', 'lstatSync', 'unlinkSync', 'sanitizeDiagText', 'sanitizeWhy', 'makeDeleteResult',
-      fnBody(idxSrc, 'deleteOneCredential') + '\nreturn deleteOneCredential',
-    )
     const mkCred = (present, failSet) => {
       const files = new Set(present)
       const lstatStub = (p) => {
         if (!files.has(p)) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e }
-        return { isDirectory: () => false, isSymbolicLink: () => false }
+        return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false }
       }
       const unlinkStub = (p) => { if (failSet.has(p)) throw new Error('EPERM: 模拟删除失败'); files.delete(p) }
-      const fn = delCred(
-        'SHARED', 'LEGACY', lstatStub, unlinkStub,
-        (s) => String(s), (s) => String(s), makeDeleteResult,
-      )
+      const fn=()=>deleteCredentials({lstat:lstatStub,unlink:unlinkStub,safe:String,mask:String},{shared:'SHARED',legacy:'LEGACY'})
       return { fn, files }
     }
     // 一处成功、一处失败 → partial + remaining，不能说「不存在」。
@@ -369,15 +363,7 @@ try {
     must(sumFailed.status === 'failed' && sumFailed.deleted.length === 0, '汇总全失败应 failed：' + JSON.stringify(sumFailed))
     // 失败释放：deleteDeps 在 deleteOneYtdlp 抛错时 finally 仍释放自己取得的锁。
     let released = false, acquired = 0
-    const delDeps = new Function(
-      'DEPS', 'downloadLockBusy', 'deleteBusyWhy', 'acquireDepsLock', 'releaseDepsLock', 'sanitizeWhy',
-      'deleteOneYtdlp', 'deleteOneModel', 'deleteOneCuda', 'deleteOneCredential', 'deleteGate',
-      'makeDeleteResult', 'summarizeDeleteResults', 'invalidateDepsProbeCaches',
-      fnBody(idxSrc, 'deleteDeps') + '\nreturn deleteDeps',
-    )
-    const run = delDeps('D', () => null, () => '', () => { acquired++; return { mine: true } }, (l) => { if (l?.mine) released = true },
-      (s) => String(s), () => { throw new Error('BOOM') }, () => makeDeleteResult('model', 'skipped'), () => makeDeleteResult('cuda', 'skipped'),
-      () => makeDeleteResult('credential', 'skipped'), () => ({ allowed: false, why: '' }), makeDeleteResult, summarizeDeleteResults, () => {})
+    const run=targets=>requestDelete({targets},{busy:()=>({migration:'',download:()=>''}),acquire:()=>{acquired++;return {mine:true}},release:l=>{if(l.mine)released=true},perform:()=>{throw Error('BOOM')},invalidate:()=>{},safe:String})
     let threw = false
     try { run(['ytdlp']) } catch (e) { threw = true }
     must(threw && acquired === 1 && released, 'deleteOne 抛错后应释放依赖锁：' + JSON.stringify({ threw, acquired, released }))

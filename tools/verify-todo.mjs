@@ -32,6 +32,7 @@ const ROOT =
 const F = {
   look: join(ROOT, 'tools/look.mjs'),
   index: join(ROOT, 'index.js'),
+  hostRequest: join(ROOT, 'lib/host-request.mjs'),
   pkg: join(ROOT, 'package.json'),
   readme: join(ROOT, 'README.md'),
   cordis: join(ROOT, 'cordis.patch.yml'),
@@ -380,11 +381,12 @@ guard('B9', '8-2 hint 漏列 flag', () => {
   const hint = hintM[1] ?? hintM[2]
   // 1544：parseCommandLine 改成表驱动后，函数体里只剩 `--${name}` 模板，抽不出 flag 字面量。
   //   清单移到 SLASH_FLAGS（与 hint 同源的声明表），从那里取。
-  const decl = /const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(INDEX || '')
+  const decl = /const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(SRC.hostRequest || '')
   if (!decl) return bad('B9', '8-2 hint 漏列 flag', '未找到 SLASH_FLAGS（parseCommandLine 已是表驱动）')
-  const flags = new Set([...decl[1].matchAll(/'([a-z][a-z-]*)'/g)].map((m) => m[1]))
+  const flags = new Set([...stripComments(decl[1]).matchAll(/['"]([a-z][a-z0-9-]*)['"]/g)].map(m => m[1]))
   if (flags.size === 0) return bad('B9', '8-2 hint 漏列 flag', 'SLASH_FLAGS 里抽不出 flag（正则失效？）')
-  const missing = [...flags].filter((f) => !hint.includes(`--${f}`))
+  const shown = new Set([...hint.matchAll(/--([a-z][a-z0-9-]*)/g)].map(m => m[1]))
+  const missing = [...flags].filter(f => !shown.has(f))
   if (missing.length === 0)
     return ok('B9', '8-2 hint 漏列 flag', `hint 覆盖解析器全部 ${flags.size} 个 flag`)
   bad(

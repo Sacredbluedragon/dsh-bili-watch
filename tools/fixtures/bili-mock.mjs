@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 
 /**
- * @param {{ commentText?: string, subtitleText?: string, subtitleOff?: boolean, subtitleRawCues?: Array<{from:number,to:number,content:string}> }} [opts]
+ * @param {{ commentText?: string, subtitleText?: string, subtitleOff?: boolean, secondPage?: boolean, subtitleRawCues?: Array<{from:number,to:number,content:string}> }} [opts]
  *   commentText：把夹具热评第一条的正文换成它（2026-11-02 护栏判据要喂一段带注入的评论）
  *   subtitleText：把夹具字幕正文换成它（同上，要真跑 sub 落盘 wrapped 那条）
  *   subtitleOff：返回空字幕轨（0.4.16 判据接缝，让 text 降级链走到 OCR / 兜底分支）
@@ -46,6 +46,7 @@ export async function startMockBili(opts = {}) {
       commentText: typeof opts.commentText === 'string' ? opts.commentText : '',
       subtitleText: typeof opts.subtitleText === 'string' ? opts.subtitleText : '',
       subtitleOff: opts.subtitleOff === true,
+      secondPage: opts.secondPage === true,
       subtitleRawCues: Array.isArray(opts.subtitleRawCues) ? opts.subtitleRawCues : null,
       // C07 通用成功夹具：仅在显式请求时启用，默认与旧响应逐字节一致
       dashAudio: opts.dashAudio === true,

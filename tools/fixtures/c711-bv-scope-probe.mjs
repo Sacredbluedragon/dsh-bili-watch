@@ -128,6 +128,23 @@ try {
   const pick = put(path.join(bound.dir, 'pick.txt'), 'picked')
   const changed = put(path.join(bound.dir, 'changed.txt'), 'before')
   const asr = put(path.join(unit, 'asr', `${bv}-p1-123-small-aabbccdd.txt`), `asr\n${ASR_CACHE_END}\n`)
+  const speechDir = path.dirname(asr)
+  const unproven = put(path.join(speechDir, `${bv}-p1-124-small-aabbccdd.txt`), `unbound\n${ASR_CACHE_END}\n`)
+  const replaced = put(path.join(speechDir, `${bv}-p1-125-small-aabbccdd.txt`), `before\n${ASR_CACHE_END}\n`)
+  const neighborAsr = put(path.join(speechDir, `${bv}-p2-126-small-aabbccdd.txt`), `P2 kept\n${ASR_CACHE_END}\n`)
+  // The old layout is still used, but scoped deletion requires the original byte-bound receipt.
+  recordBoundArtifacts(speechDir, [asr, replaced, neighborAsr].map(file => ({ name: path.basename(file), ...fileIdentity(file) })))
+  const replacedText = `edited\n${ASR_CACHE_END}\n`
+  assert.equal(Buffer.byteLength(replacedText), fs.statSync(replaced).size)
+  fs.writeFileSync(replaced, replacedText)
+  const speechLedger = path.join(speechDir, 'meta.json')
+  const preservedSpeech = [unproven, replaced, speechLedger, neighborAsr].map(file => [file, fs.readFileSync(file)])
+  const assertSpeechPreserved = (rows) => {
+    for (const [file, bytes] of rows) {
+      assert.ok(fs.existsSync(file), `旧 ASR 保护失效，非授权项被删除: ${nameOf(file)}`)
+      assert.deepEqual(fs.readFileSync(file), bytes, `旧 ASR 保护失效，非授权项被修改: ${nameOf(file)}`)
+    }
+  }
   const output = put(path.join(unit, `${bv}-p1-substrip.jpg`), 'rendered')
   recordBoundArtifacts(unit, [{ name: path.basename(output), ...fileIdentity(output) }])
   const unitMeta = path.join(unit, 'meta.json')
@@ -176,6 +193,10 @@ try {
   assert.ok(onDisk([scenes.image, asr, output]))
   fs.unlinkSync(corrupt)
   const partClear = await post('clear', { confirmed: true, tokens: [tokenOf(partPreview, p1)] })
+  assertSpeechPreserved(preservedSpeech)
+  assert.deepEqual(partEntry.contents.asr, [nameOf(asr)])
+  assert.ok(partEntry.contents.foreign.includes(nameOf(unproven)))
+  assert.ok(partEntry.contents.foreign.includes(nameOf(replaced)))
   checkRemoval(partClear, partEntry.members, [...productFiles(scenes), asr, output])
   assert.ok(onDisk([sourcePath, old.image, old.manifest, ...userFiles, unitMeta, peek.image, at.image]))
   out.part = { files: partClear.removed, bytes: partClear.bytes, sourceKept: fs.existsSync(sourcePath) }
@@ -184,7 +205,8 @@ try {
   const wholeEntry = whole.entries.find((entry) => entry.name === oldDir)
   const p2 = nameOf(path.dirname(peek.dir))
   const wholeClear = await post('clear', { confirmed: true, tokens: [tokenOf(whole, oldDir), tokenOf(whole, p2), tokenOf(whole, nameOf(at.dir))] })
-  checkRemoval(wholeClear, wholeEntry.members, [peek.image, peek.manifest, ...productFiles(at)])
+  assertSpeechPreserved(preservedSpeech.slice(0, 3))
+  checkRemoval(wholeClear, wholeEntry.members, [peek.image, peek.manifest, ...productFiles(at), neighborAsr])
   assert.ok(onDisk([sourcePath, old.image, old.manifest, ...userFiles, fresh, changed, unitMeta]))
   out.whole = { files: wholeClear.removed, bytes: wholeClear.bytes, scopes: ['unit', 'part', 'batch'] }
 

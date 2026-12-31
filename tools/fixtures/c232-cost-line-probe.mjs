@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import { fixtureDelivery } from './text-delivery-fixture-io.mjs'
 import { costOf, costProse, withCost } from '../../lib/cost-line.mjs'
 import { runCommandJson } from '../../lib/command-json.mjs'
 
@@ -29,42 +29,15 @@ try {
 
   // ② emitTextJson 真源码切片（起止只依赖被抽对象自身）
   const src = readFileSync(join(ROOT, 'tools', 'look.mjs'), 'utf8')
-  const mark = 'function emitTextJson(opts, payload) {'
-  const st = src.indexOf(mark)
-  const en = src.indexOf('\n}\n', st)
-  const body = src.slice(st + mark.length, en)
-  const base = { ok: true, source: 'text', text: '正文ABC', chars: 3 }
-  const payload = { ...base }
-  let printed = ''
-  const sandbox = {
-    String, JSON, Buffer,
-    console: { log: (s) => { printed = String(s) }, error: () => {} },
-    opts: { format: 'json', costT0: 1000, costCached: true },
-    payload,
-    costOf: (o) => costOf({ ...o, now: 3500 }),
-    scanInjection: () => [],
-    emitWarn: () => {}, labelOf: () => 'text', untrustedMeta: () => ({}),
-    payloadTextOf: (p) => String(p?.text ?? ''),
-    isAbsolute: () => false, join: () => '',
-    process: { cwd: () => '' }, mkdirSync: () => {}, writeFileSync: () => {},
-  }
-  vm.runInNewContext(`(function(opts, payload){${body}\n})(opts, payload)`, sandbox, { timeout: 3000 })
-  let parsed = null
-  try { parsed = JSON.parse(printed) } catch {}
-  result.emit = {
-    bodyLength: body.length,
-    parseOk: Boolean(parsed),
-    keys: parsed ? Object.keys(parsed).sort().join(',') : '',
-    baseIntact: parsed ? ['ok', 'source', 'text', 'chars'].every((k) => parsed[k] === base[k]) : false,
-    cost: parsed?.cost ?? null,
-    prose: printed.slice(0, 120),
-  }
-  // 反证：没给 costT0 时不许多出 cost 字段
-  const payload2 = { ...base }
-  let printed2 = ''
-  const sandbox2 = { ...sandbox, payload: payload2, opts: { format: 'json' }, console: { log: (s) => { printed2 = String(s) }, error: () => {} } }
-  vm.runInNewContext(`(function(opts, payload){${body}\n})(opts, payload)`, sandbox2, { timeout: 3000 })
-  result.emit.noStartHasCost = Object.prototype.hasOwnProperty.call(JSON.parse(printed2), 'cost')
+  const base={ok:true,source:'text',text:'正文ABC',chars:3}
+  const {store,emitText}=fixtureDelivery({costOf:o=>costOf({...o,now:3500})})
+  emitText({format:'json',costT0:1000,costCached:true},base)
+  const printed=store.logs[0],parsed=JSON.parse(printed)
+  result.emit={bodyLength:readFileSync(join(ROOT,'lib','text-delivery.mts'),'utf8').length,
+   parseOk:true,keys:Object.keys(parsed).sort().join(','),baseIntact:['ok','source','text','chars'].every(k=>parsed[k]===base[k]),
+   cost:parsed.cost,prose:printed.slice(0,120)}
+  emitText({format:'json'},base)
+  result.emit.noStartHasCost=Object.hasOwn(JSON.parse(store.logs[1]),'cost')
 
   // ③ 真包装层：frames/ocr 的 result.cost 要能穿过 json 出口，且既有键不变
   const origWrite = process.stdout.write

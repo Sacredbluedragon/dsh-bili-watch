@@ -1,3 +1,7 @@
+import {ProbeCache,interpretImport,importResult,observeGpu} from '../../lib/host-probes.mjs'
+import {downloadConflict} from '../../lib/download-action.mjs'
+import {beforeRecheck} from '../../lib/host-download-store.mjs'
+import {createRuntimeProbes} from '../../lib/host-runtime-probes.mjs'
 // 0.4.6 自审（2026-11-03 第二轮，DSH 22:36 派单）：审的是**上一轮那四条改动自己会怎么坏**。
 //
 // 用法：node tools/fixtures/deps-review-probe.mjs <E|F|G|H>
@@ -18,6 +22,8 @@ import { pyEnvPlan, pythonExecutable, resolveProjRoot } from '../../lib/py-env-p
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { panelBundleExports } from './panel-bundle-exports.mjs'
+import { dependencyPanelSnapshot } from '../../lib/dependency-panel.mjs'
 import { classifyCudaState, CUDA_STATES, cudaRowFacts } from '../../lib/cuda-dep.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -40,7 +46,7 @@ function sliceFn(src, sig) {
 }
 function newCtx(extra) {
   // C227-B：同 deps-guards-probe，补真平台别名，别用恒 true 的假桩把平台分支测没了。
-  const ctx = { process, isWin: () => process.platform === 'win32', isMac: () => process.platform === 'darwin', hostPlatform: () => process.platform, cudaRuntimeSupported: () => true, classifyCudaState, CUDA_STATES, cudaRowFacts, console, Date, JSON, Math, Number, String, Array, Object, Set, Promise, setTimeout, clearTimeout, ...extra }
+  const ctx = { downloadConflict,process, isWin: () => process.platform === 'win32', isMac: () => process.platform === 'darwin', hostPlatform: () => process.platform, cudaRuntimeSupported: () => true, classifyCudaState, CUDA_STATES, cudaRowFacts, console, Date, JSON, Math, Number, String, Array, Object, Set, Promise, setTimeout, clearTimeout, ...extra }
   ctx.globalThis = ctx
   return ctx
 }
@@ -170,49 +176,28 @@ if (section === 'E') {
 
 
 if (section === 'F') {
-  const cacheFn = sliceFn(src, 'function gpuCacheHit(cache, now, ttl, fresh) {')
-  // 2026-11-06 面板首屏：pyProbe 改 async / execFileP，桩与调用同步跟着改（否则 F 段拿 Promise 假绿）。
-  const probeFn = sliceFn(src, 'async function pyProbe(py, code, opts = {}) {')
-  const stub = `
-    globalThis.__calls = 0
-    const IMPORT_TTL_MS = 5 * 60 * 1000
-    const IMPORT_TTL_FAIL_MS = 30 * 1000
-    let importCache = {}
-    const statSync = () => ({ mtimeMs: 1 })
-    const execFileP = async () => {
-      globalThis.__calls++
-      const e = new Error('boom'); e.stderr = 'ImportError: no module'
-      return { ok: false, stdout: '', err: e }
-    }
-    const probeWhy = () => 'stub'
-    ${cacheFn}
-    ${probeFn}
-    globalThis.__r = (async () => {
-      const now = 1700000000000
-      const hot = { at: now - 1000, val: { deviceCount: 1 } }
-      const cold = { at: now - 10 * 60 * 1000, val: { deviceCount: 1 } }
-      const r1 = await pyProbe('/py.exe', 'import x')
-      const r2 = await pyProbe('/py.exe', 'import x')
-      const r3 = await pyProbe('/py.exe', 'import x', { fresh: true })
-      return {
-        hitFreshOff: gpuCacheHit(hot, now, 5 * 60 * 1000, false),
-        hitFreshOn: gpuCacheHit(hot, now, 5 * 60 * 1000, true),
-        hitCold: gpuCacheHit(cold, now, 5 * 60 * 1000, false),
-        hitEmpty: gpuCacheHit({ at: now, val: null }, now, 5 * 60 * 1000, false),
-        firstCached: r1.cached === true,
-        secondCached: r2.cached === true,
-        thirdCached: r3.cached === true,
-        calls: globalThis.__calls,
-      }
-    })()
-  `
-  const ctx = newCtx({})
-  try {
-    vm.runInNewContext(stub, ctx, { timeout: 5000 })
-  } catch (e) {
-    broken('沙箱 F 抛了 ' + e.message)
-  }
-  const r = await ctx.__r
+  let now=1000,pyCalls=0,gpuCalls=0
+  const savedNow=Date.now
+  let r
+  try{
+    Date.now=()=>now
+    const probes=createRuntimeProbes({
+      execFileP:async(file,args)=>{if(args[0]==='-L'){gpuCalls++;return {ok:true,stdout:'GPU 0: synthetic'}}
+        pyCalls++;return {ok:false,err:{stderr:'ImportError: no module'}}},
+      isWin:()=>true,cudaRuntimeSupported:()=>true,existsSync:()=>false,statSync:()=>({mtimeMs:1}),dirname,join,
+      readdirSync:()=>[],readEntries:()=>[],dirStat:()=>({bytes:0})
+    })
+    const plan={asr:{python:{found:false,selected:''},script:{selected:''}}}
+    const empty=await probes.gpuStatus(plan,{},false),hot=await probes.gpuStatus(plan,{},false)
+    const fresh=await probes.gpuStatus(plan,{},true)
+    now+=600000
+    const cold=await probes.gpuStatus(plan,{},false)
+    const r1=await probes.pyProbe('/py.exe','import x'),r2=await probes.pyProbe('/py.exe','import x'),r3=await probes.pyProbe('/py.exe','import x',true)
+    must(gpuCalls===3,'GPU 首探、fresh、过期应真探 3 次，实际 '+gpuCalls)
+    r={hitFreshOff:hot.cached===true,hitFreshOn:fresh.cached===true,hitCold:cold.cached===true,
+       hitEmpty:empty.cached===true,firstCached:r1.cached===true,secondCached:r2.cached===true,
+       thirdCached:r3.cached===true,calls:pyCalls}
+  }finally{Date.now=savedNow}
   if (!r) broken('没拿到结果 F')
   must(r.hitFreshOff === true, 'F/GPU：没传 fresh 且缓存未过期时应命中，实际 ' + r.hitFreshOff)
   must(r.hitFreshOn === false, 'F/GPU：传了 fresh 就必须跳过缓存，实际 ' + r.hitFreshOn)
@@ -227,11 +212,9 @@ if (section === 'F') {
 }
 
 if (section === 'G') {
-  const fn = sliceFn(src, 'function beforeRecheck(target, hooks = {}) {')
-  const ctx = newCtx({})
+  const ctx = newCtx({beforeRecheck})
   const stub = `
     let __reset = 0
-    ${fn}
     const hooks = { resetGpu: () => { __reset++ } }
     beforeRecheck('cuda', hooks)
     const afterCuda = __reset
@@ -260,46 +243,29 @@ if (section === 'G') {
 }
 
 if (section === 'H') {
-  const dropFn = sliceFn(src, 'function dropImportCacheUnder(cache, pys) {')
-  const conflictFn = sliceFn(src, 'function downloadConflict(target, running) {')
+  const dropFn = sliceFn(src,'function dropImportCacheUnder(pys)')
   const stub = `
+    const pythonProbes=new ProbeCache(()=>0,v=>({...v,cached:true}))
     ${dropFn}
-    ${conflictFn}
-    const P = 'D:\\\\deps\\\\.venv-asr\\\\Scripts\\\\python.exe'
-    const Q = 'D:\\\\deps\\\\.venv-ocr\\\\Scripts\\\\python.exe'
-    const cache = {}
-    cache[P + '|1|import faster_whisper'] = { ok: false }
-    cache[P + '|2|import faster_whisper'] = { ok: false }   // 同解释器不同 mtime：也该清
-    cache[Q + '|1|import rapidocr'] = { ok: false }
-    cache['D:\\\\deps\\\\.venv-asr\\\\Scripts\\\\python.exe.bak|1|x'] = { ok: false } // 兄弟路径，不该清
-    cache['D:\\\\other\\\\python.exe|1|x'] = { ok: false }
-    const n = dropImportCacheUnder(cache, [P])
-    globalThis.__r = {
-      n,
-      left: Object.keys(cache).sort(),
-      upperMiss: (() => {
-        const c2 = {}
-        c2['D:\\\\DEPS\\\\.venv-asr\\\\Scripts\\\\python.exe|1|x'] = { ok: false }
-        return dropImportCacheUnder(c2, ['D:\\\\deps\\\\.venv-asr\\\\Scripts\\\\python.exe'])
-      })(),
-      sepMiss: (() => {
-        const c3 = {}
-        c3['D:/deps/.venv-asr/Scripts/python.exe|1|x'] = { ok: false }
-        return dropImportCacheUnder(c3, ['D:\\\\deps\\\\.venv-asr\\\\Scripts\\\\python.exe'])
-      })(),
-      same: downloadConflict('asr', ['asr']),
-      allBlocksSingle: downloadConflict('ffmpeg', ['all']),
-      singleBlocksAll: downloadConflict('all', ['asr']),
-      free: downloadConflict('asr', []),
-    }
+    globalThis.__r=(async()=>{
+      const P='D:/deps/.venv-asr/Scripts/python.exe',Q='D:/deps/.venv-ocr/Scripts/python.exe'
+      const keys=[[P,1,'import faster_whisper'],[P,2,'import faster_whisper'],[Q,1,'import rapidocr'],[P+'.bak',1,'x'],['D:/other/python.exe',1,'x']]
+      const read=key=>pythonProbes.probe(JSON.stringify(key),false,async()=>({value:{ok:false},ttl:30000}))
+      for(const k of keys)await read(k)
+      const n=dropImportCacheUnder([P]),left=[]
+      for(const k of keys)if((await read(k)).cached)left.push(k.join('|'))
+      const upper='D:/DEPS/.venv-asr/Scripts/python.exe',sep=P.replaceAll('/',String.fromCharCode(92))
+      await read([upper,1,'x']);await read([sep,1,'x'])
+      dropImportCacheUnder([P])
+      const upperMiss=dropImportCacheUnder([P])
+      const sepMiss=dropImportCacheUnder([P])
+      if(!(await read([upper,1,'x'])).cached||!(await read([sep,1,'x'])).cached)throw Error('variant cleared')
+      return {n,left,upperMiss,sepMiss,same:downloadConflict('asr',['asr']),allBlocksSingle:downloadConflict('ffmpeg',['all']),singleBlocksAll:downloadConflict('all',['asr']),free:downloadConflict('asr',[])}
+    })()
   `
-  const ctx = newCtx({})
-  try {
-    vm.runInNewContext(stub, ctx, { timeout: 5000 })
-  } catch (e) {
-    broken('沙箱 H 抛了 ' + e.message)
-  }
-  const r = ctx.__r
+  const ctx=newCtx({ProbeCache})
+  vm.runInNewContext(stub,ctx,{timeout:5000})
+  const r=await ctx.__r
   if (!r) broken('没拿到结果 H')
   must(r.n === 2, 'H/清缓存：同一解释器两条（mtime 不同）都该清，应返回 2，实际 ' + r.n)
   must(r.left.length === 3, 'H/清缓存：应剩 3 条（另一个 venv + 兄弟路径 + 无关路径），实际 ' + r.left.length + '：' + JSON.stringify(r.left))
@@ -320,7 +286,6 @@ if (section === 'I') {
   const csrc = readFileSync(join(root, 'client.js'), 'utf8')
   const stub = `
     ${sliceFn(src, 'function cudaRowNa(gpu) {')}
-    ${sliceFn(csrc, 'function rowBusy(id, clickedId, downloading) {')}
     globalThis.__r = {
       naNotApplicable: cudaRowNa({ platformSupported: false }),
       naUnknownNoDll: cudaRowNa({ unknown: true, dllReady: false }),
@@ -339,7 +304,8 @@ if (section === 'I') {
       busyNoList: rowBusy('cuda', '', undefined),
     }
   `
-  const ctx = newCtx({})
+  const { rowBusy } = panelBundleExports(csrc,['rowBusy'])
+  const ctx = newCtx({rowBusy})
   try {
     vm.runInNewContext(stub, ctx, { timeout: 5000 })
   } catch (e) {
@@ -372,10 +338,47 @@ if (section === 'I') {
   must(r.busyOther === false, 'I/issue3-建议1：别的行不该被牵连禁用，实际 ' + r.busyOther)
   must(r.busyNoList === false, 'I：宿主没给 downloading 列表时不该禁用，实际 ' + r.busyNoList)
 
-  // 契约：/status 必须真的把这张表发出去，否则上面那条判据守的是死代码
-  // 0.4.8 C4a：活性表由 Set 改成 Map<target,{at,pid}>，取 .keys() 才仍是「只列目标名的字符串数组」。
-  // 断言仍是「/status 把活性表以 downloading 字段发出去」，只跟着改接线字面；形状由 C177 真跑守。
-  must(/downloading:\s*Array\.from\(DOWNLOADING\.keys\(\)\)/.test(src), 'I/契约：/status 没把 DOWNLOADING 以 downloading 字段发出去')
+  // index.js: live map -> readDownloading port -> shared dependency snapshot -> /status data spread.
+  // Keep the wiring anchors so a passing snapshot alone cannot hide a disconnected route.
+  must(/function readDownloading\(\)\s*\{\s*return new Map\(DOWNLOADING\)\s*\}/.test(src),
+    'I/契约：readDownloading 未读取当前宿主活性 Map')
+  const panelStart=src.indexOf('function panelDependencies(')
+  const panelEnd=src.indexOf('async function depRows(',panelStart)
+  const panelBody=src.slice(panelStart,panelEnd)
+  must(panelStart>=0&&panelEnd>panelStart&&/return dependencyPanelSnapshot\(\{[^}]*\breadDownloading\b/.test(panelBody),
+    'I/契约：宿主未把当前活性 Map 端口接给 dependencyPanelSnapshot')
+  const routeStart=src.indexOf('const dependencies=await panelDependencies(fresh,')
+  const routeBody=src.slice(routeStart,routeStart+3500)
+  must(routeStart>=0&&/return\s+sendJson\(res,\s*200,\s*\{[\s\S]*?data:\s*\{[\s\S]*?\.\.\.dependencies,/.test(routeBody),
+    'I/契约：/status 未直接展开现役共享快照')
+  // Real snapshot and real bundled rowBusy with controlled read-only ports.
+  // Two target names, non-name value objects; then replace the live map for the next status.
+  const active=new Map([['asr',{pid:1}],['cuda',{pid:2}]])
+  let reads=0
+  const plan={asr:{python:{found:false,selected:''},script:{found:true,selected:'script'}},ocr:{python:{found:false,selected:''},script:{found:true,selected:'ocr'}},model:{homes:['empty'],selected:'empty'}}
+  const ports={
+    DEPS:'d',OCR_IMPORT_CODE:'ocr',ESTIMATES:{},
+    resolveFfmpegInfo:async()=>({selected:null,attempts:[{source:'path',status:'missing'}],probeSeq:1}),
+    isBareCommand:()=>false,statSync:()=>({size:0}),existsSync:()=>false,join:(...a)=>a.join('/'),isWin:()=>true,maskAbs:s=>s,
+    pyEnv:()=>plan,modelRow:()=>({ok:false,detail:'partial',path:'x',size:3,state:'partial'}),dirStat:()=>({bytes:0}),
+    pyProbe:()=>{throw Error('missing Python must not spawn')},ytdlpVersion:async()=>'',venvOnlyPip:()=>false,
+    gpuStatus:async()=>({platformSupported:true,smiState:'error'}),cudaLibsBytes:()=>0,
+    credentialObservation:()=>({credential:{state:'unknown',exists:true},path:'x'}),readDownloadFails:()=>({}),readInstallResults:()=>({steps:{}}),
+    readBusyLock:()=>null,readDownloading:()=>{reads++;return new Map(active)},credResidueNow:()=>({present:false,locations:[]}),
+    deleteResidueOf:()=>({present:false,absentWhy:'absent'}),downloadGate:()=>({allowed:true,why:''}),deleteGate:()=>({allowed:false,why:'absent',residue:false}),
+    downloadBusyWhy:({downloading})=>downloading.size?'busy':'',deleteBusyWhy:()=>'',sanitizeWhy:s=>s,sanitizeDiagText:s=>s,
+  }
+  const first=await dependencyPanelSnapshot(ports,{fresh:false})
+  must(reads===1&&JSON.stringify(first.downloading)==='["asr","cuda"]',
+    'I/契约：真实快照未提供只含目标名的 downloading 数组：'+JSON.stringify(first.downloading))
+  must(rowBusy('asr','',first.downloading)&&rowBusy('cuda','',first.downloading)&&!rowBusy('ocr','',first.downloading),
+    'I/契约：真实面板未正确消费快照目标名')
+  active.clear();active.set('ocr',{pid:3})
+  const second=await dependencyPanelSnapshot(ports,{fresh:true})
+  must(reads===2&&JSON.stringify(second.downloading)==='["ocr"]'&&JSON.stringify(first.downloading)==='["asr","cuda"]',
+    'I/契约：新活性表未反映或旧快照被活表变更污染')
+  must(rowBusy('ocr','',second.downloading)&&!rowBusy('asr','',second.downloading)&&!rowBusy('cuda','',second.downloading),
+    'I/契约：实际面板未随新快照切换忙碌行')
 
   report('issue #23：仅平台不支持→不适用；unknown/not_detected/missing 均可手选且只有 missing 计缺；旧 noCard 不再直接判不适用；下载中禁用保持')
 }

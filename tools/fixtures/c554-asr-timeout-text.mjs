@@ -6,12 +6,12 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { TUNING_DEFS } from '../../lib/tuning.mjs'
 
-const SRC = fileURLToPath(new URL('../look.mjs', import.meta.url))
+const SRC = fileURLToPath(new URL('../../lib/local-media.mjs', import.meta.url))
 const source = readFileSync(SRC, 'utf8')
 const lines = source.split('\n')
 
 // 只从 cmdLocal 的函数体里取这一段，避免全文搜「转写: 开始」误命中别的入口。
-const start = lines.findIndex((l) => /^async function cmdLocal\(/.test(l))
+const start = lines.findIndex((l) => /^export async function cmdLocal\(/.test(l))
 const end = lines.findIndex((l, i) => i > start && /^}/.test(l))
 if (start < 0 || end < 0) throw new Error('找不到 cmdLocal 函数边界')
 
@@ -38,7 +38,7 @@ function runSegment(srcLines, seconds) {
     ffExec: () => {},
     existsSync: () => true,
     rmSync: () => {},
-    transcribeLocal: (...args) => { timeoutMs = args[2]?.timeoutMs ?? null; return { ok: true, text: '', chars: 0 } },
+    transcribeLocal: (...args) => { timeoutMs = args[3]?.timeoutMs ?? null; return { ok: true, text: '', chars: 0 } },
     localSourceVersion: () => ({ srcSize: 1, srcMtimeMs: 1 }),
     sameLocalSource: (a, b) => Boolean(a && b && a.srcSize === b.srcSize && a.srcMtimeMs === b.srcMtimeMs),
     out: {},
@@ -46,14 +46,14 @@ function runSegment(srcLines, seconds) {
   // 段里用到的名字都由 new Function 形参注入，函数体只留产品源码那一段，不另写一份实现。
   // transcribeLocal 是 async 调用，包一层 async 函数真跑整段。
   const run = new Function(
-    'tuning', 'asrR', 'track', 'join', 'cacheDir', 'mkdirSync', 'process', 'tag',
-    'abs', 'opts', 'findFfmpeg', 'ffExec', 'existsSync', 'rmSync', 'transcribeLocal', 'unitDirForTag',
-    'localSourceVersion', 'sameLocalSource', 'out',
+    'rt', 'asrR', 'join', 'cacheDir', 'mkdirSync', 'pid', 'tag',
+    'abs', 'opts', 'ffExec', 'existsSync', 'rmSync', 'transcribeLocal', 'unitDirForTag',
+    'localSourceVersion', 'sameLocalSource', 'out', 'messageOf',
     `return async function () {\n${segment}\n}`,
   )(
-    S.tuning, { ok: true }, S.track, S.join, S.cacheDir, S.mkdirSync, S.process, 'test-tag',
-    '/fake/input.mp4', { ffmpeg: null }, S.findFfmpeg, S.ffExec, S.existsSync, S.rmSync, S.transcribeLocal,
-    () => '/fake-cache/local-test-tag', S.localSourceVersion, S.sameLocalSource, S.out,
+    {tuning:S.tuning,track:S.track,findFfmpeg:S.findFfmpeg,readyStageText:{}}, { ok: true }, S.join, S.cacheDir, S.mkdirSync, ()=>42, 'test-tag',
+    '/fake/input.mp4', { ffmpeg: null }, S.ffExec, S.existsSync, S.rmSync, S.transcribeLocal,
+    () => '/fake-cache/local-test-tag', S.localSourceVersion, S.sameLocalSource, S.out, String,
   )
   return run().then(() => ({ tracks, timeoutMs, err: tracks.find((s) => s.includes('转写: fail')) || null })).catch((e) => ({ tracks, timeoutMs, err: String(e?.message || e) }))
 }
@@ -68,7 +68,7 @@ try {
   const hardIdx = lines.findIndex((l, i) => i >= start && i < end && /track\([`'"]\[track\] 转写: 开始/.test(l))
   if (hardIdx < 0) throw new Error('找不到转写开始文案的真赋值行')
   const mutated = lines.slice()
-  mutated[hardIdx] = "    track('[track] 转写: 开始（faster-whisper，最多等 4 分钟）…')"
+  mutated[hardIdx] = "    rt.track('[track] 转写: 开始（faster-whisper，最多等 4 分钟）…')"
   const r = await runSegment(mutated, 1800)
   out.perturb = { sec: 1800, startLine: r.tracks.find((s) => s.includes('转写: 开始')) ?? '', timeoutMs: r.timeoutMs, err: r.err || '' }
 } catch (e) {

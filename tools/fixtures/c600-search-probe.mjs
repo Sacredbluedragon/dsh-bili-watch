@@ -1,3 +1,4 @@
+import {trimForModel as trimHost} from '../../lib/host-delivery.mjs'
 /**
  * C600 取证夹具：search 的工具层落点必须是 <root>/_search/ 平铺，
  * 关键词不参与拼路径，其余命令（含 hot 的 _hot）落点不变。
@@ -50,7 +51,7 @@ try {
     mkdirSync(d, { recursive: true })
     return d
   }
-  const { trimForModel } = runOriginal(['searchResultDir', 'trimForModel'], {
+  const {persistHostOutput}=runOriginal(['searchResultDir','persistHostOutput'], {
     cacheDir: () => root,
     mkdirSync,
     join,
@@ -63,6 +64,7 @@ try {
     get TOOL_FILE_SEQ() { return seq },
     set TOOL_FILE_SEQ(v) { seq = v },
   })
+  const trimForModel=(s,tag,bv,json,opts)=>trimHost(s,tag,bv,json,{full:false,head:null,format:undefined,tuning:{toolTextCap:100,toolHead:50},warnLines:undefined,...opts},persistHostOutput)
   const long = '相'.repeat(500)
 
   // 场景1：单个 search —— 落 _search/，文件名不带关键词

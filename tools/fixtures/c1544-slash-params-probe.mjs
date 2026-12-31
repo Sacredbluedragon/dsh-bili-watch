@@ -33,7 +33,7 @@ delete process.env.BILI_WATCH_OUT
 const LOG = path.join(tmp, 'argv.log')
 process.env.BW_ARGV_LOG = LOG
 process.env.BW_INTERCEPT_LOOK = '1'
-process.env.NODE_OPTIONS = `--import ${href(path.join(PKG, 'tools/fixtures/c1544-argv-capture-preload.mjs'))}`
+process.env.NODE_OPTIONS = `${process.env.DOT_GATE_ALLOW ? (process.env.NODE_OPTIONS || '')+' ' : ''}--import ${href(path.join(PKG, 'tools/fixtures/c1544-argv-capture-preload.mjs'))}`
 
 const readLines = () => {
   try {

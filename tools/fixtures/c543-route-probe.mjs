@@ -7,15 +7,16 @@
 //   ⑤ -352 走固定受限短语、与其余 unknown 不同、不引导重扫；
 //   ⑥ 路由最外层 catch 兜底异常只回固定短语，不拼 message、不泄本机路径/凭证字段。
 // 手法：用 new Function 抠出 index.js 的 loginCheckOnce 函数体 + 路由 catch 块，
-//   注入受控的 readCred/resolveCredPath/biliJget/biliHeadersFor/classify* 桩。
+//   注入受控的 readCred/resolveCredPath/biliJget/biliHeadersFor 桩与真实 import 的 checkHostLogin。
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { sanitizeLoginLogMessage } from '../../lib/diag.mjs'
+import { panelActions } from '../../lib/host-panel-actions.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const SRC = readFileSync(join(ROOT, 'index.js'), 'utf8')
+const HOST_SRC = readFileSync(join(ROOT, 'lib', 'login-host.mjs'), 'utf8')
 
 // 抠出 loginCheckOnce 函数体（从声明到下一个顶层函数/注释锚点）。
 function extractFn(src) {
@@ -45,42 +46,25 @@ function extractFn(src) {
 }
 const FN = extractFn(SRC)
 
-// 抠出路由 catch 块：从 login/check 分支里 `r = await loginCheckOnce()` 之后的 catch (e) {…}。
-function extractRouteCatch(src) {
-  const branch = src.indexOf('/api/bili-watch/login/check')
-  if (branch < 0) throw new Error('找不到 login/check 分支')
-  const ai = src.indexOf('r = await loginCheckOnce()', branch)
-  if (ai < 0) throw new Error('找不到 loginCheckOnce 调用')
-  const ci = src.indexOf('catch (e) {', ai)
-  if (ci < 0) throw new Error('找不到路由 catch')
-  let depth = 0
-  let end = -1
-  for (let k = ci; k < src.length; k++) {
-    if (src[k] === '{') depth++
-    else if (src[k] === '}') { depth--; if (depth === 0) { end = k + 1; break } }
-  }
-  if (end < 0) throw new Error('路由 catch 块没闭合')
-  return src.slice(ci, end)
-}
-const CATCH_BLOCK = extractRouteCatch(SRC)
+// 路由异常处理现在由实际 panelActions.loginCheck 直接执行。
 
 // 检查面：从产品源码抽 CRED_FAIL_WHY，不另抄一份。
-//   这份表既注入给从 index.js 抠出的 loginCheckOnce（它就是产品真正在用的表），
+//   此表从真实生成的 lib/login-host.mjs 抽取；不注入判断，checkHostLogin 自己使用产品表。
 //   也是夹具回报的产品侧短语。判据侧另有一份独立硬写的期望短语（verify.mjs C543），
 //   两边比对才能抓到「产品表内容被改坏」——夹具自己抄一份就会变成假绿。
 //   A-2：花括号配平定位表尾，不用跨行非贪婪正则；抽不到/不闭合/空表一律 throw。
 const CRED_FAIL_WHY = (() => {
-  const at = SRC.indexOf('const CRED_FAIL_WHY = {')
+  const at = HOST_SRC.indexOf('const CRED_FAIL_WHY = {')
   if (at < 0) throw new Error('产品源码里找不到 CRED_FAIL_WHY 表')
-  const open = SRC.indexOf('{', at)
+  const open = HOST_SRC.indexOf('{', at)
   let depth = 0
   let end = -1
-  for (let k = open; k < SRC.length; k++) {
-    if (SRC[k] === '{') depth++
-    else if (SRC[k] === '}') { depth--; if (depth === 0) { end = k; break } }
+  for (let k = open; k < HOST_SRC.length; k++) {
+    if (HOST_SRC[k] === '{') depth++
+    else if (HOST_SRC[k] === '}') { depth--; if (depth === 0) { end = k; break } }
   }
   if (end < 0) throw new Error('CRED_FAIL_WHY 表没闭合')
-  const body = SRC.slice(open + 1, end)
+  const body = HOST_SRC.slice(open + 1, end)
   const out = {}
   // 兼容键名带引号/不带引号、单行/多行、尾逗号；值只认单引号字符串（产品表就是）。
   for (const m of body.matchAll(/(?:'([^']+)'|"([^"]+)"|([\w-]+))\s*:\s*'([^']*)'/g)) {
@@ -96,20 +80,25 @@ function makeLoginCheckOnce(deps) {
   const LOGIN_NAV = 'https://api.bilibili.com/x/web-interface/nav'
   const fn = new Function(
     'readCred', 'resolveCredPath', 'biliJget', 'biliHeadersFor',
-    'classifyLoginResponse', 'classifyLoginError', 'UA', 'REF', 'LOGIN_ANON_HEADERS', 'LOGIN_NAV', 'CRED_FAIL_WHY',
+    'checkHostLogin', 'UA', 'REF', 'LOGIN_ANON_HEADERS', 'LOGIN_NAV',
     `${FN}\nreturn loginCheckOnce`,
   )
-  return fn(readCred, resolveCredPath, biliJget, biliHeadersFor, classifyLoginResponse, classifyLoginError, UA, REF, LOGIN_ANON_HEADERS, LOGIN_NAV, CRED_FAIL_WHY)
+  return fn(readCred, resolveCredPath, biliJget, biliHeadersFor, checkHostLogin, UA, REF, LOGIN_ANON_HEADERS, LOGIN_NAV)
 }
 
 function makeRouteCatch(throwFn, logger) {
-  const ctx = { logger }
-  const fn = new Function('__lc', 'ctx', 'sanitizeLoginLogMessage', `async function routeCheck(){ let r; try { r = await __lc() } ${CATCH_BLOCK} return r }; return routeCheck`)
-  return fn(throwFn, ctx, sanitizeLoginLogMessage)
+  const action=panelActions({loginCheck:throwFn,warn:message=>logger.warn(message)}).loginCheck
+  return async ()=>{
+    let result, status
+    await action({body:{},url:new URL('http://127.0.0.1/api/bili-watch/login/check'),send:(code,body)=>{status=code;result=body}})
+    if(status!==200 || !result) throw Error('真实 loginCheck action 未返回 200')
+    return result
+  }
 }
 
 // 真 import 公共判断（同一份，验证三态共用）。
 const { classifyLoginResponse, classifyLoginError } = await import(pathToFileURL(join(ROOT, 'lib', 'login-check.mjs')).href)
+const { checkHostLogin } = await import(pathToFileURL(join(ROOT, 'lib', 'login-host.mjs')).href)
 
 const UA = 'probe-ua'
 const REF = 'https://www.bilibili.com/'

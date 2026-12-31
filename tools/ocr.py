@@ -71,7 +71,22 @@ def main():
     if engine is None:
         return 3
 
-    if os.path.isdir(src):
+    if "--ordered-list" in sys.argv[2:]:
+        # Private Node snapshot. Never enumerate or sort it, including on errors.
+        try:
+            with open(os.path.join(src, "ocr-order.json"), encoding="utf-8") as handle:
+                names = json.load(handle)
+            if not isinstance(names, list) or not all(
+                isinstance(n, str) and n and n not in (".", "..") and
+                not any(c in n for c in ("/", "\\", ":")) and not any(ord(c) < 32 for c in n)
+                for n in names
+            ):
+                raise ValueError("invalid image name list")
+            files = [os.path.join(src, n) for n in names]
+        except (ValueError, OSError) as exc:
+            print("[ocr] 无法读取有序名单：%s" % exc, file=sys.stderr)
+            return 2
+    elif os.path.isdir(src):
         files = sorted(
             os.path.join(src, f)
             for f in os.listdir(src)
@@ -95,6 +110,8 @@ def main():
     for f in files:
         item_failed = False
         try:
+            if not os.path.isfile(f):
+                raise FileNotFoundError(os.path.basename(f))
             lines = recognize(engine, kind, f)
             if not lines:
                 empty += 1

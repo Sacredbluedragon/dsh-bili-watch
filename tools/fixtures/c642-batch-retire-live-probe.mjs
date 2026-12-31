@@ -1,3 +1,4 @@
+import {businessPorts,board} from './bv-fixture-ports.mjs'
 /**
  * C642/C643/C644/C645 取证夹具：件 C 生产接线 + 件 D at 口径（DSH 20261210-1023/1148）。
  *
@@ -6,7 +7,7 @@
  * 另真 import lib 函数做四类生产者正例、at/mtime 相反场景、verifyBatch 反向实验。
  * stdout 一行 C642_LIVE_JSON=<json>。
  */
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync, truncateSync, statSync, readFileSync, readdirSync, renameSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, utimesSync, truncateSync, statSync, readFileSync, readdirSync, renameSync, lstatSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -22,6 +23,9 @@ const { CACHE_MARK } = await import(pathToFileURL(join(ROOT, 'lib/consts.mjs')).
 const { writeManifest, readManifest, ledgerFilesOf, listJpgs, frameFilesToKeep } = await import(pathToFileURL(join(ROOT, 'lib/frames.mjs')).href)
 const { resolveStep, atDirTag, framesCacheHit } = await import(pathToFileURL(join(ROOT, 'lib/media.mjs')).href)
 const { frameMembers, countAccepted } = await import(pathToFileURL(join(ROOT, 'lib/frame-members.mjs')).href)
+const { frameView } = await import(pathToFileURL(join(ROOT, 'lib/frame-view.mjs')).href)
+const { selectedCid,batchProof } = await import(pathToFileURL(join(ROOT,'lib/frame-source.mjs')).href)
+const { hashesOf } = await import(pathToFileURL(join(ROOT,'lib/save-frames.mjs')).href)
 // 抠 look.mjs 的 grabFrames 真函数体跑 at 分支（同 c641 夹具机制），验写侧分流一致。
 const lookSrc = readFileSync(join(ROOT, 'tools', 'look.mjs'), 'utf8')
 function fnBody(src, name) {
@@ -37,8 +41,9 @@ function fnBody(src, name) {
   return body
 }
 function makeGrabAt(d, { times }) {
-  const atMembers = frameMembers('at', { times })
   const stubs = {
+    selectedCid,batchProof,hashesOf,lstatSync,mkdtempSync,tmpdir:()=>d,
+    selectedMedia: async (_bv,_v,_mp4,dest)=>{const bytes=Buffer.from('synthetic source');writeFileSync(dest,bytes);return {retained:false,hash:createHash('sha256').update(bytes).digest('hex')}},
     tuning: () => ({ maxFrames: 1000 }),
     viewOf: async () => ({ dur: 60, aid: 1, cid: 1, p: 1 }),
     parseAtTimes: () => times,
@@ -56,17 +61,17 @@ function makeGrabAt(d, { times }) {
     waitManifest: async () => null, sleep: async () => {},
     provableNamesIn: () => new Set(),
     readdirSync: (p, opt) => (opt && opt.withFileTypes ? [] : readdirSync(p)),
-    rmSync: () => {}, basename: (s) => String(s).split(/[\\/]/).pop(),
+    rmSync, basename: (s) => String(s).split(/[\\/]/).pop(),
     unlinkSync: () => {}, existsSync, statSync,
     mkdirSync: (p, o) => mkdirSync(p, o),
     say: () => {}, jget: async () => ({ data: { durl: [{ url: 'http://fake' }] }, track: () => {} }),
     findFfmpeg: () => '/fake/ffmpeg', FFMPEG_HINT: 'fake',
     ensureSourceMp4: async () => {}, downloadTo: async () => {},
     // at 入口的 frameFilesToKeep 必须认 at 时刻名（f_7m40s.jpg），否则 produced 过滤后为空、抛「抽帧没产出」。
-    frameFilesToKeep: (_bv, names) => names.filter((n) => atMembers.accept(n)),
+    frameFilesToKeep,
     appendLedger: () => {}, sceneTimes: () => ({ ok: false, times: [], why: 'stub' }),
     pickEvenly: () => [],
-    frameMembers, countAccepted, ledgerFilesOf,
+    frameMembers, countAccepted, frameView, ledgerFilesOf,
     // Astra 1502：三入口写出后调 recordFrameBindings 登记账本；行为回归夹具注入 no-op 桩。
     recordFrameBindings: () => {},
     randomBytes: (n) => Buffer.alloc(n, 0x61), renameSync: (a, b) => {},
@@ -78,9 +83,7 @@ function makeGrabAt(d, { times }) {
       const later = new Date(Date.now() + 60000); utimesSync(out, later, later)
     }, ffTimeoutMs: () => 1000,
   }
-  const keys = Object.keys(stubs)
-  const body = fnBody(lookSrc, 'grabFrames') + '\nreturn { grabFrames }'
-  return new Function(...keys, body)(...keys.map((k) => stubs[k])).grabFrames
+  return businessPorts(stubs).grabFrames
 }
 const { verifyBatch } = await import(pathToFileURL(join(ROOT, 'lib/batch-retire.mjs')).href)
 const { lockState } = await import(pathToFileURL(join(ROOT, 'lib/locks.mjs')).href)

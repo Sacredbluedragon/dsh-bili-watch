@@ -48,7 +48,9 @@ try {
   out.rootAsrUntouched = !existsSync(join(root, 'asr'))
 
   // 接线层：look.mjs 旧落点写法消失，新函数调用到位
-  const src = readFileSync(LOOK, 'utf8')
+  const look = readFileSync(LOOK, 'utf8')
+  const generic=readFileSync(join(ROOT,'lib','generic-media.mjs'),'utf8')
+  const src=[look,generic,...['local-media','nonbv-speech','nonbv-frames','nonbv-io'].map(n=>readFileSync(join(ROOT,'lib',n+'.mjs'),'utf8'))].join('\n')
   out.oldAsrGone = !/join\(cacheDir\(\),\s*['"]asr['"]\)/.test(src)
   out.oldFramesDlGone = !/['"]frames-dl['"]/.test(src)
   out.oldAudioDlGone = !/['"]audio-dl['"]/.test(src)
@@ -58,7 +60,7 @@ try {
   out.callsUnitForTag = (src.match(/unitDirForTag\(cacheDir\(\),\s*tag\)/g) || []).length >= 2
   // 1850（生命周期分离）：源落本次独占的 source/<runId>/，两处下载分支都要登记它；
   //   帧落可复用的 frames/<step>s/ 并作为 outDir 传给 grabFramesLocal；不再登记单元根。
-  out.callsGenSource = (src.match(/trackSource\(genSourceDir\(cacheDir\(\),\s*tag,\s*runId\)\)/g) || []).length >= 2
+  out.callsGenSource = /trackSource\(genSourceDir\(cacheDir\(\),\s*tag,\s*genRunId\(\)\)\)/.test(generic) && (generic.match(/const outDir = openGenericSource\(rt,\s*tag,\s*opts\)/g)||[]).length===2
   // 返修后帧目录名与 manifest step 同源：先 resolveStep 得 useStep，framesOut 与 grabFramesLocal 共用它。
   out.callsGenFrames = /grabFramesLocal\([^)]*outDir:\s*framesOut/.test(src)
     && /genFramesDir\(cacheDir\(\),\s*tag,\s*useStep\)/.test(src)

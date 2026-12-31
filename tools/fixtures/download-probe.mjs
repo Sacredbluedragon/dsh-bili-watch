@@ -8,7 +8,8 @@
 //   任何一支被搬丢都不会在基线上留下痕迹。把它搬进 lib/media.mjs 时，
 //   上限文案还从写死的「512 MB」改成由 maxBytes 算出来——这里顺手把「上限=2 MB」钉住。
 import http from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -100,6 +101,54 @@ await run('net', 'http://127.0.0.1:1/x', {
   r.partLeft = existsSync(`${dest}.part`) || existsSync(`${dest}.part.${process.pid}`)
   r.destStillDir = existsSync(dest)
   out.renameFail = r
+}
+
+// A rejected response must not keep draining a slow peer; inspect the peer, not just elapsed CLI time.
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+const watched = new Map()
+const lifecycleServer = http.createServer((req, res) => {
+  const kind = req.url.slice(1)
+  if (kind === 'truncated') {
+    res.writeHead(200, {'content-type':'video/mp4'})
+    res.write(Buffer.alloc(65536))
+    setTimeout(() => res.destroy(), 35)
+    return
+  }
+  const row = { closed:false, eof:false, bytes:0 }
+  watched.set(kind, row)
+  res.writeHead(kind === 'http' ? 503 : 200, {'content-type':kind === 'type' ? 'text/html' : 'video/mp4',
+    ...(kind === 'head' ? {'content-length':8000000} : {})})
+  res.write(Buffer.alloc(1024)); row.bytes += 1024
+  const timer = setInterval(() => { res.write(Buffer.alloc(1024)); row.bytes += 1024 }, 20)
+  res.once('close', () => { row.closed = true; clearInterval(timer) })
+})
+await new Promise(resolve => lifecycleServer.listen(0, '127.0.0.1', resolve))
+const lifecycleBase = 'http://127.0.0.1:'+lifecycleServer.address().port
+try {
+  for (const [kind, pattern] of [['http', /HTTP 503/], ['type', /text\/html/], ['head', /Content-Length 8000000 B/]]) {
+    const path = join(dir, 'slow-'+kind)
+    await assert.rejects(downloadTo(lifecycleBase+'/'+kind, path, {maxBytes:1024*1024}), pattern)
+    const row = watched.get(kind)
+    for (let i=0; i<60 && !row.closed; i++) await pause(10)
+    assert.equal(row.closed, true, 'rejected '+kind+' response kept streaming')
+    assert(!existsSync(path))
+  }
+  const path = join(dir,'trunc')
+  writeFileSync(path, 'old')
+  await assert.rejects(downloadTo(lifecycleBase+'/truncated',path,{maxBytes:4096}), error =>
+    !/下载太大/.test(error.message) && /terminated|abort|socket|premature close/i.test(error.message))
+  assert.equal(readFileSync(path,'utf8'),'old')
+  const part = path+'.part.'+process.pid
+  writeFileSync(part,'other transfer')
+  await assert.rejects(downloadTo(base+'/ok',path), {code:'EEXIST'})
+  assert.equal(readFileSync(part,'utf8'),'other transfer')
+  assert.equal(readFileSync(path,'utf8'),'old')
+  unlinkSync(part)
+  await downloadTo(base+'/ok',path,{maxBytes:2048})
+  assert.equal(statSync(path).size,2048)
+} finally {
+  lifecycleServer.closeAllConnections()
+  await new Promise(resolve => lifecycleServer.close(resolve))
 }
 
 server.close()

@@ -19,6 +19,13 @@ const fakeUv = c.feedback === 'uv' || c.feedback === 'dll'
 const root = process.env.K5_ROOT
 if (!root || !isAbsolute(root) || !basename(root).startsWith('k5-installer-') ||
     resolve(process.argv[1]) !== join(root, 'scripts', 'fetch-deps.mjs')) throw Error('isolated copy required')
+const win=(c.platform??'win32')==='win32'
+const uvExe=join(root,'bin',win?'uv.EXE':'uv')
+const basePy=join(root,'bin','python')
+const managedPy=kind=>join(root,'dep','.venv-'+kind,win?'Scripts':'bin',win?'python.exe':'python')
+const asrPy=managedPy('asr'),ocrPy=managedPy('ocr')
+const prefix=['-I','-B','-X','utf8','-c']
+const exact=(actual,expected)=>actual.length===expected.length&&actual.every((v,i)=>v===expected[i])
 // Node on Windows needs the real SystemRoot to initialize; hide it before loading the installer.
 process.env.SystemRoot = join(root,'sys')
 const dry = process.argv.includes('--dry-run'), events = []
@@ -42,9 +49,12 @@ for (const name of ['writeFileSync','appendFileSync','renameSync','copyFileSync'
   fs[name] = (p,...rest) => {
     if (!inside(p) || (['renameSync','copyFileSync'].includes(name) && !inside(rest[0])) ||
         (dry && !(name === 'openSync' && rest[0] === 'r'))) return deny('write:' + name)
-    // 下载反馈样本只允许释放本轮自建的安装锁，拒绝所有产品清理分支。
-    if (c.feedback && ['rmSync','unlinkSync'].includes(name) &&
-        (resolve(p) !== join(root, '.fetch-deps.lock') || rest[0]?.recursive)) return deny('feedback-delete:' + name)
+    // 下载反馈只许释放本轮安装锁，以及 UV 失败后 get-pip 受控失败的自建进度标记。
+    if (c.feedback && ['rmSync','unlinkSync'].includes(name)) {
+      const owned=resolve(p)===join(root,'.fetch-deps.lock')||
+        (c.feedback==='uv'&&resolve(p)===join(root,'dep','.download-part.json')&&fs.existsSync(p))
+      if(!owned||rest[0]?.recursive)return deny('feedback-delete:'+name)
+    }
     return orig(p,...rest)
   }
 }
@@ -69,20 +79,36 @@ const stub=(status=0,stdout='')=>({status,stdout,stderr:'',signal:null})
 cp.spawnSync = (cmd,args,opts={}) => {
   if (['where','which'].includes(cmd)) {
     record('which:'+args[0],opts,args)
-    if (fakeUv && args[0] === 'uv') return stub(0,join(root,'bin','uv'))
+    if (fakeUv && args[0] === 'uv') return stub(0,uvExe)
     return args[0] === 'nvidia-smi' ? stub(0,join(root,'bin','nvidia-smi')) : stub(1)
   }
-  if (fakeUv && cmd === join(root,'bin','uv') && args[0] === 'python' && args[1] === 'find') {
-    record('uv-python-find',opts,args);return stub(0,join(root,'bin','python'))
+  if (fakeUv && cmd === uvExe && exact(args,['python','find','3.12'])) {
+    record('uv-python-find',opts,args);return stub(0,basePy)
   }
   if (cmd === 'reg' && args[0] === 'query') { record('reg',opts,args); return stub(1) }
   if (basename(cmd) === 'nvidia-smi' && args[0].startsWith('--query-gpu=')) {
     record('gpu',opts,args);return stub(0,c.hardware === false ? '500.0, 4096 MiB' : '530.0, 4096 MiB')
   }
-  if (inside(cmd) && args[0] === '-c' && args[1].includes('sys.version_info')) {
+  if (cmd===basePy && exact(args,['-B','-X','utf8','-c',"import sys;print('%d.%d'%sys.version_info[:2])"])) {
     record('python',opts,args);return stub(0,'3.12')
   }
-  if (inside(cmd) && args[0] === '-B' && args[1] === '-c') { record('import',opts,args); events.at(-1).venv=cmd.match(/\.venv-(?:asr|ocr)/)?.[0];return stub() }
+  if (cmd===asrPy || cmd===ocrPy) {
+    const venv=cmd===asrPy?'asr':'ocr',target=join(root,'dep','.venv-'+venv)
+    const check='import os,sys;assert sys.prefix!=sys.base_prefix and os.path.samefile(sys.prefix,sys.argv[1]) and (3,10)<=sys.version_info[:2]<=(3,14)'
+    if(exact(args,[...prefix,check,target])) {
+      record('prefix',opts,args);events.at(-1).venv='.venv-'+venv;return stub()
+    }
+    const code=args[5]||''
+    if(exact(args,[...prefix,code])&&(venv==='asr'?code==='import faster_whisper':code.includes('rapidocr_onnxruntime')&&code.includes('"rapidocr"')&&code.includes('__import__(m)'))) {
+      record('import',opts,args);events.at(-1).venv='.venv-'+venv;return stub()
+    }
+    if(exact(args,['-I','-B','-X','utf8','-m','pip','--version'])) {
+      record('pip-check',opts,args);return fakeUv?stub(1):stub(0,'fixture pip')
+    }
+    if(c.feedback==='uv'&&cmd===asrPy&&exact(args,['-I','-B','-m','ensurepip','--upgrade'])) {
+      record('ensurepip',opts,args);return stub(1)
+    }
+  }
   if(c.target==='ffmpeg' && inside(cmd) && ['ffmpeg','ffprobe'].includes(basename(cmd)) && args.length===1 && args[0]==='-version'){
     const tool=basename(cmd);record('version',opts,args);events.at(-1).tool=tool
     return {...stub(tool==='ffmpeg' ? c.verRc : 0,'fixture-version\nsecond line'),stderr:'fixture-loader-error'}
@@ -98,10 +124,17 @@ cp.spawnSync = (cmd,args,opts={}) => {
   return deny('sync:'+basename(cmd))
 }
 cp.spawn = (cmd,args,opts={}) => {
-  const kind = fakeUv && cmd === join(root,'bin','uv') && args[0] === 'pip' && args[1] === 'install' ? 'uv-pip' :
-    args[0] === '-m' && args[1] === 'pip' && args[2] === 'install' && inside(cmd) ? 'pip' :
+  const kind = fakeUv && cmd === uvExe && exact(args.slice(0,4),['pip','install','--python',asrPy]) ? 'uv-pip' :
+    (cmd===asrPy||cmd===ocrPy)&&exact(args.slice(0,5),['-I','-B','-m','pip','install']) ? 'pip' :
     args[0] === '-c' && args[1]?.includes('snapshot_download') && inside(cmd) ? 'model' :
     /^curl(?:\.exe)?$/i.test(basename(cmd)) && args.includes('-o') ? 'curl' : ''
+  if(c.feedback&&kind==='curl'){
+    // D retries the UV failure via pip bootstrap. Simulate only exact public
+    // get-pip URL and an owned partial file; no download or artifact is created.
+    const out=args[args.indexOf('-o')+1]
+    if(c.feedback!=='uv'||!inside(out)||resolve(out)!==join(root,'dep',basename(out))||
+       !/^\.get-pip-[\w-]+\.py\.part$/.test(basename(out))||args.at(-1)!=='https://bootstrap.pypa.io/get-pip.py')return deny('feedback-curl')
+  }
   if(c.archive && kind==='curl'){
     const out=args[args.indexOf('-o')+1];if(!inside(out))return deny('archive-output');fs.writeFileSync(out,'fixture')
   }

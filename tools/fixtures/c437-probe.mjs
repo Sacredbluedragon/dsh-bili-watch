@@ -1,3 +1,5 @@
+import {trimForModel as trimHost,splitNextStep,projectCompletion as realProjection} from '../../lib/host-delivery.mjs'
+import {sanitizeDiagText,collectSecretValues} from '../../lib/diag.mjs'
 // C437 取证夹具：真编译产品 lookup+splitNextStep+trimForModel，桩 runLook 回放真跑 fixture。
 // 判据 spawnSync 本脚本取 JSON 后下断言；形状全部由产品函数体产出，夹具不拼 parts。
 import { readFileSync } from 'node:fs'
@@ -21,17 +23,17 @@ function fnBody(src, name) {
   return (isAsync ? 'async ' : '') + [startLine, ...lines.slice(start + 1, end + 1)].join('\n')
 }
 const NEXT_STEP_PREFIX = '▶ 下一步：'
-const prelude = fnBody(keys, 'cutCp')
-const runLook = async () => ({ code: 1, err, out, ms: 1 })
-const body = prelude + '\n' + ['splitNextStep','lookup','trimForModel'].map((n) => fnBody(src, n)).join('\n') +
-  '\nreturn { splitNextStep, lookup, trimForModel }'
-const { lookup, trimForModel } = new Function('runLook','SLASH_COMMAND_NAMES','writeLastRun','extractWrittenPath',
-  'suggestFlag','NEXT_STEP_PREFIX','toolTextCap','toolTextHead','videoDir','join','writeFileSync','TOOL_FILE_SEQ','readTuning','sanitizeWhy', body)(
-  runLook, SLASH_COMMAND_NAMES, () => {}, () => null,
-  (x) => String(x), NEXT_STEP_PREFIX, () => 2000, () => 800, () => '/tmp/c437-probe',
-  (a, b) => a + '/' + b, () => {}, 0, () => ({ toolTextCap: 2000, toolHead: 800 }), (x) => String(x)
-)
-const r = await lookup({ command: 'text', bv: 'BV17x411c7mD', positionals: [], extra: ['--p','1','--fast'] })
+// Preserve the original independent long-preview experiment: defer only the diagnostic
+// redaction/clip, exactly as the original identity stub tested the frozen
+// long transcript. A second call checks the unmodified, normal production projection.
+const project=new Function('splitNextStep','collectSecretValues','sanitizeWhy',
+  'return ('+realProjection.toString()+')')(splitNextStep,collectSecretValues,s=>String(s))
+const raw={code:1,out,err,ms:1}, argv=['text','BV17x411c7mD','--p','1','--fast']
+const args=[raw,{command:'text',argv}]
+const actual=realProjection(...args)
+if(actual.ok!==false||!actual.text.includes('退出码 1')||!actual.text.includes('frames BV17x411c7mD'))throw Error('actual production failure projection lost exit or action')
+const r=project(...args)
+const trimForModel=(s,t,b,j,o)=>trimHost(s,t,b,j,{tuning:{toolTextCap:2000,toolHead:800},...o},()=>{throw Error('noPersist attempted a write')})
 const combined = String(r && r.text || '')
 const trimmed = trimForModel(combined, 'text', 'BV17x411c7mD', false, { head: 800, noPersist: true })
 const head800 = [...trimmed].slice(0, 800).join('')

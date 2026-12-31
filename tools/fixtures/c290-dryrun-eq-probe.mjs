@@ -119,7 +119,7 @@ try {
   }
   copyFileSync(join(ROOT, 'package.json'), join(tree, 'package.json'))
   const treeLook = join(tree, 'tools', 'look.mjs')
-  const cliPath = join(tree, 'tools', 'cli-io.mjs')
+  const cliPath = join(tree, 'lib', 'cli-io.mjs')
   const NEW = 'const flag = (name) => flagFromArgv(argv, name)'
   const OLD = 'const flag = (name) => argv.includes(`--${name}`)'
   const src = readFileSync(cliPath, 'utf8')

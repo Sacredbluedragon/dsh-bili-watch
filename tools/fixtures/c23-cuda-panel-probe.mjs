@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { panelBundleExports } from './panel-bundle-exports.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
@@ -102,6 +103,7 @@ function makeHost(initialStatus) {
       if (i === 0) setSt = set
       return [hookStore[i], set]
     },
+    useReducer(reducer, init) { const [v,set]=this.useState(init);return [v,a=>set(prev=>reducer(prev,a))] },
     useRef(init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = { current: init }; return hookStore[i] },
     useMemo(fn) { hookIdx++; return fn() },
     useCallback(fn) { const i = hookIdx++; callbacks.push(fn); return fn },
@@ -115,12 +117,13 @@ function makeHost(initialStatus) {
     location: { href: 'http://127.0.0.1:3080/', origin: 'http://127.0.0.1:3080' },
     addEventListener() {}, removeEventListener() {},
     confirm: () => true,
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
   }
   const documentStub = {
     head: { appendChild() {} },
     createElement: () => ({ textContent: '', setAttribute() {}, appendChild() {}, remove() {} }),
     querySelector: () => null,
-    body: { appendChild() {} },
+    body: { appendChild() {} }, documentElement: {},
   }
   const stubFetch = async (url, init = {}) => {
     const path = String(url).replace(/^https?:\/\/[^/]+/, '')
@@ -146,11 +149,11 @@ function makeHost(initialStatus) {
   const throws = []
   let exported = null
   try {
-    const fn = new Function(
-      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController',
-      `${SRC}\n;return { canDownloadRow, missingDeps }`,
-    )
-    exported = fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, () => 0, () => {}, globalThis.AbortController)
+    exported=panelBundleExports(SRC,['canDownloadRow','missingDeps'],{
+      window:windowStub,document:documentStub,React,fetch:stubFetch,
+      setTimeout:globalThis.setTimeout,clearTimeout:globalThis.clearTimeout,setInterval:()=>0,clearInterval:()=>{},
+      AbortController:globalThis.AbortController,MutationObserver:class {observe(){}disconnect(){}},
+    })
     const mod = registered.factory((n) => { if (n === 'react') return React; throw new Error('req ' + n) })
     mod.apply({ effect(f) { try { return f() } catch (e) { throws.push('effect:' + e.message); return () => {} } }, get(n) { return n === 'slots' ? slots : undefined }, on() {} })
   } catch (e) {
@@ -273,10 +276,10 @@ function makeHost(initialStatus) {
     mountPanel, renderPanel, mountComponent, renderComponent,
     findButton, rowInfo, dlgRows, gpuNote,
     async runLoad() {
-      for (const fn of callbacks) {
-        if (/'\/status/.test(String(fn)) && !/\/delete/.test(String(fn))) return await fn()
-      }
-      return null
+      const b=findButton(renderPanel(),'刷新')
+      if(!b||typeof b.props.onClick!=='function')throw Error('refresh control missing')
+      await b.props.onClick()
+      for(let i=0;i<4;i++)await tick()
     },
     async click(nodes, text) {
       const b = findButton(nodes, text)
@@ -527,15 +530,18 @@ async function run() {
       const h = makeHost(st)
       const overlayNodes = await h.mountComponent('shell.overlay')
       const overlay = overlayNodes.filter((n) => Object.prototype.hasOwnProperty.call(n.props || {}, 'data-bl-overlay')).map(textOf)
-      await h.click(overlayNodes, '去安装')
+      const overlayInstall=await h.click(overlayNodes, '去安装')
       const overlayReqs = h.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
       // 独立宿主：OverlayBanner 与 ActivationGuide 的 hook 槽互不串味。
       const ha = makeHost(st)
       const actNodes = await ha.mountComponent('plugins.bundle.activation')
       const activation = actNodes.filter((n) => Object.prototype.hasOwnProperty.call(n.props || {}, 'data-bl-activation')).map(textOf)
-      await ha.click(actNodes, '去安装')
+      const activationInstall=await ha.click(actNodes, '去安装')
       const allReqs = ha.reqs.filter((r) => r.path === '/api/bili-watch/download').map((r) => r.body)
-      out.cases['all_' + name] = { overlay, overlayReqs, activation, allReqs, throws: [...h.throws, ...ha.throws] }
+      const hp=makeHost(st)
+      await hp.mountPanel()
+      const explicitInstall=!!hp.rowInfo(hp.renderPanel(),'ffmpeg')?.buttons.includes('一键下载')
+      out.cases['all_' + name] = {overlay,overlayReqs,activation,allReqs,overlayInstall,activationInstall,explicitInstall,throws:[...h.throws,...ha.throws,...hp.throws]}
     }
   } catch (e) {
     out.fatal = String(e?.stack || e).slice(0, 2000)

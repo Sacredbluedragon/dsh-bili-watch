@@ -66,7 +66,6 @@ function makeHost(src) {
   let hookIdx = 0
   const hookStore = []
   const effects = {}
-  const callbacks = []
   let mountEffect = null
   let setSt = null
   const React = {
@@ -77,9 +76,23 @@ function makeHost(src) {
       if (i === 0) setSt = set
       return [hookStore[i], set]
     },
+    // Reducer hooks occupy one persistent slot, with stable dispatch identity.
+    // Like the fixture's useState, updates are synchronous; renderOnce/render
+    // explicitly drives the next render. The product's reducer owns the state.
+    useReducer(reducer, initialArg, init) {
+      const i = hookIdx++
+      if (!(i in hookStore)) {
+        const slot = { value: typeof init === 'function' ? init(initialArg) : initialArg, reducer }
+        slot.dispatch = (action) => { slot.value = slot.reducer(slot.value, action) }
+        hookStore[i] = slot
+      }
+      const slot = hookStore[i]
+      slot.reducer = reducer
+      return [slot.value, slot.dispatch]
+    },
     useRef(init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = { current: init }; return hookStore[i] },
     useMemo(fn) { hookIdx++; return fn() },
-    useCallback(fn) { const i = hookIdx++; callbacks.push(fn); return fn },
+    useCallback(fn) { hookIdx++; return fn },
     useEffect(fn) { const i = hookIdx++; effects[i] = fn; if (mountEffect === null) mountEffect = fn },
     useLayoutEffect() { hookIdx++ },
     createElement: (t, p, ...c) => ({ type: t, props: p || {}, children: c.flat(Infinity).filter((x) => x != null && x !== false) }),
@@ -88,7 +101,7 @@ function makeHost(src) {
   const windowStub = {
     __ModuleLoader__: { load: (m) => { registered = m } },
     location: { href: 'http://127.0.0.1:3080/', origin: 'http://127.0.0.1:3080' },
-    addEventListener() {}, removeEventListener() {},
+    addEventListener() {}, removeEventListener() {}, requestAnimationFrame(){return 1}, cancelAnimationFrame(){},
     confirm: () => true,
   }
   const documentStub = {
@@ -119,11 +132,11 @@ function makeHost(src) {
   const throws = []
   try {
     const fn = new Function(
-      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController',
+      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController', 'MutationObserver',
       `${src}\n;return true`,
     )
     // setInterval 用受控 no-op：Panel 挂载 effect 里有 setInterval(load,8000)，真跑会让进程不退出。
-    fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, () => 0, () => {}, globalThis.AbortController)
+    fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, () => 0, () => {}, globalThis.AbortController, class {observe(){} disconnect(){}})
     const mod = registered.factory((n) => { if (n === 'react') return React; throw new Error('req ' + n) })
     mod.apply({ effect(f) { try { return f() } catch (e) { throws.push('effect:' + e.message); return () => {} } }, get(n) { return n === 'slots' ? slots : undefined }, on() {} })
   } catch (e) {
@@ -135,14 +148,16 @@ function makeHost(src) {
   function renderOnce() {
     hookIdx = 0
     const buttons = []
+    const refreshes = []
     const checks = []
     const rows = []
     let tree
-    try { tree = panel({}) } catch (e) { throws.push('render:' + e.message); return { buttons, checks, rows } }
+    try { tree = panel({}) } catch (e) { throws.push('render:' + e.message); return { buttons, refreshes, checks, rows } }
     const walk = (n, d) => {
       if (!n || typeof n !== 'object' || d > 60) return
       const p = n.props || {}
       if (Object.prototype.hasOwnProperty.call(p, 'data-bl-login-check-btn')) buttons.push(n)
+      if (n.type === 'button' && textOf(n) === '刷新' && typeof p.onClick === 'function') refreshes.push(n)
       if (Object.prototype.hasOwnProperty.call(p, 'data-bl-login-check')) {
         const t = textOf(n)
         checks.push({ state: p['data-bl-login-state'], text: t, rescan: /重新扫码|去扫码登录/.test(t) })
@@ -157,7 +172,7 @@ function makeHost(src) {
       for (const c of (n.children || [])) walk(c, d + 1)
     }
     walk({ type: panel, props: {}, children: [tree] }, 0)
-    return { buttons, checks, rows }
+    return { buttons, refreshes, checks, rows }
   }
 
   // 真跑挂载 effect（ Panel 的 load()/refreshFacts()/setInterval(load,8000)）——
@@ -181,21 +196,20 @@ function makeHost(src) {
     setStatus(d) { statusData = d },
     queueChecks(...items) { checkQueue.push(...items) },
     setCheckGate(g) { checkGate = g },
-    // 真跑 Panel 的 load useCallback（第 3 个 useEffect 的底层函数）：GET /status，
-    //   在凭证指纹变化时作废在途检查。直接从 callbacks 里挑会 jget('/status') 的那个。
+    // 用户主动刷新走真 Panel 按钮，等待实际 GET /status?fresh=1；
+    // 不再从函数源码猜单引号（生成 bundle 双引号时会静默跳过 load）。
     runLoad: async () => {
-      for (const fn of callbacks) {
-        if (/'\/status/.test(String(fn)) && !/\/delete/.test(String(fn))) {
-          return await fn()
-        }
-      }
-      return null
+      const refreshes = renderOnce().refreshes
+      if (refreshes.length !== 1 || refreshes[0].props.disabled) throw new Error('C543: 找不到唯一可用刷新按钮')
+      const count = () => reqs.filter(r => r.method === 'GET' && r.path === '/api/bili-watch/status?fresh=1').length
+      const before = count()
+      await refreshes[0].props.onClick()
+      if (count() !== before + 1) throw new Error('C543: 刷新没有发起恰好一次实际 GET /status?fresh=1')
     },
     renderOnce,
     mount,
     credentialRowText() {
       hookIdx = 0; renderOnce()
-      setSt(statusData)
       hookIdx = 0
       const r = renderOnce()
       return r.rows.find((t) => t.includes('B 站登录凭证')) || ''
@@ -215,7 +229,7 @@ async function runAll() {
   {
     out._stage = 'noClick'
     const h = makeHost(SRC)
-    h.reset(); h.renderOnce(); h.setSt(baseStatus().data); h.reset(); h.renderOnce()
+    await h.mount()
     await tick(); await tick()
     out.cases.noClick = {
       checkReqs: h.reqs.filter((r) => r.path === '/api/bili-watch/login/check').length,
@@ -230,7 +244,7 @@ async function runAll() {
   for (const [name, payload] of [['ok', okPayload], ['expired', expiredPayload], ['unknown', unknownPayload]]) {
     out._stage = 'case-' + name
     const h = makeHost(SRC)
-    h.reset(); h.renderOnce(); h.setSt(baseStatus().data); h.reset(); h.renderOnce()
+    await h.mount()
     h.queueChecks(payload)
     const btn = h.renderOnce().buttons.find((b) => Object.prototype.hasOwnProperty.call(b.props, 'data-bl-login-check-btn'))
     if (btn && typeof btn.props.onClick === 'function') await btn.props.onClick()
@@ -248,7 +262,7 @@ async function runAll() {
   {
     out._stage = 'doubleClick'
     const h = makeHost(SRC)
-    h.reset(); h.renderOnce(); h.setSt(baseStatus().data); h.reset(); h.renderOnce()
+    await h.mount()
     h.queueChecks(okPayload, okPayload)
     const btn = h.renderOnce().buttons.find((b) => Object.prototype.hasOwnProperty.call(b.props, 'data-bl-login-check-btn'))
     // 第一次点击后立即点第二次（在异步返回前）——busyRef 应挡住第二次。
@@ -265,7 +279,7 @@ async function runAll() {
   {
     out._stage = 'retry'
     const h = makeHost(SRC)
-    h.reset(); h.renderOnce(); h.setSt(baseStatus().data); h.reset(); h.renderOnce()
+    await h.mount()
     h.queueChecks(unknownPayload, okPayload)
     let btn = h.renderOnce().buttons.find((b) => Object.prototype.hasOwnProperty.call(b.props, 'data-bl-login-check-btn'))
     await btn.props.onClick(); await tick(); await tick()

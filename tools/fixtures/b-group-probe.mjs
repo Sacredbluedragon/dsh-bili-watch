@@ -78,6 +78,11 @@ try {
   const b = relSrc.indexOf('  # 4c. 包内自洽', a)
   if (a < 0 || b < 0) throw new Error(`release.ps1 的 4b-2 段落锚点找不到（a=${a} b=${b}）`)
   const block = relSrc.slice(a, b)
+  // R 原型：4b-2 复用 0-precheck 的 $notesPath；夹具把预检函数一并切出来真跑，避免在夹具里重抄路径公式。
+  const preA = relSrc.indexOf('function Resolve-ReleaseVersion')
+  const preB = preA >= 0 ? relSrc.indexOf('# 2026-11-10（0.4.9 发版现场）', preA) : -1
+  const hasPrecheck = preA >= 0 && preB > preA
+  const preBlock = hasPrecheck ? relSrc.slice(preA, preB) : ''
   notes.ps.blockLines = block.split('\n').length
 
   const psBox = fixtureBox('bw-b1ps-')
@@ -105,11 +110,16 @@ try {
     // Fail 保持「抛异常终止」的真实语义；外面用 try/catch 收住，才能把桩记录完整带出来
     'function Fail($msg, $code = 2) { $global:OUT += ("[FAIL] " + $msg); throw $msg }',
     'function Invoke-NodeUtf8($scriptPath, $argTail) { $global:CALLS += [string]$argTail; return @{ Out = "OK"; Rc = 0 } }',
+    'function ReadJsonUtf8($path) { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json }',
+    preBlock,
     '$Source = $Dev',
     '$Release = $RelDir',
     '$want = $Want',
     '$NotesFile = $Notes',
     'try {',
+    hasPrecheck
+      ? '$pre = Assert-ReleaseInputs $Source $NotesFile $Want; $want = $pre.Version; $notesPath = $pre.NotesPath'
+      : '$notesPath = if ($NotesFile) { $NotesFile } else { Join-Path $Source ("..\\..\\项目\\bili-watch\\发布说明\\" + $Want + ".md") }',
     block,
     '} catch { $global:OUT += ("[THROWN] " + $_.Exception.Message) }',
     '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
@@ -136,8 +146,8 @@ try {
     && /--repo\s+"[^"]+"\s+"[^"]*notes\.md"/.test(argTail)
   defect.B1_sha256Logged = (psJson?.out || []).some((l) => l.includes(`sha256=${digest(noteText)} (`))
   // notes 只能被读，不许被复制/移动/删除；路径由 dev 侧拼出，不挂在发布树下
-  defect.B1_notesReadOnly = !/Copy-Item|Move-Item|Remove-Item/.test(block)
-    && /Join-Path \$Source/.test(block)
+  defect.B1_notesReadOnly = !/Copy-Item|Move-Item|Remove-Item/.test(block + preBlock)
+    && (hasPrecheck ? /Test-Path -LiteralPath \$notesPath/.test(block) : /Join-Path \$Source/.test(block))
 
   const r2 = runPs(join(psBox, 'does-not-exist.md'))
   let psJson2 = null

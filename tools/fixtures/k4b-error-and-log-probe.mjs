@@ -7,7 +7,7 @@
  * stdout 一行 K4B_PROBE_JSON=<json>。
  */
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
@@ -22,7 +22,8 @@ const README = readFileSync(join(ROOT, 'README.md'), 'utf8')
 const LOG_TAIL = await import(pathToFileURL(join(ROOT, 'lib', 'log-tail.mjs')).href)
 
 const LONG = 'X'.repeat(400)
-const SECRET_PATH = 'C:/Users/Alice/secret-video.mp4'
+const profile = win32.join('T:\\', 'Users', 'FixtureReader').replaceAll('\\', '/')
+const SECRET_PATH = profile + '/secret-video.mp4'
 const out = { fatal: null, stages: {} }
 const dirs = []
 
@@ -72,7 +73,7 @@ try {
       const first = text.split('\n').find((l) => /^[✓✗?]/.test(l)) || ''
       cases[mode] = {
         rc: r.status, first,
-        hasPath: text.includes('C:/Users/Alice'),
+        hasPath: text.includes(profile),
         hasLong: text.includes(LONG),
         len: first.length,
       }
@@ -90,7 +91,7 @@ try {
       const env = { ...process.env, DSH_HOME: home, BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps }
       const r = spawnSync(process.execPath, [LOOK, 'local', SECRET_PATH, '--format', fmt], { env, encoding: 'utf8', timeout: 30000 })
       const text = (r.stdout || '') + (r.stderr || '')
-      cases[name] = { rc: r.status, hasRawPath: text.includes('C:/Users/Alice'), hasAbsMarker: text.includes('$ABS'), hasLong: text.includes(LONG), sample: text.trim().slice(0, 200) }
+      cases[name] = { rc: r.status, hasRawPath: text.includes(profile), hasAbsMarker: text.includes('$ABS'), hasLong: text.includes(LONG), sample: text.trim().slice(0, 200) }
     }
     out.stages.x06f08 = cases
   }
@@ -109,7 +110,7 @@ try {
       const short = fmt({}, { ok: false, why: '正在被占用' }, format)
       out.stages.x06f13 = {
         dirty,
-        hasRawPath: r.includes('C:/Users/Alice'),
+        hasRawPath: r.includes(profile),
         hasLong: r.includes(LONG),
         hasAbsMarker: r.includes('$ABS'),
         len: r.length,

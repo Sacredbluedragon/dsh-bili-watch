@@ -29,9 +29,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 // 那正是 C77 当初把 makeChecker 搬出去要解决的毛病。
 import { makeChecker, must } from './check-run.mjs'
 // 参数表本体（第一步）。它没有任何 IO、没有副作用，只导出声明与 audit()。
-import { audit, COMMANDS, FLAGS, KNOWN_FLAG_NAMES, VALUE_FLAG_NAMES, flagKindOf, flagValueError, missingValueFlags, acceptedFlagsFor, unacceptedFlagNames } from '../lib/params.mjs'
+import { audit, COMMANDS, FLAGS, GAPS, GLOBAL_PARAMS, RUNTIME_GLOBAL_PARAMS, KNOWN_FLAG_NAMES, VALUE_FLAG_NAMES, flagValueError, missingValueFlags, acceptedFlagsFor, unacceptedFlagNames } from '../lib/params.mjs'
 // G06：工具 schema 字段分类只有一份，在 lib/tool-args.mjs；本文件只做对账，不再手抄第二份。
-import { TOOL_HOST_FIELDS, TOOL_FIELD_FLAGS, TOOL_UNEXPOSED_FLAG_CLASSES, toolArgsError } from '../lib/tool-args.mjs'
+import { parseCommandLine, slashRequest, toolRequest } from '../lib/host-request.mjs'
+import { TOOL_HOST_FIELDS, TOOL_FIELD_FLAGS, TOOL_UNEXPOSED_FLAG_CLASSES, decodeToolArgs } from '../lib/tool-args.mjs'
 // C07：输出参数（format/out）的唯一规则源。这里只做契约/派生校验，不在判据里维护第二份规则表。
 import * as outputContract from '../lib/output-contract.mjs'
 import { requiredCoverage, missingDetail } from './fixtures/c07-output-coverage.mjs'
@@ -451,12 +452,9 @@ check('参数契约-12【真跑】生效中的 --keep-source 不许被 C230 判�
   must(bad.length === 0, `这些命令把生效中的 --keep-source 判成了「不接受」：\n      - ${bad.join('\n      - ')}`)
 
   // ② 静态守卫在后：豁免与两端咬登记都要在，accepts 里不许回潮假声明
-  const params = read('lib/params.mjs')
-  const rgLine = params.match(/export const RUNTIME_GLOBAL_PARAMS[^\n]*/)?.[0] || ''
-  must(rgLine.includes("'keep-source'"), 'RUNTIME_GLOBAL_PARAMS 没豁免 keep-source')
-  must(params.includes("id: 'keep-source-off-dispatch'"), '消费点不在分派链这件事没登记，位置偏差会腐烂')
-  const cmdsBlock = params.slice(params.indexOf('export const COMMANDS'), params.indexOf('// ── 现状偏差登记'))
-  must(!/accepts:[^\n]*'keep-source'/.test(cmdsBlock),
+  must(RUNTIME_GLOBAL_PARAMS.includes('keep-source'), 'RUNTIME_GLOBAL_PARAMS 没豁免 keep-source')
+  must(GAPS.some(g => g.id === 'keep-source-off-dispatch'), '消费点不在分派链这件事没登记，位置偏差会腐烂')
+  must(Object.values(COMMANDS).every(c => !c.accepts.includes('keep-source')),
     'keep-source 被写回命令 accepts —— 三段都是 BV 路径，分派链没传，属于假声明')
   return '三条命令真跑零误伤；豁免 + GAPS 登记在位；accepts 无假声明'
 })
@@ -464,35 +462,17 @@ check('参数契约-12【真跑】生效中的 --keep-source 不许被 C230 判�
 // ── ⑬ 工具 schema 字段 × execute 消费/透传（静态审计）────────────
 // 显式宿主字段/FLAGS 映射/未暴露分类均由 lib/tool-args.mjs 导出（单一来源，见 imports）。
 
-function schemaFieldNames(idxSrc) {
-  const a = idxSrc.indexOf('    parameters: {')
-  const b = idxSrc.indexOf('    output: {')
-  must(a >= 0 && b > a, 'index.js 工具 schema 锚点 parameters/output 失效')
-  const block = idxSrc.slice(a, b)
-  return [...new Set([...block.matchAll(/^      ([A-Za-z][A-Za-z0-9]*): \{/gm)].map((m) => m[1]))]
+// 取真实 SDK register() 收到的已编译 schema，不从生产投影函数取期待结果。
+let registeredSchema
+function actualSchema() {
+  if (registeredSchema) return registeredSchema
+  const r = spawnSync(process.execPath, [join(HERE, 'fixtures', 'tool-schema-probe.mjs')], {
+    encoding: 'utf8', timeout: 30000, windowsHide: true,
+  })
+  must(r.status === 0, 'SDK schema 注册实测失败：' + String(r.stderr || r.error).slice(0, 1800))
+  return (registeredSchema = JSON.parse(r.stdout.trim().split('\n').at(-1)))
 }
-function schemaFieldBlock(idxSrc, field) {
-  const a = idxSrc.indexOf('    parameters: {')
-  const b = idxSrc.indexOf('    output: {')
-  must(a >= 0 && b > a, 'index.js 工具 schema 锚点 parameters/output 失效')
-  const block = idxSrc.slice(a, b)
-  const m = new RegExp(`^      ${field}: \\{([\\s\\S]*?)^      \\},?`, 'm').exec(block)
-  must(m, `schema 中找不到 ${field} 字段`)
-  return m[1]
-}
-function executeSource(idxSrc) {
-  const a = idxSrc.indexOf('    execute: async (args, execCtx) => {')
-  must(a >= 0, 'index.js execute 锚点失效')
-  const b = idxSrc.indexOf('\n      } catch (e) {', a)
-  must(b > a, 'index.js execute 收尾锚点失效')
-  return idxSrc.slice(a, b)
-}
-function slashFlagNames(idxSrc) {
-  const m = /const SLASH_FLAGS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(idxSrc)
-  must(m, 'index.js SLASH_FLAGS 锚点失效')
-  return [...m[1].matchAll(/'([a-z0-9-]+)'/g)].map((x) => x[1])
-}
-
+function schemaFieldNames() { return Object.keys(actualSchema().properties) }
 let hostMatrixResult
 function hostArgvMatrix() {
   if (hostMatrixResult) return hostMatrixResult
@@ -504,8 +484,7 @@ function hostArgvMatrix() {
 }
 
 check('参数契约-13【对账＋行为】工具 schema 字段 = 显式宿主控制 + 真实 FLAGS 映射；核验两入口的实际 argv 与宿主参数', () => {
-  const idxSrc = read('index.js')
-  const fields = schemaFieldNames(idxSrc)
+  const fields = schemaFieldNames()
   must(fields.length >= 20, `schema 只抽到 ${fields.length} 个字段，抽取器可能失效`)
   const host = Object.keys(TOOL_HOST_FIELDS)
   const mapped = Object.keys(TOOL_FIELD_FLAGS)
@@ -529,36 +508,39 @@ check('参数契约-13【对账＋行为】工具 schema 字段 = 显式宿主�
     '两入口各需特殊/普通文件真实落盘、越界零启动')
   const tested = Object.keys(behaviour.fields).sort()
   must(JSON.stringify(tested) === JSON.stringify([...mapped].sort()), '独立 argv 用例必须覆盖全部已映射字段')
-  const orderBlock = schemaFieldBlock(idxSrc, 'order')
-  must(/import \{[^\n]*\bFLAGS\b[^\n]*\} from '\.\/lib\/params\.mjs'/.test(idxSrc),
-    'index.js 没有从 lib/params.mjs 引入 FLAGS')
-  must(/enum:\s*FLAGS\.order\.values\b/.test(orderBlock),
-    '工具 schema 的 order enum 没有直接来自 FLAGS.order.values')
+  const schema = actualSchema()
+  must(schema.type === 'object' && JSON.stringify(schema.required) === '["command"]', '真实 SDK 工具根/必填项漂移')
+  for (const [field, flag] of Object.entries(TOOL_FIELD_FLAGS)) {
+    const f = FLAGS[flag]
+    const wanted = f.kind === 'bool' ? 'boolean' : f.kind === 'num' ? (f.range.int === false ? 'number' : 'integer') : 'string'
+    const spec = schema.properties[field]
+    must(spec.type === wanted, `真实 SDK ${field} 类型未同步 FLAGS：${spec.type} != ${wanted}`)
+    must(JSON.stringify(spec.enum) === JSON.stringify(f.kind === 'enum' ? f.values : undefined), `真实 SDK ${field} 枚举未同步 FLAGS`)
+  }
   return `${actual.length} 个 schema 字段 = ${host.length} 宿主控制 + ${mapped.length} FLAGS 映射；两入口逐字段实测；head/full 按 CLI 接受度隔离`
 })
 
-check('参数契约-14【静态审计】SLASH_FLAGS 每项都对应真实 FLAGS 且 kind 一致（来源 index 字面量 × params.FLAGS）', () => {
-  const idxSrc = read('index.js')
-  const names = slashFlagNames(idxSrc)
-  must(names.length >= 20, `SLASH_FLAGS 只抽到 ${names.length} 项，抽取器可能失效`)
-  const dup = names.filter((n, i) => names.indexOf(n) !== i)
-  must(dup.length === 0, `SLASH_FLAGS 重复项：${[...new Set(dup)].join(', ')}`)
-  const unknown = names.filter((n) => !(n in FLAGS))
-  must(unknown.length === 0, `SLASH_FLAGS 有表外/未知 FLAGS：${unknown.join(', ')}`)
-  const badKind = []
+check('参数契约-14【消费者】斜杠声明不重复且归属 FLAGS；解析结果的开关/带值语义与 FLAGS 一致', () => {
+  // 静态只验声明仍可枚举、没有重复或表外项；kind 由真实解析器的结果判断。
+  const src = read('lib/host-request.mjs')
+  const decl = /const SLASH_FLAGS\s*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/.exec(src)
+  must(decl, 'host-request 未找到斜杠声明表，不能核验重复或表外项')
+  const names = [...decl[1].replace(/\/\/[^\n]*/g, '').matchAll(/['"]([a-z0-9-]+)['"]/g)].map(m => m[1])
+  must(names.length >= 20 && new Set(names).size === names.length, '斜杠声明不足或有重复')
   for (const n of names) {
-    const want = FLAGS[n].kind === 'bool' ? 'bool' : 'value'
-    const got = flagKindOf(n)
-    if (got !== want) badKind.push(`${n}: declared=${got}, expected=${want}`)
+    must(Object.hasOwn(FLAGS, n), '表外斜杠参数：' + n)
+    const bare = parseCommandLine('view BV1mock00001 --' + n)
+    const val = parseCommandLine('view BV1mock00001 --' + n + '=probe')
+    const bool = FLAGS[n].kind === 'bool'
+    must(!bare.unknownFlags.length && !val.unknownFlags.length, '声明未接入解析：' + n)
+    must(bool ? bare.opts[n] === true && !bare.missingValues.length
+              : bare.missingValues.includes('--' + n) && val.opts[n] === 'probe', '开关/带值解析漂移：' + n)
   }
-  must(badKind.length === 0, `SLASH_FLAGS 与 FLAGS kind 不一致：${badKind.join('; ')}`)
-  must(/const SLASH_KIND = new Map\(SLASH_FLAGS\.map\(\(n\) => \[n, flagKindOf\(n\)\]\)\)/.test(idxSrc), 'SLASH_KIND 不再取 flagKindOf(n)，与 FLAGS 同源链断了')
-  return `${names.length} 个斜杠 flag 均在 FLAGS 中且 bool/value kind 一致；SLASH_KIND 同源`
+  return names.length + ' 个声明，与实际解析消费者核对'
 })
 
 check('参数契约-15【静态审计】未暴露给工具 schema 的 FLAGS 显式分类、与 schema 映射互补且全覆盖', () => {
-  const idxSrc = read('index.js')
-  const fields = schemaFieldNames(idxSrc)
+  const fields = schemaFieldNames()
   const exposed = new Set(Object.keys(TOOL_FIELD_FLAGS).filter((f) => fields.includes(f)).map((f) => TOOL_FIELD_FLAGS[f]))
   const all = Object.keys(FLAGS)
   const unexposed = all.filter((n) => !exposed.has(n))
@@ -608,10 +590,8 @@ function outputRuleLines() {
 }
 
 check('参数契约-16【静态】输出规则唯一源：contract 覆盖全部命令；params 不再登记 format/out accepts 与 overrides；规则数值与派生名单符合裁定', () => {
-  const params = read('lib/params.mjs')
-  const cmdsBlock = params.slice(params.indexOf('export const COMMANDS'), params.indexOf('// ── 现状偏差登记'))
-  must(!/overrides\s*:/.test(cmdsBlock), 'COMMANDS 仍保留 overrides（format/out 规则应只在 output-contract.mjs）')
-  must(!/accepts:[^\n]*'(?:format|out)'/.test(cmdsBlock), 'COMMANDS 仍在 accepts 登记 format/out（应由 output-contract.mjs 统一求值）')
+  must(Object.values(COMMANDS).every(c => !Object.hasOwn(c, 'overrides')), 'COMMANDS 仍保留 overrides（format/out 规则应只在 output-contract.mjs）')
+  must(Object.values(COMMANDS).every(c => !c.accepts.includes('format') && !c.accepts.includes('out')), 'COMMANDS 仍在 accepts 登记 format/out（应由 output-contract.mjs 统一求值）')
   const tableCmds = Object.keys(outputContract.OUTPUT_RULES).sort()
   const cmdNames = Object.keys(COMMANDS).sort()
   must(JSON.stringify(tableCmds) === JSON.stringify(cmdNames),
@@ -679,13 +659,11 @@ check('参数契约-17【静态+真跑】输出规则派生到 HELP / README / �
   const idx = read('index.js')
   must(/from '\.\/lib\/output-contract\.mjs'/.test(idx), 'index.js 未引入 lib/output-contract.mjs')
   must(/slashOutputHint\s*\(/.test(idx), 'index.js 斜杠提示未使用 slashOutputHint()')
-  const block = idx.slice(idx.indexOf('    parameters: {'), idx.indexOf('    output: {'))
-  const fmtBlock = /^      format: \{([\s\S]*?)^      \},?/m.exec(block)
-  must(fmtBlock && /toolFormatDescription|outputContract|slashOutputHint|successFormats|describeCommand/.test(fmtBlock[1]),
-    '工具 schema format 描述未接规则派生（不能继续手写旧值域）')
-  const outBlock = /^      out: \{([\s\S]*?)^      \},?/m.exec(block)
-  must(outBlock && /toolOutDescription|outputContract|slashOutputHint|OUTPUT_RULES|describeCommand/.test(outBlock[1]),
-    '工具 schema out 描述未接规则派生（不能继续手写旧能力）')
+  const schema = actualSchema()
+  for (const command of schema.properties.command.enum) {
+    must(schema.properties.format.description.includes(`command=${command}：${outputContract.toolFormatDescription(command)}`), '真实 schema format 未接输出规则')
+    must(schema.properties.out.description.includes(`command=${command}：${outputContract.toolOutDescription(command)}`), '真实 schema out 未接输出规则')
+  }
   // C07 退回（Astra 2229）：子进程里给 comments 的 success/out.pair 追加 csv，
   //   逐个用户出口必须同步出现 json|csv；HELP 与缺参提示用真实入口加载前注入验证。
   const driftProbe = join(HERE, 'fixtures', 'c07-output-drift-probe.mjs')
@@ -708,6 +686,11 @@ check('参数契约-17【静态+真跑】输出规则派生到 HELP / README / �
   }
   must(String(dj.usageSuffix).includes('text|json|csv'), 'usageSuffix 的成功格式没同步 csv')
   const driftPreload = pathToFileURL(join(HERE, 'fixtures', 'c07-output-drift-preload.mjs')).href
+  const ds = spawnSync(process.execPath, ['--import', driftPreload, join(HERE, 'fixtures', 'tool-schema-probe.mjs')], {cwd: ROOT, encoding:'utf8', timeout:30000})
+  must(ds.status === 0, '真实 SDK schema 规则漂移注册失败：' + String(ds.stderr || '').slice(0, 500))
+  const driftSchema = JSON.parse(ds.stdout.trim().split('\n').at(-1))
+  must(driftSchema.properties.format.description.includes('json|csv'), '真实模型 format 描述未随规则变化')
+  must(driftSchema.properties.out.description.includes('json|csv'), '真实模型 out 描述未随规则变化')
   const dh = spawnSync(process.execPath, ['--import', driftPreload, LOOK, 'help'], { cwd: ROOT, encoding: 'utf8', timeout: 30000 })
   must(dh.status === 0, `规则漂移 help 退出码 ${dh.status}：${String(dh.stderr || '').slice(0, 200)}`)
   const helpDrift = String(dh.stdout || '')
@@ -821,31 +804,24 @@ check('参数契约-19【真跑】R5 输出覆盖全集：从 OUTPUT_RULES 动�
 // ── ⑳ G06 入口契约（静态对账：文档、参数表、三入口接线）────────────
 check('参数契约-20【静态】G06 入口契约：CLI/斜杠/工具分层与共享值域表接线、README 与参数表缺口登记同步', () => {
   const readme = read('README.md')
-  const paramsSrc = read('lib/params.mjs')
-  const idxSrc = read('index.js')
   must(readme.includes('### 入口契约（CLI / 斜杠 / bili_watch 工具）'), 'README 缺「入口契约」段')
   for (const needle of ['--step 0', '--days 0', 'view --cred', '不拉起子进程', '--asr-max', '--keep-source', '--step` / `--p']) {
     must(readme.includes(needle), `README 入口契约缺要点：${needle}`)
   }
-  const g = paramsSrc.slice(paramsSrc.indexOf('export const GAPS'), paramsSrc.indexOf('// ── 对账'))
   for (const id of ['asr-max-off-dispatch', 'keep-source-off-dispatch', 'global-step-p-accepted-everywhere']) {
-    const m = new RegExp(`id: '${id}'[\\s\\S]*?removeWhen: '([^']+)'`).exec(g)
-    must(m && m[1].trim().length > 0, `GAPS[${id}] 缺 removeWhen（撤销条件）`)
+    const g = GAPS.find(g => g.id === id)
+    must(g && typeof g.removeWhen === 'string' && g.removeWhen.trim().length > 0, `GAPS[${id}] 缺 removeWhen（撤销条件）`)
   }
-  const gp = paramsSrc.match(/export const GLOBAL_PARAMS = \[([^\]]*)\]/)?.[1] || ''
-  must(!/['"]cred['"]/.test(gp), 'GLOBAL_PARAMS 仍把 cred 列作全局参数')
-  must(/view: \{[^\n]*compatAccepts: \['cred'\]/.test(paramsSrc), 'view 保留的 --cred 兼容声明丢了')
+  must(!GLOBAL_PARAMS.includes('cred'), 'GLOBAL_PARAMS 仍把 cred 列作全局参数')
+  must(Array.isArray(COMMANDS.view.compatAccepts) && COMMANDS.view.compatAccepts.length === 1 && COMMANDS.view.compatAccepts[0] === 'cred', 'view 的兼容接受集必须恰为 [cred]，不可误放其他参数')
   must(FLAGS.format?.blank === true && FLAGS.out?.blank === true && FLAGS.order?.blank === true,
     'format/out/order 必须允许显式空值（blank:true）')
-  must(/export function toolArgsError/.test(read('lib/tool-args.mjs')), 'lib/tool-args.mjs 缺 toolArgsError')
-  // 三入口真接线：工具 execute 在校验前不 spawn；斜杠在 lookup 前断言；工具从 params/args 单源生成。
-  const ex = executeSource(idxSrc)
-  must(ex.includes('const badArgs = toolArgsError(args)') && ex.includes('if (badArgs) return { ok: false, text: badArgs }'),
-    '工具 execute 顶部没有调用 toolArgsError 拦截')
-  must(idxSrc.includes('function slashArgsError(command, opts)') && idxSrc.includes('const slashBad = slashArgsError(command, opts)'),
-    '斜杠层缺 slashArgsError 严格校验接线')
-  must(!/Math\.floor\(args\.(?:p|step|days|limit|head|num|asrMax)\)/.test(ex),
-    'execute 仍在静默 floor 数字参数（校验通过后的整数应原样转发）')
+  // 真注册入口的 SDK 早拒、插件拒绝和零启动在下面的 hostArgvMatrix 中实测。
+  const invalid = slashRequest('hot --step -1')
+  must(!invalid.ok && /step/.test(invalid.text), '斜杠层未拒绝非法 step')
+  for (const r of [toolRequest({ command: 'frames', bv: 'BV1mock00001', step: 0.5 }), slashRequest('frames BV1mock00001 --step 0.5')]) {
+    must(r.ok && r.request.argv.includes('--step') && r.request.argv[r.request.argv.indexOf('--step') + 1] === '0.5', '合法小数 step 未原样转发')
+  }
   hostArgvMatrix() // 工具 days/step 显式零、false、宿主参数及两入口拒绝/转发都真走注册入口。
   return '入口契约文档、三条 GAPS removeWhen、cred 迁出/view 兼容、blank 规则、三入口接线均同源在位'
 })
@@ -871,7 +847,7 @@ check('参数契约-21【单元】G06 共享值域与三入口校验：缺值/�
   must(accSlash('view').has('cred') && !accSlash('hot').has('cred'), 'view --cred 兼容或 hot 拒 cred 不符')
   must(acceptedFlagsFor('comments', { entry: 'cli' }).has('head') === false, 'comments --head 不应算 CLI 接受')
   must(unacceptedFlagNames('text', ['fast', 'fresh'], { entry: 'slash' }).join(',') === 'fresh', 'text 斜杠应拒 fresh 但接受 fast')
-  const T = (args) => toolArgsError(args)
+  const T = (args) => decodeToolArgs(args).error || ''
   must(T({ command: 'search', keyword: 'x', days: 0 }) === '', 'search keyword+days=0 应通过')
   must(T({ command: 'text', bv: 'BV1xx', step: 0, head: 10 }) === '', 'text 显式 step/head 应通过')
   must(T({ command: 'comments', bv: 'BV1xx', head: 20, num: 3 }) === '', 'comments head+num 应通过')

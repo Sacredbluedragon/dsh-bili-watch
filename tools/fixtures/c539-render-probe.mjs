@@ -1,3 +1,4 @@
+import {trimForModel as trimHost} from '../../lib/host-delivery.mjs'
 /**
  * C539 夹具（1017 返修）：真 import index.js → apply(ctx) 捕获 bili_watch → 真调 tool.output.render。
  * 成功态统一口径：单块、type=text、块内文本与传入正文逐字相等——不再扫描正文内容判真伪。
@@ -85,8 +86,8 @@ try {
     try {
       const src = readFileSync(INDEX, 'utf8')
       // fnBody 式抠 trimForModel 函数体（与 verify.mjs 同口径：行首匹配 + 行首闭合）
-      const m = /(?:^|\n)[ \t]*function[ \t]+trimForModel[ \t]*\(/.exec(src)
-      if (!m) throw new Error('找不到 function trimForModel')
+      const m = /(?:^|\n)[ \t]*function[ \t]+persistHostOutput[ \t]*\(/.exec(src)
+      if (!m) throw new Error('找不到 function persistHostOutput')
       const i = m.index + m[0].indexOf('function')
       const j = src.indexOf('\n}', i)
       if (j < i) throw new Error('trimForModel 没找到行首闭合括号')
@@ -97,9 +98,9 @@ try {
         const toolTextCap = () => cap
         const toolTextHead = () => head
         ${fnSrc}
-        return trimForModel
+        return persistHostOutput
       `)
-      const trimForModel = factory({
+      const persistHostOutput = factory({
         join: (a, b) => join(a, b),
         writeFileSync,
         cutCp: (s, n) => {
@@ -112,11 +113,12 @@ try {
         cap: 2000, // 试配：默认 6000，为缩小夹具体积用 2000，只影响「触发落盘」不影响 render 行为
         head: 800,
       })
+      const trimForModel=(s,tag,bv,json,opts)=>trimHost(s,tag,bv,json,{full:false,head:null,format:undefined,tuning:{toolTextCap:2000,toolHead:800},warnLines:undefined,...opts},persistHostOutput)
       const input = '取齐正文'.repeat(900) // ≈3600 码点 > cap 2000，必走落盘 + 截断
       const receipt = trimForModel(input, 'text', 'BV_C539', false, {})
       // 回执路径按真实边界取（0124 单）：回执尾行形如
       //   `…（全文 N 字，只回了前 M 字；全文已存：<f>）\n要看完整版：…`
-      //   路径本身可含空格（如 `D:/007 Dsh工作区/_临时/…`），按 \s 截断会取到半截路径，
+      //   路径本身可含空格（如 `temp root/示例 文件/…`），按 \s 截断会取到半截路径，
       //   半截前缀可能恰好是别的真实文件（实测读回另一份日志）。真实边界是闭合括号「）」后接换行。
       const receiptPath = (() => {
         const at = receipt.indexOf('全文已存：')

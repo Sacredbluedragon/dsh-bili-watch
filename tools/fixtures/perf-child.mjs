@@ -91,6 +91,8 @@ if (!fatal) {
   out.codes = rs.map((r) => r.code)
   out.oks = rs.map((r) => r.json?.ok === true)
   out.ytdlpRow = rs[0]?.json?.data?.deps?.find((d) => d.id === 'ytdlp') || null
+  out.asrRow=rs[0]?.json?.data?.deps?.find(d=>d.id==='asr')||null
+  out.ocrRow=rs[0]?.json?.data?.deps?.find(d=>d.id==='ocr')||null
   server.close()
 }
 

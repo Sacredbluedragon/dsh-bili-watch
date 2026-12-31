@@ -1,3 +1,8 @@
+import {businessPorts,board} from './bv-fixture-ports.mjs'
+import { acquirePeek } from '../../lib/media-acquisition.mjs'
+import {peekNames,peekSlots} from '../../lib/peek-observation.mjs'
+import {hashesOf} from '../../lib/save-frames.mjs'
+import {batchProof,selectedCid} from '../../lib/frame-source.mjs'
 /**
  * 派单 20261209-1745-DSH（批 0 批次完整性）取证夹具。
  *
@@ -20,6 +25,7 @@ import { framesCacheHit, resolveStep, atDirTag } from '../../lib/media.mjs'
 // 2026-12-10 命名抽取：look.mjs 三入口函数体现在引用这两个符号，夹具注入真函数（不是桩）
 //   才能真跑共用命名规则 —— 假的 frameMembers 会让抽取后的行为验证失真。
 import { frameMembers, countAccepted } from '../../lib/frame-members.mjs'
+import { frameView } from '../../lib/frame-view.mjs'
 
 // Astra 1324：删除凭证只认 shaVerified（验实际字节）。夹具造的本批产物凭证挂上它才能放行覆盖；
 //   留意这只用于行为回归夹具，真实验收走独立判据（真实入口自写 boundFiles），不靠手工 stub 证明能删。
@@ -42,6 +48,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const LOOK = join(ROOT, 'tools', 'look.mjs')
 const src = readFileSync(LOOK, 'utf8')
+const nonbvFramesSrc=readFileSync(join(ROOT,'lib','nonbv-frames.mjs'),'utf8')
 
 /** 取顶层函数的原样函数体（行首闭合括号为界），再编译自检。同 c341-five-probes.mjs。 */
 function fnBody(src, name) {
@@ -54,7 +61,7 @@ function fnBody(src, name) {
     if (/^\}/.test(lines[i])) { end = i; break }
   }
   if (end < 0) throw new Error(`${name} 没有行首闭合括号`)
-  const body = lines.slice(start, end + 1).join('\n')
+  const body = lines.slice(start, end + 1).join('\n').replace(/^export /,'')
   new Function(`return (${body})`)
   return body
 }
@@ -65,16 +72,20 @@ function fnBody(src, name) {
  *   各场景 overrides 同名时覆盖。多注入两个用不到的桩对 peek/local 等函数体无害。
  */
 const DEFAULT_STUBS = {
+  acquirePeek,
   randomBytes: (n) => Buffer.alloc(n, 0x61),
+  batchProof, selectedCid, selectedMedia: async (_bv, _v, _mp4, dest) => { const bytes=Buffer.from('synthetic source'); writeFileSync(dest,bytes); return {retained:false,hash:createHash('sha256').update(bytes).digest('hex')} },
   renameSync: (src, dst) => renameSync(src, dst),
   frameMembers,   // 真函数：命名规则唯一来源，抽取后三入口函数体必须真用它
   countAccepted,  // 真函数：回执计数唯一实现
+  frameView,
   ledgerFilesOf: () => new Set(),  // A-1：产品入口传给 unprovenOverwrites 的账本凭证，默认无凭证；需要凭证的场景 override
   // Astra 1502：三入口函数体写出后调 recordFrameBindings 登记账本，夹具注入 no-op 桩（行为回归不验真实写账）。
   recordFrameBindings: () => {},
 }
 function runOriginal(src, names, overrides) {
-  const merged = { ...DEFAULT_STUBS, ...overrides }
+  const merged = { ...DEFAULT_STUBS, peekNames,peekSlots,hashesOf,lstatSync,mkdtempSync,tmpdir:()=>tmp,rmSync,fsConstants,copyFileSync,readdirSync, ...overrides }
+  if(names.includes('grabFrames')||names.includes('peekFrames'))return businessPorts({...overrides,tmpdir:()=>tmp})
   const keys = Object.keys(merged)
   const body = `${names.map((n) => fnBody(src, n)).join('\n')}\nreturn { ${names.join(', ')} }`
   return new Function(...keys, body)(...keys.map((k) => merged[k]))
@@ -91,12 +102,13 @@ const mkCase = (name) => {
   return d
 }
 const putJpg = (d, n) => writeFileSync(join(d, n), 'fake-jpg')
+const signed = (d,m,files) => ({...m,cid:1,sourceHash:createHash('sha256').update(Buffer.from('synthetic source')).digest('hex'),files,frameHashes:hashesOf(d,files)})
 const delJpg = (d, n) => { try { unlinkSync(join(d, n)) } catch {} }
 const gNames = [1, 2, 3].map((i) => `${BV}-${String(i).padStart(2, '0')}.jpg`)
 
 // 使用生产函数的真实磁盘操作。媒体替身只在传给 ffmpeg 的位置产生帧。
 function localGrab(dir, tag, { bound = [], produced, onStage, ...overrides } = {}) {
-  return runOriginal(src, ['grabFramesLocal'], {
+  const deps = {
     resolveStep, framesDir: () => dir, cacheDir: () => tmp,
     ensureDir: (path) => mkdirSync(path, { recursive: true }),
     listJpgs, readManifest, framesBatchComplete, unprovenOverwrites,
@@ -117,7 +129,10 @@ function localGrab(dir, tag, { bound = [], produced, onStage, ...overrides } = {
       for (const name of produced) writeFileSync(join(stage, name), `staged:${name}`)
     },
     ...overrides,
-  }).grabFramesLocal
+  }
+  const rt={findFfmpeg:deps.findFfmpeg,ffmpegHint:deps.FFMPEG_HINT,ffTimeoutMs:deps.ffTimeoutMs,ocrTimeoutMs:600000,lockTtlMs:()=>300000,sleep:deps.sleep,tryLock:deps.tryLock,unlock:deps.unlock,recordFrameBindings:deps.recordFrameBindings||(()=>{})}
+  const f=runOriginal(nonbvFramesSrc,['grabFramesLocal'],{...deps,makeLocks:()=>({tryLock:deps.tryLock,tryLockSync:()=>null}),localSourceVersion:()=>null,sameLocalSource:()=>false}).grabFramesLocal
+  return (mp4,tag,dur,options)=>f(rt,tag.startsWith('local-')?'local':'generic',mp4,tag,dur,options)
 }
 
 const fileHash = (dir, name) => createHash('md5').update(readFileSync(join(dir, name))).digest('hex')
@@ -248,11 +263,11 @@ try {
   // ── 入口 1：peekFrames 正常路径 ──────────────────────────────────────────
   {
     const d = mkCase('peek')
-    const v = { p: 1, dur: 60, aid: 1, cid: 1 }
+    const v = { p: 1, pages: 1, dur: 60, aid: 1, cid: 1 }
     const pNames = [1, 2, 3, 4, 5].map((i) => `peek-${String(i).padStart(2, '0')}.jpg`)
     pNames.forEach((n) => putJpg(d, n))
-    writeManifest(d, { ok: true, bv: BV, p: 1, frames: 5, times: [3, 15, 27, 39, 51] })
-    const { peekFrames } = runOriginal(src, ['peekFrames'], {
+    writeManifest(d, { ok: true, bv: BV, p: 1, cid:1, frames: 5, files:pNames, source:"videoshot", times: [3, 15, 27, 39, 51] })
+    const { peekFrames } = runOriginal(src, ['readPeek','peekFrames'], {
       videoDir: () => join(tmp, 'bv'),
       tagDir: (_vd, _p, _tag) => d,
       ensureDir: (dd) => mkdirSync(dd, { recursive: true }),
@@ -265,24 +280,24 @@ try {
       findFfmpeg: () => '/fake/ffmpeg', FFMPEG_HINT: 'fake',
       unlinkSync, join, existsSync, statSync,
       // videoshot 桩：真把 5 张图落进批次目录，再返回 times；不联网、不跑 ffmpeg。
-      peekViaVideoShot: async (_bv, _v, dd) => {
-        pNames.forEach((n) => putJpg(dd, n))
-        return { times: [3, 15, 27, 39, 51] }
-      },
+      videoShot:async()=>board([3,15,27,39,51]),
+      download:async (_url,path)=>writeFileSync(path,"board"),
       track: () => {},
       sourceMp4: () => join(tmp, 'source.mp4'),
       jget: async () => ({ data: { durl: [{ url: 'http://fake' }] } }),
       ensureSourceMp4: async () => {}, downloadTo: async () => {},
-      ffExec: () => {}, ffTimeoutMs: () => 1000, fmtSec: (x) => String(x),
+      ffExec: (_bin,args)=>writeFileSync(args.at(-1),"frame"), ffTimeoutMs: () => 1000, fmtSec: (x) => String(x),
     })
     const hit1 = await peekFrames(BV, v, { fresh: false })
     delJpg(d, pNames[2])
-    const rebuilt = await peekFrames(BV, v, { fresh: false })
+    const partial = await peekFrames(BV, v, { fresh:false })
+    const rebuilt = await peekFrames(BV, v, { fresh:true })
     const mRe = readManifest(d)
     const hit2 = await peekFrames(BV, v, { fresh: false })
     out.entries.peek = {
-      hit1: { cached: hit1.cached === true, times: hit1.times },
-      rebuilt: { cached: rebuilt.cached === true, source: rebuilt.source || null, times: rebuilt.times || null },
+      partial:partial.slots.map(x=>[x.file,x.second]),
+      hit1: { cached: hit1.cached === true, times: hit1.slots.map(x=>x.second) },
+      rebuilt: { cached: rebuilt.cached === true, source: rebuilt.source || null, times: rebuilt.slots.map(x=>x.second) },
       rebuiltManifest: { frames: mRe.frames, times: mRe.times, files: mRe.files ?? null },
       rebuiltJpgs: listJpgs(d),
       hit2: { cached: hit2.cached === true },
@@ -293,14 +308,15 @@ try {
   // user-extra.jpg 不匹配 ^peek-\d+\.jpg$：命中判定 / 等锁回读里的 jpgs() 都应过滤掉它。
   {
     const d = mkCase('peek-foreign')
-    const v = { p: 1, dur: 60, aid: 1, cid: 1 }
+    const v = { p: 1, pages: 1, dur: 60, aid: 1, cid: 1 }
     const pNames = [1, 2, 3, 4, 5].map((i) => `peek-${String(i).padStart(2, '0')}.jpg`)
     pNames.forEach((n) => putJpg(d, n))
     putJpg(d, 'user-extra.jpg')
     const times = [3, 15, 27, 39, 51]
-    writeManifest(d, { ok: true, bv: BV, p: 1, frames: 5, times })
+    writeManifest(d, { ok: true, bv: BV, p: 1, cid:1, frames: 5, files:pNames, source:"videoshot", times })
     let reshootCalls = 0
-    const { peekFrames } = runOriginal(src, ['peekFrames'], {
+    const { peekFrames } = runOriginal(src, ['readPeek','peekFrames'], {
+      ledgerFilesOf:()=>proofSet(pNames),
       videoDir: () => join(tmp, 'bv'),
       tagDir: (_vd, _p, _tag) => d,
       ensureDir: (dd) => mkdirSync(dd, { recursive: true }),
@@ -310,11 +326,7 @@ try {
       findFfmpeg: () => '/fake/ffmpeg', FFMPEG_HINT: 'fake',
       unlinkSync, join, existsSync, statSync,
       // 桩记一次重抽：命中路径不该走到这里。
-      peekViaVideoShot: async (_bv, _v, dd) => {
-        reshootCalls++
-        pNames.forEach((n) => putJpg(dd, n))
-        return { times }
-      },
+      videoShot:async()=>{reshootCalls++;return board(times)},
       track: () => {},
       sourceMp4: () => join(tmp, 'source.mp4'),
       jget: async () => ({ data: { durl: [{ url: 'http://fake' }] } }),
@@ -325,7 +337,7 @@ try {
     const mRe = readManifest(d)
     const jpgsNow = listJpgs(d)
     out.entries.peekForeign = {
-      hit: { cached: hit.cached === true, times: hit.times ?? null },
+      hit: { cached: hit.cached === true, times: hit.slots.map(x=>x.second) },
       remanifest: { frames: mRe.frames, times: mRe.times, files: mRe.files ?? null },
       jpgs: jpgsNow,
       extraPresent: jpgsNow.includes('user-extra.jpg'),
@@ -338,7 +350,7 @@ try {
   // 桩标记是否被调用，用户放的 peek-04 必须让它抛错且从未走到 videoshot。
   {
     const d = mkCase('peek-clash-vs')
-    const v = { p: 1, dur: 60, aid: 1, cid: 1 }
+    const v = { p: 1, pages: 1, dur: 60, aid: 1, cid: 1 }
     const pNames = [1, 2, 3, 4, 5].map((i) => `peek-${String(i).padStart(2, '0')}.jpg`)
     pNames.forEach((n) => putJpg(d, n))
     // 清单只记前 3 张（本批产物），用户放的 peek-04/05 不在清单、序号又超 frames=3。
@@ -346,7 +358,7 @@ try {
     const md5_04_before = createHash('md5').update(readFileSync(join(d, pNames[3]))).digest('hex')
     let vsCalled = 0, ffCalled = 0
     const trace = []
-    const { peekFrames } = runOriginal(src, ['peekFrames'], {
+    const { peekFrames } = runOriginal(src, ['readPeek','peekFrames'], {
       videoDir: () => join(tmp, 'bv'),
       tagDir: (_vd, _p, _tag) => d,
       ensureDir: (dd) => mkdirSync(dd, { recursive: true }),
@@ -354,7 +366,7 @@ try {
       tryLock: async () => ({}), unlock: () => {}, waitManifest: async () => null,
       findFfmpeg: () => '/fake/ffmpeg', FFMPEG_HINT: 'fake',
       unlinkSync, join, existsSync, statSync, basename: (p) => p.split(/[\\/]/).pop(),
-      peekViaVideoShot: async () => { vsCalled++; trace.push('vs'); return { times: [3, 15, 27, 39, 51] } },
+      videoShot: async () => { vsCalled++; trace.push('vs'); return board([3,15,27,39,51]) },
       track: () => {},
       sourceMp4: () => join(tmp, 'source.mp4'),
       jget: async () => ({ data: { durl: [{ url: 'http://fake' }] } }),
@@ -379,7 +391,7 @@ try {
   {
     const d = mkCase('grab')
     gNames.forEach((n) => putJpg(d, n))
-    writeManifest(d, { ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, files: gNames, times: null })
+    writeManifest(d, signed(d,{ ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, times: null },gNames))
     const { grabFrames } = runOriginal(src, ['grabFrames'], {
       tuning: () => ({ maxFrames: 1000 }),
       viewOf: async () => ({ dur: 60, aid: 1, cid: 1, p: 1 }),
@@ -445,7 +457,7 @@ try {
     const d = mkCase('grab-hit-frames')
     gNames.forEach((n) => putJpg(d, n))
     putJpg(d, 'keep.jpg')
-    writeManifest(d, { ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, files: gNames, times: null })
+    writeManifest(d, signed(d,{ ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, times: null },gNames))
     const { grabFrames } = runOriginal(src, ['grabFrames'], {
       tuning: () => ({ maxFrames: 1000 }),
       viewOf: async () => ({ dur: 60, aid: 1, cid: 1, p: 1 }),
@@ -651,13 +663,15 @@ try {
   // 原 C636 的凑数对照直接在夹具里调 framesBatchComplete，没经过 grabFrames 入口，
   // 于是「生产路径必须传 nameFilter 第七参」只有注释在守：反向实验去掉第七参照样绿。
   // 这里走真 grabFrames 函数体，用捕获桩记录入口实际传参；造凑数场景
-  // （2 真帧 + notes.jpg，manifest.frames=3 无 files，数量口径靠 nameFilter 挡）：
-  //   带第七参 → notes 被挡 → 未命中；把第七参丢掉 → 3 张凑数 → 命中。
-  // 由 verify 断「seventhIsFn=true / 带参未命中 / 丢参命中」，漏传任一处必然红。
+  // （2 真帧 + notes.jpg，当前凭证恶意列入异形名）：
+  //   真入口记录第七参；现行 frameView/身份清单也会拦异形，故丢过滤仍不可命中。
+  // 历史无 files 数量口径另用真 framesCacheHit 对照，丢过滤仍能凑数，守住原反向牙。
   {
     const d = mkCase('entry-filter')
     putJpg(d, gNames[0]); putJpg(d, gNames[1]); putJpg(d, 'notes.jpg')
-    writeManifest(d, { ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, times: null })
+    const oldCount={ ok: true, bv: BV, p: 1, step: S, scene: false, frames: 3, times: null }
+    const oldNames=listJpgs(d)
+    writeManifest(d,signed(d,oldCount,oldNames))
     const baseStubs = () => ({
       tuning: () => ({ maxFrames: 1000 }),
       viewOf: async () => ({ dur: 60, aid: 1, cid: 1, p: 1 }),
@@ -696,7 +710,9 @@ try {
     }
     const { grabFrames } = runOriginal(src, ['grabFrames'], { ...baseStubs(), framesCacheHit: spy })
     const withFilter = await grabFrames(BV, { step: 20 })
-    // ② 反向对照：注入丢掉第七参的桩，模拟「入口漏传 nameFilter」——应凑数命中。
+    // ② 反向对照：恢复同一坏清单并注入漏传第七参，当前回执的成员筛仍应拦；旧数量口径另证。
+    delJpg(d,gNames[2])
+    writeManifest(d,signed(d,oldCount,oldNames))
     const strip = (...args) => framesCacheHit(...args.slice(0, 6))
     const { grabFrames: grabStrip } = runOriginal(src, ['grabFrames'], { ...baseStubs(), framesCacheHit: strip })
     const noFilter = await grabStrip(BV, { step: 20 })
@@ -704,18 +720,20 @@ try {
       seen,
       withFilterCached: withFilter.cached === true,
       withoutFilterCached: noFilter.cached === true,
+      oldWithoutFilterCached: framesCacheHit(oldCount,S,false,null,oldNames),
+      oldWithFilterCached: framesCacheHit(oldCount,S,false,null,oldNames,null,(n,want)=>frameMembers('bv',{bv:BV}).accept(n,want)),
     }
   }
 
   // ── 第一件（派单 20261209-2147-dsh / Astra 2146 定点①②）──────────────────
-  // ① 回执帧数：老清单只有 frames、无 files，盘上另有命名同构的用户 BV-04 →
-  //   命中回执 frames 必须是 want(3) 不是目录命名数(4)。覆盖 grab 与 local 两入口。
+  // ① 回执帧数：盘上另有命名同构的用户 BV-04。grab 无身份老清单必须拒绝冒称且保字节；
+  //   有身份三张当前帧、以及 local 老清单命中仍须为三张而非四张。
   // ② at 冲突：用户预放与本次参数同名的 f_7m40s.jpg，同参但缓存未命中 →
   //   写出前拦住、点名该文件、不覆盖、原字节不变、零 ffExec。
   // ④ 估算外序列：等间隔写出必须先过 -frames:v 上限（钉在 plannedGrab 核对范围），
   //   捕获桩记录 ffExec 的 args，verify 断含 -frames:v 且值 = ceil(dur/step)。
   {
-    // ①-grab：老清单无 files + 用户 BV-04
+    // ①-grab：先旧无身份拒绝，再同字节有身份命中；用户 BV-04 全程不动。
     const d = mkCase('fix1-grab-frames')
     gNames.forEach((n) => putJpg(d, n))
     const n04 = `${BV}-04.jpg`
@@ -738,10 +756,15 @@ try {
       ensureSourceMp4: async () => {}, downloadTo: async () => {}, frameFilesToKeep,
       statSync: (p) => { try { const s = statSync(p); return { size: 1, mtimeMs: s.mtimeMs } } catch { return { size: 1, mtimeMs: -1 } } },
       appendLedger: () => {}, sceneTimes: () => ({ ok: false, times: [], why: 'stub' }),
-      pickEvenly: () => [], track: () => {}, ffExec: () => {}, ffTimeoutMs: () => 1000,
+      pickEvenly: () => [], track: () => {}, ffExec: (_bin,args) => {const td=dirname(args.at(-1)); for(const n of gNames) writeTmpJpg(td,n)}, ffTimeoutMs: () => 1000,
     })
+    let legacyRefused=false
+    try { await grabNoFiles(BV,{step:20}) } catch(e){ if(!String(e.message).includes('没有覆盖或删除')) throw e; legacyRefused=true }
+    const legacyPreserved = gNames.every(n=>readFileSync(join(d,n),'utf8')==='fake-jpg')
+    writeManifest(d,signed(d,{ok:true,bv:BV,p:1,step:S,scene:false,frames:3,times:null},gNames))
     const grabHit = await grabNoFiles(BV, { step: 20 })
     out.entries.fix1Grab = {
+      legacyRefused, legacyPreserved,
       cached: grabHit.cached === true,
       frames: grabHit.frames ?? null,
       jpgCount: listJpgs(d).length,
@@ -811,7 +834,7 @@ try {
       videoDir: () => join(tmp, 'bv'), tagDir: (_vd, _p, _tag) => df,
       sourceMp4: () => join(tmp, 'source.mp4'), join,
       ensureDir: (dd) => mkdirSync(dd, { recursive: true }),
-      listJpgs, readManifest: () => manifest, writeManifest: () => {}, framesCacheHit: () => false,
+      listJpgs, readManifest: (d) => readManifest(d) || manifest, writeManifest, framesCacheHit: () => false,
       unprovenOverwrites, console,
       tryLock: async () => ({}), unlock: () => {}, waitManifest: async () => null,
       provableNamesIn: () => new Set(), readdirSync, rmSync,

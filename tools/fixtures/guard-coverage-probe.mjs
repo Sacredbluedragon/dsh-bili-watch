@@ -10,13 +10,17 @@
  * 只写 _临时 下的副本，不动生产树、不动发布树、不跑 release.ps1。
  */
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync, readdirSync, rmSync } from 'node:fs'
-import { join, resolve, dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { join, resolve, dirname, win32 } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '../..')
+const profileExample = win32.join('T:\\', 'Users', 'Public', 'scanner fixture', 'sentinel.txt')
+// Deliberately synthetic, deterministic 32-hex value for the native credential detector.
+const cookieExample = 'SESSDATA=' + JSON.stringify(createHash('sha256').update('public-guard-regression-v1').digest('hex').slice(0, 32))
 const report = { fatal: null, defect: {}, capability: {}, notes: { runs: {}, samples: {} } }
 
 function say(k, v) { report.notes[k] = v }
@@ -42,7 +46,7 @@ function mkBox({ files = ['scripts/_leak.mjs'], withLook = true, leakInPkg = fal
   }
   if (withLook) w('tools/look.mjs', '#!/usr/bin/env node\nconsole.log("fixture help")\n')
   if (files.length) {
-    w('scripts/_leak.mjs', leakInPkg ? "// 泄漏样本 D:\\007 Dsh工作区\n" : '// clean\n')
+    w('scripts/_leak.mjs', leakInPkg ? '// synthetic path: ' + profileExample + '\n' : '// clean\n')
   }
   let notesPath = null
   if (notes !== null) {
@@ -69,7 +73,7 @@ try {
   {
     const empty = mkBox({ files: [], leakInPkg: true })
     // 造一份真泄漏在盘上，但 files=[] 时守卫扫不到它：正是 DSH 复现的假绿。
-    empty.w('scripts/_leak.mjs', "// 泄漏样本 D:\\007 Dsh工作区\n")
+    empty.w('scripts/_leak.mjs', '// synthetic path: ' + profileExample + '\n')
     const rEmpty = run(empty)
     report.notes.runs.c190Empty = { rc: rEmpty.rc, out: rEmpty.out.slice(0, 900) }
     report.defect.C190_noFilesRed = rEmpty.rc !== 0
@@ -111,8 +115,8 @@ try {
   // ── C192：body 面三条样本各自 rc≠0 并点名规则；三面 D2 全绿 ─────────────────
   {
     const SAMPLES = {
-      cred: 'SESSDATA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n',
-      path: '路径在 E:\\Users\\someone\\work 下\n',
+      cred: cookieExample + '\n',
+      path: '路径在 ' + profileExample + ' 下\n',
       number: '内部编号 C190 已修\n',
       sysPath: '示例：C:\\Windows\\System32 是系统默认路径，不该被误伤\n',
     }
@@ -154,7 +158,7 @@ try {
       && /CRED_RULES/.test(pubSrc) && /SESSDATA_RULE/.test(leakSrc)
       && !/\['真 SESSDATA 值',\s*\//.test(pubSrc + leakSrc)   // 两边都不许本地再写一份
     // EXEMPT 按规则名：GNU tar 同一行里塞真 SESSDATA，仍必须被凭据规则抓住
-    const exemptBox = mkBox({ notes: 'GNU tar 示例 SESSDATA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n' })
+    const exemptBox = mkBox({ notes: 'GNU tar 示例 ' + cookieExample + '\n' })
     const rExempt = run(exemptBox, [exemptBox.notesPath])
     report.notes.runs.c192ExemptLine = { rc: rExempt.rc, out: rExempt.out.slice(0, 500) }
     report.capability.C192_exemptByRuleNotWholeLine = rExempt.rc !== 0 && /\[真 SESSDATA 值\]/.test(rExempt.out)

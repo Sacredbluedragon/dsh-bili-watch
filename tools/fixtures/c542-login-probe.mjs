@@ -19,10 +19,11 @@ const PRELOAD_SRC = [
   "import { appendFileSync } from 'node:fs'",
   "const MODE = process.env.LOGIN4_MODE || ''",
   "const CF = process.env.LOGIN4_COUNT_FILE || ''",
-  'const realFetch = globalThis.fetch',
+  "import { createRequire } from 'node:module'",
+  "const req=createRequire(import.meta.url); for (const name of ['node:http','node:https','node:net','node:tls']) { const m=req(name); for (const k of ['request','get','connect','createConnection']) if(typeof m[k]==='function') m[k]=()=>{throw Error('fixture: real network denied')} }",
   'globalThis.fetch = function (input, init) {',
   "  const raw = typeof input === 'string' ? input : String(input?.url ?? input)",
-  "  if (!raw.includes('/x/web-interface/nav')) return realFetch(input, init)",
+  "  if (!raw.includes('/x/web-interface/nav')) throw new Error('fixture: unexpected fetch denied')",
   "  if (CF) { try { appendFileSync(CF, 'nav\\n') } catch {} }",
   "  const json = (o) => Promise.resolve(new Response(JSON.stringify(o), { status: 200, headers: { 'content-type': 'application/json' } }))",
   "  if (MODE === 'boolTrue') return json({ code: 0, data: { isLogin: true, uname: '夹具UP', mid: 123, level_info: { current_level: 2 } } })",
@@ -34,7 +35,7 @@ const PRELOAD_SRC = [
   "  if (MODE === 'risk412') return Promise.resolve(new Response('触发风控页面', { status: 412, headers: { 'content-type': 'text/plain' } }))",
   "  if (MODE === 'html200') return Promise.resolve(new Response('<html>风控拦截页</html>', { status: 200, headers: { 'content-type': 'text/html' } }))",
   "  if (MODE === 'risk352') return json({ code: -352, message: '请求过于频繁' })",
-  '  return realFetch(input, init)',
+  "  throw new Error('fixture: unexpected fetch denied')",
   '}',
 ].join('\n')
 
@@ -51,8 +52,12 @@ try {
   const preUrl = pathToFileURL(pre).href
   for (const mode of MODES) {
     const cf = join(dir, 'count-' + mode)
-    const env = { ...process.env, DSH_HOME: home, BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps, LOGIN4_MODE: mode, LOGIN4_COUNT_FILE: cf, NODE_OPTIONS: '--import ' + preUrl }
-    const r = spawnSync(process.execPath, [LOOK, 'login', '--check'], { env, encoding: 'utf8', timeout: 30000 })
+    const env = { DSH_HOME: home, BILI_WATCH_DEPS: deps, BILI_WATCH_PROJ: deps, LOGIN4_MODE: mode, LOGIN4_COUNT_FILE: cf }
+    for (const k of ['SystemRoot', 'WINDIR', 'NODE_OPTIONS', 'DOT_GATE_ALLOW', 'DOT_GATE_TRACE']) if (process.env[k]) env[k] = process.env[k]
+    for (const k of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'BILI_WATCH_CACHE', 'XDG_CACHE_HOME', 'HF_HOME', 'PATH', 'ProgramFiles']) {
+      env[k] = join(dir, k); mkdirSync(env[k], { recursive: true })
+    }
+    const r = spawnSync(process.execPath, ['--import', preUrl, LOOK, 'login', '--check'], { env, encoding: 'utf8', timeout: 30000 })
     const text = (r.stdout || '') + (r.stderr || '')
     const first = text.split('\n').find((l) => /^[✓✗?]/.test(l)) || ''
     const nav = existsSync(cf) ? readFileSync(cf, 'utf8').split('\n').filter(Boolean).length : 0

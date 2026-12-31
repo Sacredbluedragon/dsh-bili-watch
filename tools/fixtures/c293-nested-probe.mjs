@@ -9,7 +9,7 @@
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -18,10 +18,10 @@ const LEAK = join(ROOT, 'scripts', 'check-release-leak.mjs')
 const TEXT = join(ROOT, 'scripts', 'check-public-text.mjs')
 const tmp = mkdtempSync(join(tmpdir(), 'c293-'))
 
-// 两道闸都必命中：release-leak 的「Windows 绝对路径」/「内部工作区」，
+// 两道闸都必命中：release-leak 的「Windows 绝对路径」/「Windows 绝对路径」，
 // public-text 包内容面的「内部路径」。哨兵前提由 C293 的平铺断言守着，
 // 万一规则变了导致这个串不命中，判据会红在「平铺没被点名」，不会假绿。
-const BAD = 'D:\\007 Dsh工作区\\c293\\sentinel'
+const BAD = win32.join('T:\\', 'Users', 'Public', 'scanner fixture', 'sentinel.txt')
 const CLEAN = 'a harmless packaging note'
 
 function run(script, args) {

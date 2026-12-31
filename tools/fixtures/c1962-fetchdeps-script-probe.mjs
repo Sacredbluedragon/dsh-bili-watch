@@ -1,262 +1,118 @@
 /**
- * C1963 夹具（0.5.0 Python 运行环境安装器）：
- *   在 vm 沙箱里跑原样 ensureVenv / moveSemiVenv / ensureAsr / ensureOcr（从 scripts/fetch-deps.mjs 切片），
- *   不实际装包、不联网、不碰真实 deps：
- *   s1  ensureAsr 非 DRY、venv 缺失、pip 成功但装完 import 失败 → 抛错「装了但 import 失败」、venv 改名留档、脚本已复制
- *   s2  ensureAsr DRY、已有坏 venv 且缺脚本 → 零写盘/零 newVenv/零 pip/零改名，只打印 dry-run 计划
- *   s3  ensureAsr 健康对照（python 在、脚本在、import 通过）→ skipped，探针带 -B -c 与共享 ASR_IMPORT_CODE
- *   s4  ensureOcr 健康对照 → skipped，探针带 -B -c 与共享 OCR_IMPORT_CODE（双包 try/except）
- *   s5  ensureOcr 非 DRY 重建 import 失败 → 抛错 + 改名留档（不算成功）
- *   s6  ensureOcr DRY 坏 venv → 零写盘/零安装
- *   s7  ensureOcr 插件缺 tools/ocr.py 非 DRY → 抛「OCR 脚本缺失」，零安装
- *   s8  ensureOcr DRY 插件缺 tools/ocr.py → 不抛、零写盘；缺脚本时 ready() 拦住不跑导入探测
- *   s9  ensureAsr FORCE 重建（健康也不跳过）→ newVenv + pip 后 import 通过 → ok
- *   s10 ensureVenv pip 失败 → 抛「安装 … 失败」+ 改名留档
- *   s11 安装目标就是 DEPS：proj 下已有完整 Python 环境时，ensureAsr 的 newVenv 仍建在 DEPS/.venv-asr；计划里 install.* 全在 DEPS
- *   s12 直接真跑 moveSemiVenv：旧 old 目录被清、venv 改名为新 old-*
- * stdout 只吐一行 C1962_FETCHDEPS_JSON=...
+ * C1963: production E recognition strategy + D managed venv, controlled native
+ * Python/pip responses with real files/transactions. No network/real installs.
+ * Old moveSemiVenv policy replaced by restore-before-retry/no unowned deletion.
+ * Every original s1-s12 scenario asserted here; verify reads the result marker.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, copyFileSync } from 'node:fs'
+import assert from 'node:assert/strict'
+import { existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,lstatSync,writeFileSync,copyFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
-import vm from 'node:vm'
-
-const IS_WIN = process.platform === 'win32'
-const HERE = dirname(fileURLToPath(import.meta.url))
-const ROOT = join(HERE, '..', '..')
-const SRC = readFileSync(join(ROOT, 'scripts', 'fetch-deps.mjs'), 'utf8')
-const sliceFn = (src, header) => {
-  const a = src.indexOf(header)
-  if (a < 0) throw new Error('找不到函数头：' + header)
-  let i = src.indexOf('(', a)
-  let pd = 0
-  for (; i < src.length; i++) {
-    if (src[i] === '(') pd++
-    else if (src[i] === ')' && --pd === 0) { i++; break }
-  }
-  const open = src.indexOf('{', i)
-  let depth = 0
-  for (let j = open; j < src.length; j++) {
-    if (src[j] === '{') depth++
-    else if (src[j] === '}' && --depth === 0) return src.slice(a, j + 1)
-  }
-  throw new Error('函数体大括号不闭合：' + header)
+import { dirname,basename,join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { randomUUID,createHash } from 'node:crypto'
+import { pyEnvPlan,resolveProjRoot,pythonExecutable,ASR_IMPORT_CODE,OCR_IMPORT_CODE } from '../../lib/py-env-plan.mjs'
+import { createVenvInstaller } from '../../lib/installer-venv.mjs'
+import { createRecognitionInstaller } from '../../lib/installer-recognition.mjs'
+const ROOT=join(dirname(fileURLToPath(import.meta.url)),'..','..'),win=process.platform==='win32'
+const tmp=mkdtempSync(join(tmpdir(),'c1962-fetchdeps-')),out={fatal:null}
+const sha=b=>createHash('sha256').update(b).digest('hex')
+function snapshot(p){
+ if(!existsSync(p))return []
+ const s=lstatSync(p);if(s.isFile())return [sha(readFileSync(p))]
+ assert(s.isDirectory()&&!s.isSymbolicLink())
+ return readdirSync(p).sort().map(n=>[n,snapshot(join(p,n))])
 }
-const dirSize = (dir) => {
-  let bytes = 0
-  const walk = (d) => {
-    let list = []
-    try { list = readdirSync(d, { withFileTypes: true }) } catch { return }
-    for (const e of list) {
-      const p = join(d, e.name)
-      if (e.isDirectory()) walk(p)
-      else { try { bytes += statSync(p).size } catch {} }
-    }
+const kind=p=>{try{const s=lstatSync(p);return s.isDirectory()&&!s.isSymbolicLink()?'directory':'other'}catch(e){if(e.code==='ENOENT')return 'missing';throw e}}
+const ready=p=>{try{const st=lstatSync(p);return st.isFile()&&st.size>0}catch{return false}}
+const py=v=>pythonExecutable(v,{win})
+const mkPy=(venv,content='original interpreter')=>{mkdirSync(dirname(py(venv)),{recursive:true});writeFileSync(py(venv),content)}
+const mkDeps=(name,which='')=>{const deps=join(tmp,name);mkdirSync(deps);if(which)mkPy(join(deps,'.venv-'+which));return deps}
+const script=(deps)=>join(deps,'_bili-asr.py')
+const asr=(deps)=>join(deps,'.venv-asr'),ocr=(deps)=>join(deps,'.venv-ocr')
+const cfgPlan=(deps,root=ROOT)=>{let cfg={};try{cfg=JSON.parse(readFileSync(join(deps,'deps-config.json'),'utf8'))}catch{};return pyEnvPlan({deps,proj:resolveProjRoot({deps,env:{},cfg}),pluginRoot:root,win,exists:existsSync})}
+const old=(deps,which='asr')=>snapshot(join(deps,'.venv-'+which))
+const journal=(deps,which='asr')=>join(deps,'.venv-'+which+'.installing')
+const mark=(n,detail)=>{out[n]={passed:true,detail}}
+function bind({deps,root=ROOT,dry=false,force=false,importOk=true,pipRc=0}){
+ const calls={probe:[],native:[],creates:[],pip:[],logs:[],steps:[],skips:[],gpu:[],mutations:[]}
+ const mutation=(name,fn)=>(...args)=>{calls.mutations.push([name,...args]);assert(!dry,'dry-run write: '+name);return fn(...args)}
+ const run=(cmd,args)=>{
+  calls.native.push({cmd,args});assert(args.includes('-I')&&args.includes('-B'))
+  if(args.includes('-c')){
+   const code=args[args.indexOf('-c')+1]
+   if(code.includes('sys.prefix'))return {code:0,out:'',err:''}
+   assert([ASR_IMPORT_CODE,OCR_IMPORT_CODE].includes(code),'unexpected package probe')
+   calls.probe.push({cmd,args,code})
+   return {code:importOk?0:1,out:'',err:importOk?'':'E synthetic import failure'}
   }
-  walk(dir)
-  return bytes
+  assert(args.includes('pip')&&args.includes('--version'))
+  return {code:0,out:'pip fixture',err:''}
+ }
+ const runLogged=async(cmd,args)=>{
+   assert(!dry,'dry-run child write')
+   if(args[0]==='-m'&&args[1]==='venv'){
+    const v=args[args.length-1];assert([asr(deps),ocr(deps)].includes(v));calls.creates.push(v);mkPy(v,'candidate interpreter '+randomUUID())
+    return {code:0,out:'',err:''}
+   }
+   if(args.includes('pip')&&args.includes('install')){
+    calls.pip.push({cmd,args});assert([py(asr(deps)),py(ocr(deps))].includes(cmd))
+    return {code:pipRc,out:'',err:pipRc?'synthetic pip failure':''}
+   }
+   throw Error('unexpected native command: '+cmd+' '+args.join(' '))
+ }
+ const log=x=>calls.logs.push(String(x)),deny=()=>{throw Error('unexpected network or uv fallback')}
+ const ports={kind,exists:existsSync,join,dirname,basename,mkdir:mutation('mkdir',p=>mkdirSync(p)),rename:mutation('rename',renameSync),remove:mutation('remove',(p,r)=>rmSync(p,{recursive:r,force:true})),read:p=>readFileSync(p,'utf8'),writeExclusive:mutation('write',(p,s)=>writeFileSync(p,s,{flag:'wx'})),unique:randomUUID,plan:()=>({mode:'python',version:'3.12',uv:'',exe:'fixture-python',desc:'fixture-python 3.12'}),systemPython:deny,uvPath:()=>'',run,runLogged,download:deny,step:s=>calls.steps.push(s),skip:s=>calls.skips.push(s),print:log,error:log,log,clean:s=>s}
+ const {ensureVenv}=createVenvInstaller({deps,root,win,force,dry,proxy:'',index:'https://pypi.org/simple',explicitPython:true},ports)
+ const {ensureAsr,ensureOcr}=createRecognitionInstaller({root,dry},{plan:()=>cfgPlan(deps,root),exists:existsSync,scriptReady:ready,join,dirname,mkdir:mutation('scriptDir',p=>mkdirSync(p,{recursive:true})),copy:mutation('copyScript',copyFileSync),print:log,ensureVenv,applyAsrGpu:async(py,status)=>{calls.gpu.push({py,status});return {status,note:dry?'dry-run':'fixture CPU'}}})
+ return {ensureAsr,ensureOcr,calls}
 }
-
-const out = { fatal: null }
-const tmp = mkdtempSync(join(tmpdir(), 'c1962-fetchdeps-'))
-try {
-  const { pyEnvPlan, resolveProjRoot, pythonExecutable, ASR_IMPORT_CODE, OCR_IMPORT_CODE } =
-    await import(pathToFileURL(join(ROOT, 'lib', 'py-env-plan.mjs')).href)
-  const venvBody = sliceFn(SRC, 'async function ensureVenv(')
-  const moveBody = sliceFn(SRC, 'function moveSemiVenv(')
-  const asrBody = sliceFn(SRC, 'async function ensureAsr() {')
-  const ocrBody = sliceFn(SRC, 'async function ensureOcr() {')
-
-  const mkPlan = (deps, pluginRoot) => () => {
-    let cfg = {}
-    try { cfg = JSON.parse(readFileSync(join(deps, 'deps-config.json'), 'utf8')) || {} } catch {}
-    const proj = resolveProjRoot({ deps, env: {}, cfg })
-    return pyEnvPlan({ deps, proj, pluginRoot, win: IS_WIN, exists: existsSync })
-  }
-  const mkPy = (venvDir) => {
-    const py = pythonExecutable(venvDir, { win: IS_WIN })
-    mkdirSync(dirname(py), { recursive: true })
-    writeFileSync(py, '', 'utf8')
-    return py
-  }
-  const mkDeps = (name, { asr = false, ocr = false } = {}) => {
-    const d = join(tmp, name)
-    mkdirSync(d, { recursive: true })
-    if (asr) mkPy(join(d, '.venv-asr'))
-    if (ocr) mkPy(join(d, '.venv-ocr'))
-    return d
-  }
-  const pluginSrc = join(ROOT, 'deps', '_bili-asr.py')
-  const pluginSrcText = readFileSync(pluginSrc, 'utf8')
-
-  const runOne = async ({ body, call, deps, pluginRoot = ROOT, dry = false, force = false, importOk = true, pipRc = 0 }) => {
-    const logs = []
-    const runCalls = []
-    const pipCalls = []
-    const newVenvCalls = []
-    const steps = []
-    const skipped = []
-    const report = { res: null, err: '' }
-    const ctx = {
-      DEPS: deps, ROOT: pluginRoot, DRY: dry, FORCE: force,
-      IS_WIN, GPU: '', IN_ALL: false, PY_INDEX: 'https://example.invalid/simple',
-      sep, join, dirname, existsSync, mkdirSync, copyFileSync, readdirSync, rmSync, renameSync, statSync, writeFileSync,
-      console: { log: (s) => logs.push(String(s)), error: (s) => logs.push('ERR ' + String(s)) },
-      log: (s) => logs.push(String(s)),
-      step: (s) => steps.push(String(s)),
-      skip: (s) => skipped.push(String(s)),
-      mb: (n) => `${(n / 1024 / 1024).toFixed(1)} MB`,
-      dirSize,
-      pythonExecutable,
-      run: (cmd, args) => {
-        const argv = (args || []).map(String)
-        runCalls.push({ cmd: String(cmd), args: argv })
-        if (argv.includes('-c')) {
-          return importOk
-            ? { code: 0, out: '', err: '' }
-            : { code: 1, out: '', err: 'ModuleNotFoundError: No module named faster_whisper' }
-        }
-        return { code: 0, out: '', err: '' }
-      },
-      pyPlan: () => ({ mode: 'python', version: '3.12', uv: '', exe: 'fake-python', desc: 'probe' }),
-      newVenv: async (venv) => {
-        newVenvCalls.push(String(venv))
-        return mkPy(venv)
-      },
-      bootstrapPip: async () => true,
-      pipInstall: async (real, args) => {
-        pipCalls.push({ real: String(real), args: (args || []).map(String) })
-        return { code: pipRc, out: '', err: pipRc === 0 ? '' : 'pip synthetic failure' }
-      },
-      cudaRuntimeSupported: () => false,
-      probeNvidia: () => ({ ok: false, why: 'stub' }),
-      pythonInstallPlan: mkPlan(deps, pluginRoot),
-      ASR_IMPORT_CODE, OCR_IMPORT_CODE,
-      report,
-    }
-    const script = `${moveBody}\n${venvBody}\n${body}\n(async () => { try { report.res = await (${call}) } catch (e) { report.err = String(e && e.message ? e.message : e) } })()`
-    await vm.runInNewContext(script, ctx, { timeout: 10000 })
-    return { res: report.res, err: report.err, logs, runCalls, pipCalls, newVenvCalls, steps, skipped, dirs: safeList(deps) }
-  }
-  const safeList = (d) => { try { return readdirSync(d).sort() } catch { return [] } }
-
-  // s1：非 DRY、venv 缺失、pip 0 但 import 失败
-  {
-    const deps = mkDeps('s1')
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, importOk: false })
-    const scriptDst = join(deps, '_bili-asr.py')
-    out.s1 = {
-      ...p,
-      scriptExists: existsSync(scriptDst),
-      scriptSame: existsSync(scriptDst) && readFileSync(scriptDst, 'utf8') === pluginSrcText,
-      venvAlive: existsSync(join(deps, '.venv-asr')),
-      olds: p.dirs.filter((n) => n.startsWith('.venv-asr.old-')),
-    }
-  }
-  // s2：DRY、坏 venv、缺脚本 → 零写盘
-  {
-    const deps = mkDeps('s2', { asr: true })
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, dry: true, importOk: false })
-    out.s2 = {
-      ...p,
-      scriptExists: existsSync(join(deps, '_bili-asr.py')),
-      venvAlive: existsSync(join(deps, '.venv-asr')),
-    }
-  }
-  // s3：ASR 健康对照
-  {
-    const deps = mkDeps('s3', { asr: true })
-    writeFileSync(join(deps, '_bili-asr.py'), '# synth\n', 'utf8')
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, importOk: true })
-    out.s3 = p
-  }
-  // s4：OCR 健康对照
-  {
-    const deps = mkDeps('s4', { ocr: true })
-    const p = await runOne({ body: ocrBody, call: 'ensureOcr()', deps, importOk: true })
-    out.s4 = p
-  }
-  // s5：OCR 非 DRY 重建 import 失败
-  {
-    const deps = mkDeps('s5', { ocr: true })
-    const p = await runOne({ body: ocrBody, call: 'ensureOcr()', deps, importOk: false })
-    out.s5 = { ...p, venvAlive: existsSync(join(deps, '.venv-ocr')), olds: p.dirs.filter((n) => n.startsWith('.venv-ocr.old-')) }
-  }
-  // s6：OCR DRY 坏 venv
-  {
-    const deps = mkDeps('s6', { ocr: true })
-    const p = await runOne({ body: ocrBody, call: 'ensureOcr()', deps, dry: true, importOk: false })
-    out.s6 = { ...p, venvAlive: existsSync(join(deps, '.venv-ocr')) }
-  }
-  // s7：OCR 插件缺 tools/ocr.py 非 DRY
-  {
-    const deps = mkDeps('s7')
-    const fakePlugin = join(tmp, 'empty-plugin')
-    mkdirSync(fakePlugin, { recursive: true })
-    const p = await runOne({ body: ocrBody, call: 'ensureOcr()', deps, pluginRoot: fakePlugin, importOk: true })
-    out.s7 = { ...p, venvAlive: existsSync(join(deps, '.venv-ocr')) }
-  }
-  // s8：OCR DRY 插件缺脚本（不抛、ready 拦住探针）
-  {
-    const deps = mkDeps('s8', { ocr: true })
-    const fakePlugin = join(tmp, 'empty-plugin')
-    mkdirSync(fakePlugin, { recursive: true })
-    const p = await runOne({ body: ocrBody, call: 'ensureOcr()', deps, pluginRoot: fakePlugin, dry: true, importOk: true })
-    out.s8 = { ...p, venvAlive: existsSync(join(deps, '.venv-ocr')) }
-  }
-  // s9：FORCE 重建（健康也重建），复检通过
-  {
-    const deps = mkDeps('s9', { asr: true })
-    writeFileSync(join(deps, '_bili-asr.py'), '# synth\n', 'utf8')
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, force: true, importOk: true })
-    out.s9 = p
-  }
-  // s10：pip 失败
-  {
-    const deps = mkDeps('s10')
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, pipRc: 1, importOk: true })
-    out.s10 = { ...p, venvAlive: existsSync(join(deps, '.venv-asr')), olds: p.dirs.filter((n) => n.startsWith('.venv-asr.old-')) }
-  }
-  // s11：proj 下有完整 Python 环境时，安装目标仍是 DEPS/.venv-asr
-  {
-    const deps = mkDeps('s11')
-    const projDir = join(tmp, 'proj-s11')
-    mkdirSync(projDir, { recursive: true })
-    mkPy(join(projDir, '.venv-asr'))
-    writeFileSync(join(projDir, '_bili-asr.py'), '# synth\n', 'utf8')
-    writeFileSync(join(deps, 'deps-config.json'), JSON.stringify({ proj: projDir }), 'utf8')
-    const planBefore = mkPlan(deps, ROOT)()
-    const p = await runOne({ body: asrBody, call: 'ensureAsr()', deps, importOk: true })
-    const plan = mkPlan(deps, ROOT)()
-    out.s11 = {
-      ...p,
-      planInstallAsrVenv: plan.install.asrVenv,
-      planInstallAsrPython: plan.install.asrPython,
-      planInstallOcrVenv: plan.install.ocrVenv,
-      planInstallModelHome: plan.install.modelHome,
-      runtimeAsrSelectedBefore: planBefore.asr.python.selected,
-      runtimeAsrHomesBefore: planBefore.asr.python.homes,
-      runtimeAsrSelected: plan.asr.python.selected,
-      runtimeAsrHomes: plan.asr.python.homes,
-    }
-  }
-  // s12：直接真跑 moveSemiVenv
-  {
-    const deps = mkDeps('s12', { asr: true })
-    mkdirSync(join(deps, '.venv-asr.old-20000101000000'), { recursive: true })
-    writeFileSync(join(deps, '.venv-asr.old-20000101000000', 'junk'), 'x', 'utf8')
-    const p = await runOne({ body: '', call: `moveSemiVenv(join(DEPS, '.venv-asr'))`, deps })
-    out.s12 = {
-      ...p,
-      venvAlive: existsSync(join(deps, '.venv-asr')),
-      olds: p.dirs.filter((n) => n.startsWith('.venv-asr.old-')),
-      oldJunkAlive: existsSync(join(deps, '.venv-asr.old-20000101000000')),
-    }
-  }
-} catch (e) {
-  out.fatal = String(e && e.stack ? e.stack : e).slice(0, 900)
-} finally {
-  try { rmSync(tmp, { recursive: true, force: true }) } catch {}
-}
-process.stdout.write(`C1962_FETCHDEPS_JSON=${JSON.stringify(out)}\n`)
+const probeIs=(calls,code,exe)=>{assert(calls.probe.length>0);assert(calls.probe.every(p=>p.code===code&&p.cmd===exe&&p.args.includes('-B')&&p.args.includes('-c')))}
+const quiet=c=>{assert.equal(c.creates.length,0);assert.equal(c.pip.length,0);assert.equal(c.mutations.length,0)}
+const source=join(ROOT,'deps','_bili-asr.py')
+try{
+ // s1 fresh ASR, pip 0 / import failed, no partial candidate, actual script bytes copied
+ {const deps=mkDeps('s1'), env=bind({deps,importOk:false});await assert.rejects(env.ensureAsr,/faster_whisper.*复检失败.*pip 返回 0 不算装成/)
+ assert.deepEqual(env.calls.creates,[asr(deps)]);assert.equal(env.calls.pip.length,1);probeIs(env.calls,ASR_IMPORT_CODE,py(asr(deps)))
+ assert.equal(existsSync(asr(deps)),false);assert.equal(existsSync(journal(deps)),false);assert.equal(sha(readFileSync(script(deps))),sha(readFileSync(source)));assert.equal(env.calls.gpu.length,0);mark('s1','fresh false-pip-green refused, candidate absent, exact script')}
+ // s2 dry bad ASR + missing script, same files, no pip/create/writes
+ {const deps=mkDeps('s2','asr'),before=snapshot(deps),env=bind({deps,dry:true,importOk:false});await env.ensureAsr()
+ quiet(env.calls);assert.deepEqual(snapshot(deps),before);assert(!existsSync(script(deps)));assert.match(env.calls.logs.join('\n'),/\[dry-run\]/);mark('s2','dry ASR untouched')}
+ // s3 warm ASR: shared exact probe on managed path, no install
+ {const deps=mkDeps('s3','asr');writeFileSync(script(deps),'# synth\n');const before=snapshot(deps),env=bind({deps});assert.equal((await env.ensureAsr()).status,'skipped')
+ quiet(env.calls);assert.deepEqual(snapshot(deps),before);probeIs(env.calls,ASR_IMPORT_CODE,py(asr(deps)));assert.equal(env.calls.probe.length,1);mark('s3','warm ASR exact code')}
+ // s4 warm OCR counterpart
+ {const deps=mkDeps('s4','ocr'),before=snapshot(deps),env=bind({deps});assert.equal((await env.ensureOcr()).status,'skipped')
+ quiet(env.calls);assert.deepEqual(snapshot(deps),before);probeIs(env.calls,OCR_IMPORT_CODE,py(ocr(deps)));assert.equal(env.calls.probe.length,1);mark('s4','warm OCR exact dual-module probe')}
+ // s5 failed new OCR must not replace original physical environment; retry belongs in original path
+ {const deps=mkDeps('s5','ocr'),before=old(deps,'ocr'),env=bind({deps,importOk:false});await assert.rejects(env.ensureOcr,/rapidocr_onnxruntime.*复检失败/)
+ assert.deepEqual(env.calls.creates,[ocr(deps)]);assert.equal(env.calls.pip.length,1);probeIs(env.calls,OCR_IMPORT_CODE,py(ocr(deps)));assert.deepEqual(old(deps,'ocr'),before);assert(!existsSync(journal(deps,'ocr')));assert.match(env.calls.logs.join('\n'),/E synthetic import failure/)
+ const retry=bind({deps});assert.equal((await retry.ensureOcr()).status,'skipped');quiet(retry.calls);assert.deepEqual(old(deps,'ocr'),before);mark('s5','bad candidate rejected and previous bytes restored; retry')}
+ // s6 bad OCR in dry-run; read only and explicit plan
+ {const deps=mkDeps('s6','ocr'),before=snapshot(deps),env=bind({deps,dry:true,importOk:false});await env.ensureOcr()
+ quiet(env.calls);assert.deepEqual(snapshot(deps),before);assert.match(env.calls.logs.join('\n'),/\[dry-run\]/);mark('s6','dry bad OCR unchanged')}
+ const absentRoot=join(tmp,'empty-plugin');mkdirSync(absentRoot)
+ // s7 missing package script never starts installation/probe
+ {const deps=mkDeps('s7'),env=bind({deps,root:absentRoot});await assert.rejects(env.ensureOcr,/OCR 脚本缺失/)
+ quiet(env.calls);assert.equal(env.calls.native.length,0);assert(!existsSync(ocr(deps)));mark('s7','missing OCR script refused before any child')}
+ // s8 dry missing OCR script: no package probe, no write
+ {const deps=mkDeps('s8','ocr'),before=snapshot(deps),env=bind({deps,root:absentRoot,dry:true});await env.ensureOcr()
+ quiet(env.calls);assert.equal(env.calls.probe.length,0);assert.deepEqual(snapshot(deps),before);mark('s8','dry missing OCR script no import/no write')}
+ // s9 force ASR warm target is actually replaced and rechecked; no warm short-circuit
+ {const deps=mkDeps('s9','asr');writeFileSync(script(deps),'# synth');const before=old(deps),env=bind({deps,force:true});assert.equal((await env.ensureAsr()).status,'ok')
+ assert.deepEqual(env.calls.creates,[asr(deps)]);assert.equal(env.calls.pip.length,1);probeIs(env.calls,ASR_IMPORT_CODE,py(asr(deps)));assert.equal(env.calls.probe.length,1);assert.notDeepEqual(old(deps),before);assert(!existsSync(journal(deps)));mark('s9','force fresh physical target and recheck')}
+ // s10 pip failure no package import; no partial target; failure not a success
+ {const deps=mkDeps('s10'),env=bind({deps,pipRc:1});await assert.rejects(env.ensureAsr,/安装 .*失败（rc=1/)
+ assert.deepEqual(env.calls.creates,[asr(deps)]);assert.equal(env.calls.pip.length,1);assert.equal(env.calls.probe.length,0);assert(!existsSync(asr(deps)));assert(!existsSync(journal(deps)));mark('s10','pip rc failure and no import/partial target')}
+ // s11 PROJ selects old runtime but installation must create DEPS and leave PROJ byte exact
+ {const deps=mkDeps('s11'),proj=mkDeps('proj-s11','asr');writeFileSync(script(proj),'# synth');writeFileSync(join(deps,'deps-config.json'),JSON.stringify({proj}));const before=snapshot(proj),plan0=cfgPlan(deps),env=bind({deps})
+ assert.equal(plan0.asr.python.selected,py(asr(proj)));assert.equal((await env.ensureAsr()).status,'ok');const plan1=cfgPlan(deps)
+ assert.deepEqual(env.calls.creates,[plan1.install.asrVenv]);assert.equal(plan1.install.asrVenv,asr(deps));assert.equal(plan1.install.ocrVenv,ocr(deps));assert.equal(plan1.install.modelHome,join(deps,'.hf-home'));assert.equal(plan1.asr.python.selected,plan1.install.asrPython);assert.notEqual(plan0.asr.python.selected,plan1.install.asrPython);assert.deepEqual(snapshot(proj),before);mark('s11','managed target wins after installation; PROJ preserved')}
+ // s12 old disposable filename policy explicitly retired: recover valid owned journal;
+ // unrelated .old remains; unknown journal must NOT delete/overwrite anything.
+ {const deps=mkDeps('s12','asr');writeFileSync(script(deps),'# synth');const before=old(deps),legacy=join(deps,'.venv-asr.old-20000101000000');mkdirSync(legacy);writeFileSync(join(legacy,'junk'),'keep');const junk=snapshot(legacy),j=journal(deps)
+ mkdirSync(j);writeFileSync(join(j,'transaction.json'),JSON.stringify({schema:1,target:asr(deps)}));renameSync(asr(deps),join(j,'previous'));mkPy(asr(deps),'half candidate')
+ const env=bind({deps});assert.equal((await env.ensureAsr()).status,'skipped');assert.deepEqual(old(deps),before);assert.deepEqual(snapshot(legacy),junk);assert(!existsSync(j));assert.equal(env.calls.creates.length,0);assert.equal(env.calls.pip.length,0)
+ mkdirSync(j);writeFileSync(join(j,'transaction.json'),'unknown');const unknown=snapshot(deps),guard=bind({deps});await assert.rejects(guard.ensureAsr,/归属不明/);assert.deepEqual(snapshot(deps),unknown);quiet(guard.calls);mark('s12','owned transaction recovery, unowned .old preserved, unknown transaction refused')}
+}catch(e){out.fatal=String(e?.stack||e).slice(0,2000);process.exitCode=1}
+finally{rmSync(tmp,{recursive:true,force:true})}
+process.stdout.write('C1962_FETCHDEPS_JSON='+JSON.stringify(out)+'\n')

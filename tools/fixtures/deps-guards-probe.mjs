@@ -1,3 +1,5 @@
+import {ProbeCache,interpretImport,importResult} from '../../lib/host-probes.mjs'
+import {downloadVerdict} from '../../lib/download-action.mjs'
 import { downloadVmScope } from './run-download-probe.mjs'
 // 依赖安装四个 bug 的判据探针（issue #10 / discussion #9，2026-11-03）。
 //
@@ -23,6 +25,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { depsLockVerdict } from '../../lib/deps-lock.mjs'
+import {DEPS_LOCK_STALE_MS} from '../../lib/plugin-paths.mjs'
+import {observeCliLock} from './installer-lock-gate-probe.mjs'
+import {createVenvInstaller} from '../../lib/installer-venv.mjs'
 import { classifyCudaState, CUDA_STATES, cudaRowFacts } from '../../lib/cuda-dep.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -48,7 +53,7 @@ function sliceFn(src, sig) {
 }
 function newCtx(extra) {
   const ctx = {
-    process,
+    process,downloadVerdict,migrationBusyWhy:()=>'',
     // C227-B：index.js 的平台判定改成 lib/platform.mjs 的别名后，切出来的函数体
     //   在 vm 里少了一个自由变量。补的是真值（不是恒 true 的假桩），平台分支照常可测。
     isWin: () => process.platform === 'win32',
@@ -180,13 +185,14 @@ if (section === 'A') {
   must(c.normalMissing === 1, '正常的缺依赖行不该被状态判断误伤（计数没了）')
   // 2026-11-03 自审第二轮：na 的判定被抽成 cudaRowNa（要能同时覆盖「没卡」和「不知道有没有卡」），
   //   这里改成守「接线」——语义由 deps-review-probe 的 I 节逐条跑；这条只保证没人把它绕开。
-  must(/cudaFacts\s*=\s*cudaRowFacts\(gpu\)/.test(src.replace(/\r\n/g, '\n')), 'index.js 的 cuda 行没把 gpu 交给 cudaRowFacts（判定逻辑被绕开）')
-  must(/na:\s*cudaFacts\.na/.test(src.replace(/\r\n/g, '\n')), 'index.js 的 cuda 行没把 na 交给 cudaFacts（判定逻辑被绕开）')
+  const rowSrc=readFileSync(join(root,'lib/dependency-panel.mts'),'utf8')
+  must(/cudaFacts\s*=\s*cudaRowFacts\(gpu\)/.test(rowSrc), 'index.js 的 cuda 行没把 gpu 交给 cudaRowFacts（判定逻辑被绕开）')
+  must(/na:\s*cudaFacts\.na/.test(rowSrc), 'index.js 的 cuda 行没把 na 交给 cudaFacts（判定逻辑被绕开）')
   // 自审补的一条：早退会让 cudaLibs 恒 false，无卡机器上那行就失去「删除」按钮，
   //   已装的 1.4 GB 运行库清不掉。判据只能落在源码这一行（depRows 是 async 且要真查文件系统，
   //   抠不出来单独跑），所以这里明说是文本判据，不再假装是行为判据。
   must(
-    /removable:\s*gpu\.cudaLibs \|\| cudaSize > 0/.test(src.replace(/\r\n/g, '\n')),
+    /removable:\s*gpu\.cudaLibs \|\| cudaSize > 0/.test(rowSrc),
     'cuda 行的 removable 只看 cudaLibs：无卡早退后「删除」按钮会消失，已装的运行库清不掉',
   )
 
@@ -195,29 +201,11 @@ if (section === 'A') {
 
 if (section === 'B') {
   const src = readFileSync(join(root, 'index.js'), 'utf8').replace(/\r\n/g, '\n')
-  const ttlConst = (src.match(/const IMPORT_TTL_MS = [^\n]+/) || [''])[0]
-  const failConst = (src.match(/const IMPORT_TTL_FAIL_MS = [^\n]+/) || [''])[0]
-  if (!ttlConst || !failConst) broken('找不到 IMPORT_TTL_MS / IMPORT_TTL_FAIL_MS 常量')
-  // 2026-11-03 自审：签名加了 opts（手点刷新跳缓存），这里跟着改。
-  //   注意 opts 必须给默认值 {}，否则桩里 pyProbe(py, code) 的旧调用会 TypeError。
-  // 2026-11-06 面板首屏：pyProbe 改走 execFileP / async，沙箱里的桩与调用都要跟着 async，
-  //   否则拿到的全是 Promise、B 段会「全绿但其实一条断言没跑到」。签名跟着源码同源改。
   const pyProbe = sliceFn(src, 'async function pyProbe(py, code, opts = {}) {')
-  const mapSrc = /const DOWNLOAD_TARGET_DEPS = \{[\s\S]*?\n\}\n/.exec(src)
-  if (!mapSrc) broken('找不到 DOWNLOAD_TARGET_DEPS')
-  // issue #12（2026-11-05）：downloadVerdict 多了第 5 个 ctx 形参。这里不再把整条签名
-  //   抄进探针（抄死就会在下次加参数时变成「探针自身失效」的假红，C144 已经红过一次），
-  //   改成从源码取真实签名再交给 sliceFn，检查面与被检查面同源。
-  const verdictSig = /function downloadVerdict\([^)]*\)\s*\{/.exec(src)?.[0]
-  if (!verdictSig) broken('找不到 downloadVerdict 定义')
-  const verdict = sliceFn(src, verdictSig)
-
   const stub = `
-    ${ttlConst}
-    ${failConst}
     globalThis.__now = 1700000000000
     Date.now = () => globalThis.__now
-    let importCache = {}
+    const pythonProbes=new ProbeCache(()=>globalThis.__now,v=>({...v,cached:true}))
     globalThis.__runs = 0
     globalThis.__mode = 'fail'
     const statSync = () => ({ mtimeMs: 111 })
@@ -231,8 +219,6 @@ if (section === 'B') {
     }
     const probeWhy = () => 'stub'
     ${pyProbe}
-    ${mapSrc[0]}
-    ${verdict}
     globalThis.__go = async () => {
       const a = await pyProbe('/stub/py.exe', 'import x')
       globalThis.__now += 60000
@@ -248,7 +234,7 @@ if (section === 'B') {
       return { a, b, c, runsAfterFail, runsTotal, v, vOk }
     }
   `
-  const ctx = newCtx({})
+  const ctx = newCtx({ProbeCache,interpretImport,importResult})
   try {
     vm.runInNewContext(stub, ctx, { timeout: 5000 })
   } catch (e) {
@@ -271,26 +257,14 @@ if (section === 'C') {
   const src = readFileSync(join(root, 'index.js'), 'utf8').replace(/\r\n/g, '\n')
   const fd = readFileSync(join(root, 'scripts', 'fetch-deps.mjs'), 'utf8').replace(/\r\n/g, '\n')
   const decl = 'const DOWNLOADING = new Map()'
-  const conflict = sliceFn(src, 'function downloadConflict(target, running) {')
-  const runDownload = sliceFn(src, 'function runDownload(target) {')
-  const lockFn = sliceFn(fd, 'function lockState(cur, opts = {}) {')
-  const mapFn = sliceFn(fd, 'function verdictToLockState(verdict) {')
-  const lockConst = (fd.match(/const LOCK_STALE_MS = [^\n]+/) || [''])[0]
-  if (!lockConst) broken('找不到 LOCK_STALE_MS 常量')
-  // C48-P2-1：6 小时常量抽到 lib/plugin-paths.mjs 单点，沙箱② 里要先把那行定义贴上，
-  //   否则 `LOCK_STALE_MS = DEPS_LOCK_STALE_MS` 在 VM 里会 ReferenceError（那是探针坏，不是被测代码红）。
-  const pp = readFileSync(join(root, 'lib', 'plugin-paths.mjs'), 'utf8').replace(/\r\n/g, '\n')
-  const staleDecl = (pp.match(/export const DEPS_LOCK_STALE_MS = [^\n]+/) || [''])[0].replace(/^export /, '')
-  if (!staleDecl) broken('lib/plugin-paths.mjs 里找不到 DEPS_LOCK_STALE_MS 单点常量')
-  const moveSemi = sliceFn(fd, 'function moveSemiVenv(venv) {')
-
+  const runDownload = sliceFn(src, 'function runDownload(target, ids = stepsForTarget(target)) {')
   // ① 进程内互斥：连点两次
   const stub1 = `
     ${decl}
-    ${conflict}
     const SCRIPTS = '/stub/scripts'
     const DEPS = '/stub/deps'
     const DOWNLOAD_LOG = '/stub/download.log'
+    const state={snapshot:()=>({dir:'/stub/deps',downloadLog:DOWNLOAD_LOG})}
     const join = (...a) => a.join('/')
     const existsSync = () => true
     const appendFileSync = () => {}
@@ -334,34 +308,13 @@ if (section === 'C') {
   // ② 跨进程锁的判定（纯函数，走唯一判据 depsLockVerdict；VM 里注入真函数）。
   //    判据内部用真 process.kill 探活，所以活锁用本探针进程自己的 pid，
   //    死锁用一个确定不在的 pid；不再靠注入假的 alive 复刻第二份判据。
-  const stub2 = `
-    ${staleDecl}
-    ${lockConst}
-    ${mapFn}
-    ${lockFn}
-    globalThis.__r = (() => {
-      const now = Date.now()
-      const livePid = process.pid
-      const deadPid = 999999999
-      return {
-        none: lockState(null),
-        held: lockState({ pid: livePid, startedAt: now - 1000 }),
-        dead: lockState({ pid: deadPid, startedAt: now - 1000 }),
-        old: lockState({ pid: livePid, startedAt: now - LOCK_STALE_MS - 1 }),
-        // 2026-11-03 自审：跑了 61 分钟的下载，pid 还活着，必须仍是 held。
-        //   原来的判定是「先看时间再看 pid」，这种长下载会被判成残留锁、被后来者接管。
-        longRun: lockState({ pid: livePid, startedAt: now - 61 * 60 * 1000 }),
-        garbage: lockState({ startedAt: now }),
-      }
-    })()
-  `
-  const ctx2 = newCtx({ depsLockVerdict })
-  try {
-    vm.runInNewContext(stub2, ctx2, { timeout: 5000 })
-  } catch (e) {
-    broken('沙箱② 抛了 ' + e.message)
+  const now = Date.now(), livePid=process.pid
+  const observed = cur => observeCliLock(cur===null?null:JSON.stringify(cur)).state
+  const r2 = {
+    none:observed(null),held:observed({pid:livePid,startedAt:now-1000}),
+    dead:observed({pid:999999999,startedAt:now-1000}),old:observed({pid:livePid,startedAt:now-DEPS_LOCK_STALE_MS-1}),
+    longRun:observed({pid:livePid,startedAt:now-61*60*1000}),garbage:observed({startedAt:now})
   }
-  const r2 = ctx2.__r
   if (!r2) broken('没拿到结果②')
   must(r2.none === 'free', '没有锁时应 free，实际 ' + r2.none)
   must(r2.held === 'held', 'pid 活着且没过期应 held，实际 ' + r2.held)
@@ -370,48 +323,81 @@ if (section === 'C') {
   must(r2.longRun === 'held', '跑了 61 分钟但 pid 还活着，必须仍判 held（长下载不能被抢锁），实际 ' + r2.longRun)
   must(r2.garbage === 'free', '锁内容没有 pid 时应 free，实际 ' + r2.garbage)
 
-  // ③ 改名撞 EPERM/EBUSY 必须放弃（抛），其它错误维持原样（只打印）
-  const runMove = (code) => {
-    const s = `
-      const sep = '/'
-      const dirname = (p) => p.split('/').slice(0, -1).join('/')
-      const join = (...a) => a.join('/')
-      const existsSync = () => true
-      const readdirSync = () => []
-      const rmSync = () => {}
-      const dirSize = () => 0
-      const console2 = { log: () => {} }
-      const renameSync = () => { const e = new Error('rename fail'); e.code = ${JSON.stringify(code)}; throw e }
-      ${moveSemi.replace(/\bconsole\b/g, 'console2')}
-      let out = 'returned'
-      try {
-        moveSemiVenv('/stub/deps/.venv-asr')
-      } catch (e) {
-        out = 'threw:' + e.message
+  // ③ 真受管事务的初始 rename 遇拒绝时不许继续安装。用实际小目录，
+  // 只在本次目标的 rename 注入 errno，其余 FS 操作均为本机真操作。
+  const fs=await import('node:fs'),path=await import('node:path')
+  const runMove=async code=>{
+    const box=mkdtempSync(join(tmpdir(),'bw-venv-rename-')),deps=join(box,'deps'),target=join(deps,'.venv-asr')
+    fs.mkdirSync(target,{recursive:true});const proof=join(target,'old-sentinel');fs.writeFileSync(proof,'old')
+    let children=0, renames=0, blocked=true
+    const fault=Object.assign(new Error('rename fail '+code),{code})
+    const py=join(target,process.platform==='win32'?'Scripts':'bin',process.platform==='win32'?'python.exe':'python')
+    const ok={code:0,out:'',err:''}, calls=[]
+    // Only the venv/pip process ports are simulated; journal, backup, candidate
+    // and committed target are ordinary directories in this same private box.
+    const native=(cmd,args)=>{
+      if(blocked)return deny()
+      calls.push([cmd,[...args]])
+      if(cmd==='synthetic-python'&&args.join('|')===['-m','venv',target].join('|')){
+        must(!fs.existsSync(target),'重试建环境前目标应已腾空')
+        must(fs.readFileSync(join(target+'.installing','previous','old-sentinel'),'utf8')==='old','重试建环境前旧件未备份')
+        fs.mkdirSync(path.dirname(py),{recursive:true});fs.writeFileSync(py,'synthetic interpreter');return ok
       }
-      globalThis.__out = out
-    `
-    const c = newCtx({})
-    try {
-      vm.runInNewContext(s, c, { timeout: 5000 })
-    } catch (e) {
-      broken('沙箱③(' + code + ') 抛了 ' + e.message)
+      if(cmd===py&&args.includes('pip')&&args.includes('install')&&args.includes('synthetic')){
+        fs.writeFileSync(join(target,'installed'),'synthetic');return ok
+      }
+      if(cmd===py&&args.includes('pip')&&args.includes('--version'))return ok
+      if(cmd===py&&args.includes('-c')&&args.at(-1)===target)return ok
+      if(cmd===py&&args.at(-1)==='import synthetic'&&fs.existsSync(join(target,'installed')))return ok
+      throw Error('意外的重试子调用：'+JSON.stringify([cmd,args]))
     }
-    return c.__out
+    const deny=()=>{children++;throw Error('unexpected native child')}
+    const noop=()=>{}
+    const {ensureVenv}=createVenvInstaller({deps,root:box,win:process.platform==='win32',force:true,dry:false,proxy:'',index:'https://pypi.org/simple',explicitPython:true},{
+      kind:p=>{try{return fs.lstatSync(p).isDirectory()?'directory':'other'}catch(e){if(e.code==='ENOENT')return 'missing';throw e}},
+      exists:fs.existsSync,join:path.join,dirname:path.dirname,basename:path.basename,mkdir:p=>fs.mkdirSync(p),
+      rename:(a,b)=>{if(a===target){renames++;if(blocked)throw fault}fs.renameSync(a,b)},
+      remove:(p,recursive)=>fs.rmSync(p,{recursive,force:true}),read:p=>fs.readFileSync(p,'utf8'),
+      writeExclusive:(p,v)=>fs.writeFileSync(p,v,{flag:'wx'}),unique:()=>code,
+      plan:()=>({mode:'python',exe:'synthetic-python',desc:'fixture',version:'3.13'}),systemPython:deny,uvPath:()=>'',run:native,runLogged:native,download:deny,
+      print:noop,step:noop,skip:noop,error:noop,log:noop,clean:s=>String(s)
+    })
+    try{
+      let thrown;try{await ensureVenv(target,'synthetic',['synthetic'])}catch(e){thrown=e}
+      must(renames===1,'真实旧件 rename 未达')
+      must(children===0,'旧件 rename 失败还尝试了安装')
+      must(fs.readFileSync(proof,'utf8')==='old','原有 venv 哨兵丢失')
+      must(!fs.existsSync(target+'.installing'),'失败事务未收尾')
+      must(thrown?.code===code,'应保留改名拒绝的原 errno '+code+'，实际 '+String(thrown))
+      if(code==='EACCES'){
+        blocked=false
+        const retry=await ensureVenv(target,'synthetic',['synthetic'])
+        must(retry.status==='ok'&&renames===2,'解除拒绝后同目标没有重试成功')
+        must(calls.filter(([cmd])=>cmd==='synthetic-python').length===1,'重试创建次数不为一')
+        must(calls.filter(([,a])=>a.includes('install')).length===1,'重试安装次数不为一')
+        must(calls.filter(([,a])=>a.at(-1)==='import synthetic').length===1,'重试缺少安装后复检')
+        must(fs.readFileSync(join(target,'installed'),'utf8')==='synthetic'&&!fs.existsSync(proof),'未提交重试产物')
+        must(!fs.existsSync(target+'.installing'),'重试后事务目录仍在')
+      }
+      return thrown ? 'threw:'+thrown.code : 'returned'
+    }finally{rmSync(box,{recursive:true,force:true})}
   }
-  const eperm = runMove('EPERM')
-  const ebusy = runMove('EBUSY')
-  const eacces = runMove('EACCES')
-  must(/^threw:/.test(eperm), 'EPERM 时应抛（放弃安装），实际 ' + eperm)
-  must(/^threw:/.test(ebusy), 'EBUSY 时应抛（放弃安装），实际 ' + ebusy)
-  must(eacces === 'returned', '非 EPERM/EBUSY 不该抛，实际 ' + eacces)
-
+  const eperm=await runMove('EPERM'), ebusy=await runMove('EBUSY'), eacces=await runMove('EACCES')
+  must(/^threw:/.test(eperm), 'EPERM 时应抛（放弃安装），实际 '+eperm)
+  must(/^threw:/.test(ebusy), 'EBUSY 时应抛（放弃安装），实际 '+ebusy)
+  must(eacces === 'threw:EACCES', 'EACCES 必须拒绝安装并保留原故障，实际 '+eacces)
   // ④ 接线：runDownload 真的用了互斥；脚本真的在非 dry-run 时抢锁、并挂了释放
-  must(/downloadConflict\(target, DOWNLOADING\)/.test(src), 'runDownload 里没调用 downloadConflict')
-  must(/if \(!DRY\) acquireLock\(\)/.test(fd), '脚本没在非 dry-run 时 acquireLock()')
-  must(/process\.on\('exit', releaseLock\)/.test(fd), '抢到锁之后没挂 releaseLock')
+  must(/claimDownload\(target, DOWNLOADING, downloadRuns/.test(src), 'runDownload 里没调用 downloadConflict')
+  const flow=readFileSync(join(root,'lib','installer-flow.mjs'),'utf8')
+  must(/runInstaller\(process\.argv\.slice\(2\)/.test(fd) &&
+    /const lock = createInstallLock\(lockFile, ctx\.pid, s\.target,/.test(flow) &&
+    /if \(!s\.dry && !lock\.acquire\(\)\)\s*return 3;\s*return install\(/.test(flow), '真实非 dry-run 入口未抢锁或失败后仍安装')
+  const lockSource=readFileSync(join(root,'lib','installer-lock.mjs'),'utf8')
+  must(/onExit:\s*f\s*=>\s*process\.on\('exit',\s*f\)/.test(fd) &&
+    /onExit:\s*proc\.onExit/.test(flow) &&
+    /p\.writeExclusive\([\s\S]{0,150}p\.onExit\(release\)/.test(lockSource), '抢到锁之后没挂真实 release')
 
-  report('同目标连点被拒、all 与单项互斥；锁 held/stale/free 三态正确；改名撞 EPERM/EBUSY 直接放弃')
+  report('同目标连点被拒、all 与单项互斥；锁 held/stale/free 三态正确；EPERM/EBUSY/EACCES 保旧、零安装；解除 EACCES 后同路径重试成功')
 }
 
 if (section === 'D') {

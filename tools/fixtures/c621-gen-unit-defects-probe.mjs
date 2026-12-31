@@ -7,7 +7,8 @@
  *   3c（C623）：预览计数去重、父子同时点选只删一次、未选中不报 changed。
  * stdout 一行纯 JSON。
  */
-process.env.DSH_HOME = process.env.DSH_HOME || 'D:/007 Dsh工作区/_临时/缓存切换施工/tmp-verify-home'
+const ownedHome = process.env.DSH_HOME ? null : mkdtempSync(join(tmpdir(), 'gen-unit-home-'))
+if (ownedHome) process.env.DSH_HOME = ownedHome
 
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -111,5 +112,6 @@ try {
   out.error = String((e && e.stack) || e)
 } finally {
   if (tmp) rmSync(tmp, { recursive: true, force: true })
+  if (ownedHome) rmSync(ownedHome, { recursive: true, force: true })
 }
 process.stdout.write(`${JSON.stringify(out)}\n`)

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { receiptClick } from './panel-first-batch-probe.mjs'
 import { downloadVmScope } from './run-download-probe.mjs'
 import { depsLockFile } from '../../lib/plugin-paths.mjs'
 import { inspectDepsLockFile } from '../../lib/deps-lock.mjs'
@@ -168,11 +169,9 @@ try {
     writeFileSync(lock, JSON.stringify(active))
     const r = runPanel("runDownload('ytdlp')", { ...bindings, runSpawn: () => { throw Error('锁已占用却触发 spawn') } })
     note('C177_crossProcessWhyHasPidAndPath', !r.started && hasOwner(r.why, active.pid, active.target, lock), { result: r, lock })
-    const client = runVM(`
-      ${sliceFn(cli, 'function readDownloadResp(j) {')}
-      readDownloadResp({ ok: true, data: { results: [rejected], started: 0 } })
-    `, { rejected: r })
-    note('C177_clientShowsWhy', hasOwner(String(client?.why), active.pid, active.target, lock), { why: client?.why })
+    const trace=await receiptClick(cli,{ok:true,data:{results:[r],started:0}},false)
+    const why=trace.at(-1)
+    note('C177_clientShowsWhy', hasOwner(why, active.pid, active.target, lock), { why })
     rmSync(lock)
   }
 

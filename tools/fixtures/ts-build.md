@@ -1,6 +1,6 @@
 # 从源码重建插件的 TypeScript 模块
 
-插件在 Node.js >=22 下运行原生 ESM。安装插件不需要 TypeScript，不会运行编译器；正式包里的 `lib/manual-root.mjs`、`lib/list-input.mjs` 是已生成的运行文件，旁边的 `.mts` 是手写源码。不要手改生成物。
+插件在 Node.js >=22 下运行原生 ESM。安装插件不需要 TypeScript，不会运行编译器；正式包里的 `lib/manual-root.mjs`、`lib/list-input.mjs` 等是已生成的运行文件（完整名单见 tsconfig.json），旁边的 `.mts` 或 `.ts` 是手写源码。不要手改生成物。
 
 在**开发仓根目录**运行，使用随 Node 提供的 npm：
 
@@ -19,6 +19,6 @@ npm --prefix tools/fixtures run build:ts
 npm --prefix tools/fixtures run verify:ts
 ```
 
-只有第二条可写回差异；编译失败不会覆盖现有产物。检查源码和生成物的差异后一起交付。涉及 TS 源码、生成物、编译工具、契约的提交，以及产生候选包前，在开发仓先跑 `verify:ts`，再用 `node tools/verify.mjs --only =编号` 跑受影响的产品判据。CI 可用上面两条安装与验证命令；现有主闸、发版脚本与普通安装不会替你编译或检查生成物。
+只有第二条可写回差异；编译失败不会覆盖现有产物；完整输出先在独占暂存目录中校验，随后逐文件替换开发树，替换故障回滚已替换文件；不把这一步当作正在运行的安装目录的事务式升级。检查源码和生成物的差异后一起交付。涉及 TS 源码、生成物、编译工具、契约的提交，以及产生候选包前，在开发仓先跑 `verify:ts`，再用 `node tools/verify.mjs --only =编号` 跑受影响的产品判据。CI 可用上面两条安装与验证命令；现有主闸、发版脚本与普通安装不会替你编译或检查生成物。
 
-增加同类模块：在 `lib/` 新建手写的 `.mts`，在本目录 `tsconfig.json` 的 `files` 增加它（目前支持平铺的字母数字、下划线或连字符文件名）；运行 `build:ts` 得到同名 `.mjs`。产品从 `.mjs` 导入；为新行为写契约，并把新契约文件追加到本目录 `package.json` 的 `verify:ts` 测试参数。最后执行验证，再核对演练包。只添加模块时无需改构建脚本、锁文件或根清单。
+增加同类模块：在 `lib/`、`tools/` 或 `scripts/` 新建平铺的 `.mts`（字母数字、下划线、连字符），或将根入口 `index.js`、`auto-trigger.js` 的实现放到同基名 `.ts`。在本目录 `tsconfig.json` 的 `files` 显式登记，根路径以仓根为准（如 `../../tools/look.mts`）。同位置生成 `.mjs` 或 `.js`，保持旧运行路径、ESM 导入、bin 和 exports；不依赖运行时 TS。根 package.json 的 type=module 保持。未登记的额外产品源码、缺少登记源或不符合登记的输出会报错。检查命令只比较，不修补。带 shebang 的新生成件保留首行及可执行模式（既有输出保留其模式）；面板仍用原独立锁定工具链。为新行为写契约，追加原 verify:ts 测试参数。引入包内新路径时，按实际包成员调整 files 与路径登记；不执行正式发布。

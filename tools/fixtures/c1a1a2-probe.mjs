@@ -240,11 +240,16 @@ try {
       && occurrences(locks, 'classifyLock(') >= 4
     const states = ['disabled', 'throttled', 'missing-root', 'noMark', 'locked', 'unknown']
     defect.C168_sixStates = states.every((v) => idx.includes(`state: '${v}'`))
-    defect.C168_recordCleanBothSides = occurrences(idx, 'recordClean(') === 3 // 定义 1 + bootCache 1 + /status 1
+    const statusModule=codeOnly(readFileSync(join(ROOT,'lib/host-panel-status.mjs'),'utf8'))
+    defect.C168_recordCleanBothSides = occurrences(idx, 'recordClean(') === 2 &&
+      /cache:\{clean:autoCleanCache,lastRealClean:\(\)=>lastRealClean,recordClean,/.test(idx) &&
+      occurrences(statusModule, 'p.recordClean(cleaned)')===1 // 定义 1 + boot 1 + 实际 status 端口 1
     defect.C168_truncatedPanelHint = /深层目录未检查/.test(client) && /lastAutoClean\.truncated/.test(client)
     defect.C174_cliFlagRegistered = /force-unknown/.test(look) && /force-unknown/.test(params)
     capability.C167_writeCacheCfgPatch = /function writeCacheCfg\(patch\)/.test(idx)
-      && occurrences(idx, 'writeCacheCfg(') === 3 // 定义 1 + /cache/clear 1 + /config 1
+      && occurrences(idx, 'writeCacheCfg(') === 2 // 定义 1 + /cache/clear 1
+      && occurrences(idx, 'writeCache:writeCacheCfg') === 1
+      && occurrences(codeOnly(readFileSync(join(ROOT, 'lib/settings.mjs'), 'utf8')), 'ports.writeCache(plan.cache)') === 1 // /config 的实际业务调用
     notes.s10 = {
       classifyDefs: occurrences(locks, 'export function classifyLock('), triCount: occurrences(locks, tri),
       classifyCalls: occurrences(locks, 'classifyLock('), states: states.filter((v) => idx.includes(`state: '${v}'`)),

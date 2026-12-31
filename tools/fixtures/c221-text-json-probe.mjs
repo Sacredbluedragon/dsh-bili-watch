@@ -6,7 +6,8 @@ import { mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import { fixtureDelivery } from './text-delivery-fixture-io.mjs'
+import { fencedDisplay } from '../../lib/text-delivery.mjs'
 import { textJsonPath, textJsonPayload, writeTextJson, textJsonLine } from '../../lib/text-json.mjs'
 // E04-02 二次返修：printText 函数体新增 partSuffix 调用，注入产品真函数。
 import { partSuffix } from '../../lib/text-naming.mjs'
@@ -38,81 +39,33 @@ const lib = {
   line: textJsonLine(jp),
 }
 
-// ── ② printText 真源码在 vm 里跑三遍 ─────────────────────────────────────────
-// E04-02：printText 新增第五形参 part=1（多 P 命名），mark 用函数头前缀匹配，
-//   不再钉死整个签名——否则加形参就把夹具打断（这就是这次连带发现的坑）。
-const mark = "function printText(text, opts, bv, kind = 'text'"
-const st = src.indexOf(mark)
-const en = st >= 0 ? src.indexOf('\n}\n', st) : -1
-const body = st >= 0 && en > st ? src.slice(st, en + 2) : ''
+// ── ② actual generated delivery, all three complete representations ──
 const vmOut = {}
-for (const kind of ['text', 'sub', 'asr']) {
-  const store = { files: {}, logs: [], errors: [], jsonCalls: [] }
-  const tag = `[source:${kind}:${BV}]`
-  const sandbox = {
-    console: {
-      log: (...a) => store.logs.push(a.map(String).join(' ')),
-      error: (...a) => store.errors.push(a.map(String).join(' ')),
-    },
-    process: { pid: 4242, exitCode: 0, stdout: { write: (s) => store.logs.push(String(s)) } },
-    text: FULL, opts: {}, bv: BV, kind, store, partSuffix,
-    videoDir: () => '<TMP>/vid',
-    join: (...a) => a.join('/'),
-    writeFileSync: (p, s) => { store.files[p] = String(s) },
-    renameSync: (from, to) => { store.files[to] = store.files[from]; delete store.files[from] },
-    readFileSync: (p) => store.files[p] ?? '',
-    writeMeta: () => {},
-    scanInjection: () => [], emitWarn: () => {}, labelOf: (k) => k,
-    sourceTagFor: () => tag, FENCE: '```',
-    fencedDisplay: (s) => s, cutCp: (s, n) => String(s).slice(0, n), decorateData: (s) => s,
-    tuning: () => ({ textLimit: 100000, textBrief: 400 }),
-    // 纯函数用真的；写盘那一个用桩记录调用参数（真写盘已在 ① 验过），
-    // 这样 vm 里照样能逐字节比对三份产物，不会写到真实磁盘。
-    textJsonPayload, textJsonLine,
-    writeTextJson: (txt, payload) => {
-      store.jsonCalls.push({ txt, payload })
-      const p = textJsonPath(txt)
-      store.files[p] = JSON.stringify(payload, null, 2) + '\n'
-      return p
-    },
-  }
-  let error = ''
-  if (body) {
-    const code = `let TMP_SEQ = 0\n${body}\n;printText(text, opts, bv, kind)`
-    try { vm.runInNewContext(code, sandbox, { timeout: 3000 }) } catch (e) { error = String(e.message || e) }
-  }
-  const txt = `<TMP>/vid/${kind}.txt`
-  const wrapped = `<TMP>/vid/${kind}.wrapped.txt`
-  const json = `<TMP>/vid/${kind}.json`
-  let j = null
-  try { j = JSON.parse(store.files[json]) } catch {}
-  const prose = store.files[txt]
-  const wrapText = store.files[wrapped] || ''
-  vmOut[kind] = {
-    error,
-    proseIntact: prose === FULL,
-    wrappedIntact: wrapText.startsWith(tag) && wrapText.includes('```') && wrapText.trimEnd().endsWith('```'),
-    jsonParseOk: !!j,
-    jsonKeys: j ? Object.keys(j).sort().join(',') : '',
-    jsonTextOk: j?.text === FULL && j?.chars === FULL.length,
-    jsonSourceOk: j?.source === kind && j?.video === BV && j?.timeline === null,
-    callTextOk: store.jsonCalls.length === 1 && store.jsonCalls[0].payload.text === FULL,
-    stdoutLine: store.logs.find((l) => l.startsWith('结构化: ')) || '',
-    stdoutLineOk: store.logs.includes(`结构化: ${json}`),
-    proseStillPrinted: store.logs.some((l) => l.includes('第一行台词')),
-  }
+for (const kind of ['text','sub','asr']) {
+ const {store,printText}=fixtureDelivery()
+ let error=''
+ try{printText(FULL,{},BV,kind)}catch(e){error=String(e)}
+ const txt='<TMP>/vid/'+kind+'.txt', wrapped='<TMP>/vid/'+kind+'.wrapped.txt',json='<TMP>/vid/'+kind+'.json'
+ let j=null;try{j=JSON.parse(store.files[json])}catch{}
+ vmOut[kind]={
+ error,proseIntact:store.files[txt]===FULL,wrappedIntact:store.files[wrapped]===fencedDisplay(FULL,kind,BV)+'\n',
+ jsonParseOk:!!j,jsonKeys:j?Object.keys(j).sort().join(','):'',jsonTextOk:j?.text===FULL&&j?.chars===FULL.length,
+ jsonSourceOk:j?.source===kind&&j?.video===BV&&j?.timeline===null,
+ callTextOk:store.writes.filter(w=>w.target===json).length===1&&JSON.parse(store.writes.find(w=>w.target===json).body).text===FULL,
+ stdoutLine:store.logs.find(l=>l.startsWith('结构化: '))||'',stdoutLineOk:store.logs.includes('结构化: '+json),
+ proseStillPrinted:store.logs.some(l=>l.includes('第一行台词'))
+ }
 }
 rmSync(tmp, { recursive: true, force: true })
 
-// ── ③ 静态守卫 ──────────────────────────────────────────────────────────────
-const stat = {
-  bodyFound: body.length > 1000,
-  proseWriteIntact: src.includes("writeFileSync(tmp, full, 'utf8')"),
-  wrappedWriteIntact: src.includes('writeFileSync(wt, `${tag}\\n${FENCE}\\n${full}\\n${FENCE}\\n`, \'utf8\')') ||
-    src.includes('writeFileSync(wt, `${tag}\\n${FENCE}\\n${full}\\n${FENCE}\\n`'),
-  hasWriteJson: body.includes('writeTextJson('),
-  hasLine: body.includes('textJsonLine('),
-  hasPayload: body.includes('textJsonPayload('),
+// Verify production wiring and non-duplicated generated decision, not former JS spellings.
+const source=readFileSync(join(root,'lib','text-delivery.mts'),'utf8')
+const stat={
+ bodyFound:src.includes('createTextDelivery(')&&src.includes('textDelivery().printText('),
+ proseWriteIntact:source.includes("base+'.txt'")&&source.includes(',full,'),
+ wrappedWriteIntact:source.includes("base+'.wrapped.txt'")&&source.includes("disp(full)+'\\n'"),
+ hasWriteJson:source.includes('put(textJsonPath(file),json,true,'),
+ hasLine:source.includes('io.log(textJsonLine(jsonPath))'),
+ hasPayload:source.includes('textJsonPayload({bv,kind,text:full,')
 }
-
 console.log(JSON.stringify({ lib, vmOut, stat }))

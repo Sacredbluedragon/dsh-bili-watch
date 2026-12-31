@@ -1,21 +1,22 @@
 // C546 删除面（E02-05 + E09-2）：整份 client.js 进受控宿主真渲染 + 真点击删除路径。
 //   纪律（接 C543）：不抽 client.js 内部函数、不注入内部符号；外部只给 React/window/document/fetch/timers。
 //   代价数据从 /status deps[].size 取，夹具不另写代价表副本（C543 假绿口子）。
-//   现场 1/3/4 真跑文件系统：用 compile 抠 index.js 的真 deleteDeps 注入受控 DEPS，对隔离目录真 rmSync。
+//   现场 1/3/4 真跑文件系统：调用产品真实严格删除域 注入受控 DEPS，对隔离目录真 rmSync。
 //   现场 5/6/7 真走 request()：受控 fetch 回不同 status，真点击删除按钮，读渲染树 data-bl-note 文案。
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, statSync, lstatSync, unlinkSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { makeDeleteResult, deleteGate, summarizeDeleteResults } from '../../lib/dep-actions.mjs'
-import { inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries, managedModelRepoPath } from '../../lib/model-delete.mjs'
+import {requestDelete} from '../../lib/delete-protocol.mjs'
+import {performDelete} from '../../lib/delete-targets.mjs'
+import { inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries } from '../../lib/model-delete.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const SRC = readFileSync(join(ROOT, 'client.js'), 'utf8')
-const IDX = readFileSync(join(ROOT, 'index.js'), 'utf8')
+import { sameOriginBlocked } from '../../lib/host-http.mjs'
 
-// —— compile 抠真 deleteDeps（与 tools/verify.mjs 的 compile 同口径的最小版）——
+// —— UI 兼容旧源码提取；删除业务直接导入真实产品模块 ——
 const fnBody = (src, name) => {
   const start = src.indexOf('function ' + name + '(')
   if (start < 0) throw new Error('no function ' + name)
@@ -27,42 +28,21 @@ const fnBody = (src, name) => {
   if (end < 0) throw new Error('unbalanced ' + name)
   return src.slice(start, end)
 }
-const compileDeps = (idxSrc, { DEPS, SHARED_CRED, LEGACY_CRED }) => {
-  // 2026-12-23 面板首批：deleteDeps 拆成 deleteOneYtdlp/Model/Credential/Cuda + deleteDeps，
-  //   逐目标回执靠 lib/dep-actions.mjs 的 makeDeleteResult/deleteGate/summarizeDeleteResults。
-  //   夹具只验「真删只动勾选」，所以锁/探测/环境查询用同名静态桩，删除主体仍是产品源码。
-  const body = [
-    'deleteOneYtdlp', 'deleteOneModel', 'deleteOneCredential', 'deleteOneCuda', 'deleteDeps',
-  ].map((n) => fnBody(idxSrc, n)).join('\n') + '\nreturn deleteDeps'
-  // 注入自由变量为 new Function 形参；existsSync/rmSync/join 用真 node 模块
-  const names = ['DEPS', 'SHARED_CRED', 'LEGACY_CRED', 'isWin', 'existsSync', 'rmSync', 'lstatSync', 'unlinkSync', 'join', 'resolve',
-    'venvAsr', 'runExecFileSync', 'resetGpuCache', 'pyEnv', 'sanitizeDiagText', 'sanitizeWhy', 'cudaLibsBytes', 'dirStat',
-    'makeDeleteResult', 'deleteGate', 'summarizeDeleteResults', 'deleteBusyWhy', 'downloadLockBusy',
-    'acquireDepsLock', 'releaseDepsLock', 'invalidateDepsProbeCaches',
-    'inspectManagedModel', 'removeManagedModel', 'otherModelCopies', 'listKeptModelEntries', 'managedModelRepoPath']
-  const modelHome = join(DEPS, '.hf-home')
-  const vals = [DEPS, SHARED_CRED, LEGACY_CRED, () => true, existsSync, rmSync, lstatSync, unlinkSync, join, resolve,
-    () => [], () => { throw new Error('c546 不应真跑 pip') }, () => {}, () => ({ model: { installHome: modelHome, homes: [modelHome] } }),
-    (s) => String(s), (s) => String(s), () => 0, () => ({ bytes: 0 }),
-    makeDeleteResult, deleteGate, summarizeDeleteResults, () => '', () => null,
-    () => ({}), () => {}, () => {},
-    inspectManagedModel, removeManagedModel, otherModelCopies, listKeptModelEntries, managedModelRepoPath]
-  const fn = new Function(...names, body)
-  return fn(...vals)
+const compileDeps = ({ DEPS, SHARED_CRED, LEGACY_CRED }) => {
+  const home=join(DEPS,'.hf-home')
+  const io={lstat:lstatSync,unlink:unlinkSync,safe:String,mask:String,ytdlp:()=>join(DEPS,'yt-dlp.exe'),
+    credentials:()=>({shared:SHARED_CRED,legacy:LEGACY_CRED}),model:()=>({installHome:home,homes:[home]}),inspectModel:inspectManagedModel,otherModels:otherModelCopies,kept:listKeptModelEntries,removeModel:removeManagedModel,
+    cuda:()=>({python:'',bytes:0,why:'absent'}),uninstall:()=>{throw Error('unexpected pip')},resetGpu:()=>{}}
+  return targets=>requestDelete({targets,confirmed:true},{busy:()=>({migration:'',download:()=>''}),acquire:()=>({}),release:()=>{},perform:id=>performDelete(io,id),invalidate:()=>{},safe:String})
 }
 
 // 1529/A-1：真跑产品 sameOriginBlocked 产七条 403 why，再喂产品 del403Hint。
 //   清单唯一来源=产品代码：这里不写任何一条 why 或分类关键字，全靠 fnBody 抠真函数。
-const compile403 = (idxSrc, cliSrc) => {
-  const blocked = new Function('LOOPBACK', 'hostNameOf', fnBody(idxSrc, 'sameOriginBlocked') + '\nreturn sameOriginBlocked')(
-    new Set(['127.0.0.1', 'localhost', '::1', '[::1]']),
-    new Function(fnBody(idxSrc, 'hostNameOf') + '\nreturn hostNameOf')(),
-  )
-  const hint = new Function(fnBody(cliSrc, 'del403Hint') + '\nreturn del403Hint')()
-  const fmtDelMsg = new Function('del403Hint', fnBody(cliSrc, 'fmtDelMsg') + '\nreturn fmtDelMsg')(hint)
-  return { blocked, hint, fmtDelMsg }
+import { panelBundleExports } from './panel-bundle-exports.mjs'
+const compile403 = src => {
+  const {del403Hint,fmtDelMsg}=panelBundleExports(src,['del403Hint','fmtDelMsg'])
+  return {blocked:sameOriginBlocked,hint:del403Hint,fmtDelMsg}
 }
-
 const TUNING = {
   asrMaxSec: 1800, maxFrames: 500, asrTimeoutSec: 900, ffmpegTimeoutSec: 300,
   cmdTimeoutSec: 180, asrMemMB: 1536, lockTtlMin: 30, unitLimit: 5000,
@@ -132,6 +112,7 @@ function makeHost(src, { confirmAnswer = true, deleteHandler = null, noConfirm =
       const set = (v) => { hookStore[i] = typeof v === 'function' ? v(hookStore[i]) : v }
       return [hookStore[i], set]
     },
+    useReducer(reduce, init, initFn) { const i=hookIdx++; if(!(i in hookStore)) hookStore[i]=initFn?initFn(init):init;return [hookStore[i],action=>{hookStore[i]=reduce(hookStore[i],action)}] },
     useRef(init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = { current: init }; return hookStore[i] },
     useMemo(fn) { hookIdx++; return fn() },
     useCallback(fn) { const i = hookIdx++; callbacks.push(fn); return fn },
@@ -140,10 +121,11 @@ function makeHost(src, { confirmAnswer = true, deleteHandler = null, noConfirm =
     createElement: (t, p, ...c) => ({ type: t, props: p || {}, children: c.flat(Infinity).filter((x) => x != null && x !== false) }),
   }
   let registered = null
+  const tick = () => new Promise((r) => globalThis.setTimeout(r, 0))
   const windowStub = {
     __ModuleLoader__: { load: (m) => { registered = m } },
     location: { href: 'http://127.0.0.1:3080/', origin: 'http://127.0.0.1:3080' },
-    addEventListener() {}, removeEventListener() {},
+    addEventListener() {}, removeEventListener() {}, requestAnimationFrame(){return 1}, cancelAnimationFrame(){},
   }
   if (!noConfirm) windowStub.confirm = (msg) => { confirmCalls.push(String(msg)); return curConfirm }
   const documentStub = {
@@ -174,10 +156,10 @@ function makeHost(src, { confirmAnswer = true, deleteHandler = null, noConfirm =
   const throws = []
   try {
     const fn = new Function(
-      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController',
+      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController', 'MutationObserver',
       `${src}\n;return true`,
     )
-    fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, () => 0, () => {}, globalThis.AbortController)
+    fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, () => 0, () => {}, globalThis.AbortController, class {observe(){} disconnect(){}})
     const mod = registered.factory((n) => { if (n === 'react') return React; throw new Error('req ' + n) })
     mod.apply({ effect(f) { try { return f() } catch (e) { throws.push('effect:' + e.message); return () => {} } }, get(n) { return n === 'slots' ? slots : undefined }, on() {} })
   } catch (e) { throws.push('bootstrap:' + e.message) }
@@ -208,7 +190,6 @@ function makeHost(src, { confirmAnswer = true, deleteHandler = null, noConfirm =
     walk({ type: panel, props: {}, children: [tree] }, 0, {})
     return { buttons, inputs, notes, rows }
   }
-  const tick = () => new Promise((r) => globalThis.setTimeout(r, 0))
   async function hydrate() {
     hookIdx = 0
     renderOnce()
@@ -246,7 +227,7 @@ function makeIsoFs() {
   writeFileSync(shared, Buffer.alloc(128, 3))
   writeFileSync(legacy, Buffer.alloc(128, 4))
   writeFileSync(join(deps, 'keep.txt'), Buffer.alloc(64, 9)) // 不该被删
-  const del = compileDeps(IDX, { DEPS: deps, SHARED_CRED: shared, LEGACY_CRED: legacy, venvAsr: () => [] })
+  const del = compileDeps({ DEPS: deps, SHARED_CRED: shared, LEGACY_CRED: legacy })
   const size = (p) => existsSync(p) ? statSync(p).size : -1
   return {
     root, del,
@@ -354,7 +335,7 @@ async function runAll() {
     // 1529/A-1：真跑产品 sameOriginBlocked 的七条 403 why，逐条喂产品 del403Hint。
     //   七条 why 从产品代码真跑出来，不在夹具里抄清单；判据侧独立核七条互不相同+全部命中。
     {
-      const { blocked, hint } = compile403(IDX, SRC)
+      const { blocked, hint } = compile403(SRC)
       const base = { socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' }, method: 'POST' }
       const mk = (o) => ({ ...base, socket: { ...base.socket, ...(o.socket || {}) }, headers: { ...base.headers, ...(o.headers || {}) }, method: o.method || base.method })
       // 逐条控制变量，确保七条各命中一个不同分支（前面的分支会短路，不能叠条件）：
@@ -378,7 +359,7 @@ async function runAll() {
     // 1529/A-2：why 里塞合成标记，五种形状都不许泄进用户文案；只有三位状态码+固定摘要。
     {
       const CANARY = 'ZZQ-LEAK-CANARY-7f3a'
-      const { fmtDelMsg } = compile403(IDX, SRC)
+      const { fmtDelMsg } = compile403(SRC)
       const whyShapes = [
         'HTTP 403：' + CANARY, 'HTTP 401：' + CANARY,
         'HTTP 500：内部错误 ' + CANARY, '服务端返回了非 JSON 内容 <html>' + CANARY + '</html>',

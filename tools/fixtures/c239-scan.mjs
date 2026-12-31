@@ -9,9 +9,9 @@ import { dirname, join, relative, sep } from 'node:path'
 
 export const TOKENS = Object.freeze(['rmSync(', 'process.platform', 'spawn(', 'execFileSync('])
 const SELF = 'scripts/check-boundaries.mjs'
-const EXCLUDE_DIRS = ['node_modules', '_backup', '.git', 'dist', 'coverage']
-const EXCLUDE_PATHS = ['tools/fixtures']
-const EXTS = /\.(mjs|js|cjs|py)$/
+const EXCLUDE_DIRS = ['node_modules', '_backup', '.git', 'coverage']
+const EXCLUDE_PATHS = ['tools/fixtures', 'dist']
+const EXTS = /\.(mjs|js|cjs|py|mts|ts)$/
 const norm = (p) => p.split(sep).join('/')
 
 export function walk(root) {

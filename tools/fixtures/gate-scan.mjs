@@ -28,36 +28,12 @@ const BUILTIN_BEHAVIOR = new Set([
 
 ])
 
-/** 词法掩码：产出 code[]，1 = 代码区字符；字符串 / 模板 / 注释里的内容一律 0。 */
+// 与主扫描器的排除区间使用同一词法：正则中的引号不得吞掉其后的实际调用。
 function codeMask(s) {
-  const code = new Uint8Array(s.length)
-  let i = 0
-  while (i < s.length) {
-    const c = s[i], c2 = s[i + 1]
-    if (c === '/' && c2 === '/') {
-      i += 2
-      while (i < s.length && s[i] !== '\n') i++
-      continue
-    }
-    if (c === '/' && c2 === '*') {
-      i += 2
-      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
-      i += 2
-      continue
-    }
-    if (c === "'" || c === '"' || c === '`') {
-      const q = c
-      i++
-      while (i < s.length) {
-        if (s[i] === '\\') { i += 2; continue }
-        if (s[i] === q) { i++; break }
-        i++
-      }
-      continue
-    }
-    code[i] = 1
-    i++
-  }
+  const code = new Uint8Array(s.length).fill(1)
+  const { literals, excluded } = gateSourceLiterals(s)
+  for (const [start, end] of excluded) code.fill(0, start, end)
+  for (const { start, text } of literals) code.fill(0, start, start + text.length)
   return code
 }
 
@@ -238,6 +214,8 @@ export function scanGate(src, baseline) {
       if (!required.has(r.id)) violations.push(`${at}：未登记的结构标记判据（贴标记不能当去势豁免）`)
       if (r.static && !known.has(r.name)) violations.push(`${at}：带标记的去势判据未登记，原有标记失效`)
       if (liveBehavior.has(r.id) && r.static) violations.push(`${at}：本应是真行为的判据退化成纯字面量，原有结构标记失效（补登记也不放行）`)
+    } else if (liveBehavior.has(r.id) && r.real.length === 0) {
+      violations.push(`L${r.line} ${r.name.slice(0, 56)}：本应是真行为的判据丢失实际调用`)
     } else if (r.static && !known.has(r.name)) {
       violations.push(`L${r.line} ${r.name.slice(0, 56)}：新增纯字面量判据未登记（补标记并点名覆盖者，或登记进基线）`)
     }

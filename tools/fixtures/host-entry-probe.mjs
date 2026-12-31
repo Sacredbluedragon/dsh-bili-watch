@@ -21,13 +21,13 @@ export async function toolArgvs(inputs) {
     return output
   })
 }
-export async function withHost(fn, { repo = root, runCli = false } = {}) {
+export async function withHost(fn, { repo = root, runCli = false, transport = null } = {}) {
   const tempParent = path.resolve(os.tmpdir())
   const tmp = fs.mkdtempSync(path.join(tempParent, 'bw-entries-'))
   const prior = { ...process.env }, cwd = process.cwd(), spawn = cp.spawn, launches = []
   let dispose
   try {
-    for (const k of Object.keys(process.env)) if (/^(?:BILI_WATCH_|BW_|DSH_|NODE_OPTIONS$|.*_PROXY$)/i.test(k)) delete process.env[k]
+    for (const k of Object.keys(process.env)) if (/^(?:BILI_WATCH_|BW_|DSH_|NODE_OPTIONS$|.*_PROXY$)/i.test(k)) { if(k !== 'NODE_OPTIONS' || !process.env.DOT_GATE_ALLOW)delete process.env[k] }
     for (const [key, sub] of Object.entries({ HOME:'user', USERPROFILE:'user', APPDATA:'roaming', LOCALAPPDATA:'local', DSH_HOME:'dsh', BILI_WATCH_DEPS:'deps', BILI_WATCH_CACHE:'cache', BILI_WATCH_PROJ:'proj', HF_HOME:'hf', TMP:'tmp', TEMP:'tmp' })) {
       process.env[key] = path.join(tmp, sub)
       fs.mkdirSync(process.env[key], { recursive: true })
@@ -35,14 +35,15 @@ export async function withHost(fn, { repo = root, runCli = false } = {}) {
     const work = path.join(tmp, 'work'); fs.mkdirSync(work); process.chdir(work)
     cp.spawn = function(cmd, args, opts) {
       assert.equal(cmd, process.execPath)
-      assert.equal(path.resolve(args[0]), path.join(repo, 'tools', 'look.mjs'))
+      assert.equal(path.resolve(args[0]), path.join(repo, 'lib', 'hosted-v1-look.mjs'))
       const launch = { argv:args.slice(1) }; launches.push(launch)
-      if (runCli) {
+      if (typeof runCli === 'function' ? runCli(launch.argv) : runCli) {
         const child = spawn(cmd, args, opts)
         launch.pid = child.pid
         child.once('close', code => { launch.code = code })
         return child
       }
+      if(transport)return transport(launch.argv,{cmd,args,opts,spawn,launch})
       // 字段矩阵只验实际发往子进程的参数，不执行媒体命令。落盘探针不用此分支。
       const fake = new EventEmitter()
       fake.stdout = new PassThrough(); fake.stderr = new PassThrough()
@@ -53,10 +54,10 @@ export async function withHost(fn, { repo = root, runCli = false } = {}) {
     const href = p => pathToFileURL(path.join(repo, p)).href
     const { fakeCtx } = await import(href('tools/fixtures/fake-ctx.mjs'))
     const mod = await import(href('index.js'))
-    let slash, tool
+    let slash, tool, route
     const ctx = fakeCtx({ base:{
       commands:{register(def) { slash = def }}, get:n => n === 'tools' ? {register(t) { if(t.name==='bili_watch') tool=t }} : null,
-      logger:{info(){},warn(){},error(){}}, effect:f => { f(); return () => {} }, webServer:{register:()=>()=>{}}, on(){},
+      logger:{info(){},warn(){},error(){}}, effect:f => { f(); return () => {} }, webServer:{register(def){route=def;return ()=>{}}}, on(){},
     } })
     dispose = mod.apply(ctx)
     assert.equal(typeof slash?.handler, 'function'); assert.equal(typeof tool?.execute, 'function')
@@ -65,7 +66,7 @@ export async function withHost(fn, { repo = root, runCli = false } = {}) {
       const result = entry === 'tool' ? await tool.execute(input, execCtx) : await slash.handler({rawInput:input})
       return { result, calls:launches.slice(n) }
     }
-    return await fn({ tool, call, work, tmp, repo, launches })
+    return await fn({ tool, call, work, tmp, repo, launches, route })
   } finally {
     try { dispose?.() } finally {
       cp.spawn = spawn; syncBuiltinESMExports(); process.chdir(cwd)

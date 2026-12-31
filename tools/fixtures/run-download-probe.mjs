@@ -1,3 +1,5 @@
+import * as action from '../../lib/download-action.mjs'
+import {startHostDownload} from '../../lib/host-download.mjs'
 // runDownload 探针：函数体在桩环境里能否**求值成功并真的拉起进程**。
 //
 // 为什么要有它（PR #8 的活标本）：
@@ -15,7 +17,7 @@
 //
 // 为什么切文本而不是 AST：仓库没有 JS parser 依赖（不想为一条断言引新包）。
 //   切法依赖两个不变式，任一破了就 PROBE-BROKEN 退 2（不是静默 PASS）：
-//     ① 源码里有 `function runDownload(target) {`；
+//     ① 源码里有 `function runDownload(target, ids = stepsForTarget(target)) {`；
 //     ② 函数以行首 `}` 收尾，且函数体内没有别的行首 `}`（内部块都是缩进两格的 `  }`）。
 //
 // 用法：node tools/fixtures/run-download-probe.mjs [index.js 路径]
@@ -40,7 +42,7 @@ export function downloadVmScope(source) {
   const pattern=/^const\s+downloadRuns\s*=\s*new\s+Map\(\)/m
   const c=clean.split('')
   for(const l of literals) for(let k=l.start;k<l.start+l.text.length;k++) if(!/[\r\n]/.test(c[k])) c[k]=' '
-  return { ...(imported('node:crypto','randomUUID')?{randomUUID}:{}), ...(imported('./lib/diag.mjs','sanitizeWhy')?{sanitizeWhy}:{}), ...(pattern.test(c.join(''))?{downloadRuns:new Map()}:{}) }
+  return { ...(imported('./lib/host-download.mjs','startHostDownload')?{startHostDownload}:{}), ...Object.fromEntries(Object.entries(action).filter(([key])=>imported('./lib/download-action.mjs',key))), ...(imported('node:crypto','randomUUID')?{randomUUID}:{}), ...(imported('./lib/diag.mjs','sanitizeWhy')?{sanitizeWhy}:{}), ...(pattern.test(c.join(''))?{downloadRuns:new Map()}:{}) }
 }
 import { gateSourceLiterals } from './gate-module-graph.mjs'
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -48,7 +50,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const file = process.argv[2] || join(here, '..', '..', 'index.js')
 const src = readFileSync(file, 'utf8')
 
-const start = src.indexOf('function runDownload(target) {')
+const start = src.indexOf('function runDownload(target, ids = stepsForTarget(target)) {')
 if (start < 0) { console.error('PROBE-BROKEN: 没找到 runDownload 定义'); process.exit(2) }
 const end = src.indexOf(src.includes('\r\n') ? '\r\n}\r\n' : '\n}\n', start)
 if (end < 0 || end < start) { console.error('PROBE-BROKEN: 没找到函数结尾（行首 } 不存在？）'); process.exit(2) }
@@ -58,19 +60,12 @@ if (!body.includes('function runDownload')) { console.error('PROBE-BROKEN: 切�
 // 2026-11-03（issue #10 问题 3）：runDownload 新增了进程内互斥 downloadConflict(target, DOWNLOADING)。
 //   桩里必须把这两个名字一起带进来，否则本探针会因为「引用未声明变量」而红 ——
 //   那是探针没跟上函数的新依赖，不是被测代码坏了。切片方式与上面同一套。
-const cStart = src.indexOf('function downloadConflict(target, running) {')
-if (cStart < 0) { console.error('PROBE-BROKEN: 没找到 downloadConflict 定义'); process.exit(2) }
-const cEnd = src.indexOf(src.includes('\r\n') ? '\r\n}\r\n' : '\n}\n', cStart)
-if (cEnd < 0) { console.error('PROBE-BROKEN: downloadConflict 没有行首 } 收尾'); process.exit(2) }
-const conflictBody = src.slice(cStart, cEnd + 3)
-if (!conflictBody.includes('function downloadConflict')) { console.error('PROBE-BROKEN: 切出来的 downloadConflict 不对'); process.exit(2) }
-
 // 桩只做一件事：让函数一路走到 spawn。existsSync 恒 true（跳过「脚本缺失」早退），
 // target 传 'asr'（在 allowed 白名单里，跳过「不支持」早退）。
 const stub = `
   // 0.4.8 C4a：活性表改成 Map<target,{at,pid}>，桩必须跟着换，否则 runDownload 里的 .set() 会崩。
   const DOWNLOADING = new Map()
-  ${conflictBody}
+  const migrationBusyWhy=()=>'';const cudaRuntimeSupported=()=>true
   // 跨进程锁同步预检：探针只验「函数体能求值并拉起进程」，这里给一个「没人占锁」的替身。
   const DEPS_LOCK_FILE = '/stub/.fetch-deps.lock'
   const downloadLockBusy = () => null
@@ -79,6 +74,7 @@ const stub = `
   const SCRIPTS = '/stub/scripts'
   const DEPS = '/stub/deps'
   const DOWNLOAD_LOG = '/stub/download.log'
+  const state={snapshot:()=>({dir:'/stub/deps',downloadLog:DOWNLOAD_LOG})}
   const join = (...a) => a.join('/')
   const existsSync = () => true
   // issue #12：把宿主写进 download.log 的行收集起来，Q 判据验「进程已拉起」那行

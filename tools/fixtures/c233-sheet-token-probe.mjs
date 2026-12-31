@@ -6,7 +6,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, statSync, rmSync, r
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import { bvSheet } from '../../lib/bv-sheet.mjs'
+import { sheetFixture } from './bv-sheet-fixture.mjs'
 import { TUNING_DEFS, normalizeTuning } from '../../lib/tuning.mjs'
 import { tokenBudgetOf, budgetWarnLine, tokenEstimateLine } from '../../lib/sheet-token.mjs'
 import { sheetPlan, parseGrid } from '../../lib/sheet-plan.mjs'
@@ -88,34 +89,11 @@ try {
   result.cli.smallWithOut = runCli({ budget: 100, explicit: join(tmp, 'explicit.jpg') })
   result.cli.bigGrid = runCli({ budget: 100, grid: '4x4' })
 
-  // ③ 真源码切片：cmdSheet 开头到 grabFrames 之前，opts.dryRun=false → 应先打 token 行再走到抽帧
-  const src = readFileSync(join(ROOT, 'tools', 'look.mjs'), 'utf8')
-  const mark = 'async function cmdSheet(bv, opts = {}) {'
-  const st = src.indexOf(mark)
-  const grabAt = src.indexOf('  const r = await grabFrames(', st)
-  const body = src.slice(st + mark.length, src.indexOf('\n', grabAt))
-  const logs = []
-  let chainError = ''
-  const sandbox = {
-    String, Number, Math, Array, Object, JSON,
-    console: { log: (...a) => logs.push(a.map(String).join(' ')), error: () => {} },
-    process: { exitCode: 0 },
-    opts: { grid: '3x3', p: 1, at: '', dur: '60', tokenBudget: 12000 },
-    bv: BV,
-    join: (...a) => a.join('/'), dirname: (p) => String(p).split('/').slice(0, -1).join('/'),
-    cacheDir: () => '<TMP>', atTagOf: (s) => String(s),
-    sheetPlan, parseGrid, manifestPathOf: (p) => String(p).replace(/\.jpg$/, '.manifest.json'),
-    artifactOut: (f, e) => e || `<TMP>/<BV>/sheets/${f}`,
-    // 1712 批次C：cmdSheet dry-run 段新增的纯落点桩（本夹具只验 token 行，不验落点值）。
-    sheetDir: () => '<TMP>/<BV>/sheets',
-    bvDirOf: () => '<TMP>/<BV>',
-    sheetTmpDir: () => '<TMP>/<BV>/_tmp/sheet-3x3',
-    substripTmpDir: () => '<TMP>/<BV>/_tmp/substrip',
-    unitTmpRoot: () => '<TMP>/<BV>/_tmp',
-    budgetWarnLine, tokenEstimateLine, warn: () => {},
-    grabFrames: async () => { throw new Error('走到抽帧（切片按预期到此为止）') },
-  }
-  try { await vm.runInNewContext(`(async () => {${body}\n})()`, sandbox, { timeout: 3000 }) } catch (e) { chainError = String(e.message || e) }
+  const body=readFileSync(join(ROOT,'lib/bv-sheet.mjs'),'utf8')
+  const logs=[]
+  let chainError=''
+  try {await bvSheet(BV,{grid:'3x3',p:1,dur:'60',tokenBudget:12000},sheetFixture(logs,{grab:async()=>{throw Error('走到抽帧（切片按预期到此为止）')}}))}
+  catch(e){chainError=String(e.message||e)}
   result.vm = { bodyLength: body.length, logs, chainError, firstIsToken: logs[0]?.includes('预计 token：约') === true }
 } catch (e) {
   result.error = String(e?.stack || e?.message || e)

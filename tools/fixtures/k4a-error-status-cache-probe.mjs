@@ -40,10 +40,11 @@ const countKind = (calls, kind) => calls.filter((c) => c.kind === kind).length
 // 合成异常材料（全部虚构，不含真实用户路径/凭据）
 const SYNTH_DIR = path.join(tmp, 'synthetic-private-user', 'deep-dir')
 const SYNTH_ABS = path.join(SYNTH_DIR, 'app.py')
-const SECRET = 'sessdata=SYNTH_FAKE_SECRET_998877'
+const fakeValue = 'synthetic_diagnostic_cookie_042'
+const SECRET = 'sessdata=' + fakeValue
 const LONG = '超长诊断尾段'.repeat(900) // 6300 字符
 const PII_MSG = `上游返回异常 at ${SYNTH_ABS} 凭据 ${SECRET} 附件 ${LONG}`
-const hasPiiLeak = (s) => String(s || '').includes('synthetic-private-user') || String(s || '').includes('SYNTH_FAKE_SECRET_998877')
+const hasPiiLeak = (s) => String(s || '').includes('synthetic-private-user') || String(s || '').includes(fakeValue)
 
 // 真 client.js 函数体抽取（vm 求值，不手抄逻辑）
 function sliceFn(src, fnName) {
@@ -274,7 +275,7 @@ try {
   const delConfirm = await callRoute({ method: 'POST', url: '/api/bili-watch/delete', raw: JSON.stringify({ targets: ['credential'], confirmed: true }) })
   const delRaw = delConfirm.raw
   const results = delConfirm.json?.data?.results || []
-  const delLeak = results.some((r) => String(r.why || '').includes('SYNTH_FAKE_SECRET_998877') || String(r.why || '').includes('SYNTH_SESS_A'))
+  const delLeak = results.some((r) => String(r.why || '').includes(fakeValue) || String(r.why || '').includes('SYNTH_SESS_A'))
   check('x08f02_delete_credential_confirm_and_sanitized_why',
     credStillThere === true && credRowBefore?.status === 'skipped'
     && delConfirm.code === 200 && results.some((r) => r.id === 'credential') && !delLeak && delRaw.length < 20000,

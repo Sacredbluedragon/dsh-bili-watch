@@ -53,6 +53,8 @@ const run = (mode, n, dir, extra = {}) => {
   report.notes.rows.push({ mode, n, wallMs: j.wallMs, maxTickMs: j.maxTickMs,
     spawns: j.spawns.length, ytdlp: j.spawns.filter((s) => s.kind === 'ytdlp').length,
     sync: j.spawns.filter((s) => s.kind === 'sync').length, codes: j.codes, oks: j.oks,
+    probeCalls:j.spawns.filter(s=>s.probe!=='other').map(s=>({probe:s.probe,timeout:s.timeout,kind:s.kind})),
+    asr:{ok:j.asrRow?.ok,current:j.asrRow?.status?.current},ocr:{ok:j.ocrRow?.ok,current:j.ocrRow?.status?.current},
     detail: j.ytdlpRow?.detail, ok: j.ytdlpRow?.ok, stderr: stderr.slice(0, 120) })
   return j
 }
@@ -66,6 +68,7 @@ try {
   mkdirSync(cacheDir, { recursive: true })
   // 假的 yt-dlp：只需 existsSync/statSync 成功，真执行被 preload 桩接管。
   writeFileSync(join(depsDir, YT), 'stub-binary-not-executed\n')
+  writeFileSync(join(depsDir,'_bili-asr.py'),'# synthetic script presence; execution remains intercepted\n')
   for (const env of ['.venv-asr', '.venv-ocr']) {
     const p = join(depsDir, env, PY_DIR)
     mkdirSync(p, { recursive: true })
@@ -75,7 +78,7 @@ try {
   const single = run('single', 1, depsDir)
   const quad = run('quad', 4, depsDir)
   const missing = run('missing', 1, emptyDir)
-  const execFail = run('execFail', 1, depsDir, { ytdlpFail: true })
+  const execFail = run('execFail', 1, depsDir, { ytdlpFail: true, pyImportFail: true })
 
   if (!report.fatal) {
     // ── A 条：4 并发墙钟（DSH 建议阈值）+ 事件循环心跳（补牙） ──
@@ -87,6 +90,21 @@ try {
     c.C184_baselineGreen = single.spawns.length > 0 && quad.spawns.length > 0
       && single.codes[0] === 200 && single.oks[0] === true
     c.C184_singleNotCheated = single.maxTickMs <= TICK_LIMIT
+    // Every native observation/timeout must be present, with async dispatch. The
+    // real selected FFmpeg may have earlier failed candidates; quad must not add any.
+    const expect={ffmpeg_version:1200,ytdlp_version:5000,asr_import:15000,ocr_import:15000}
+    const actual=(j)=> {
+      const calls=j.spawns.filter(s=>s.probe!=='other')
+      return Object.entries(expect).every(([probe,timeout])=>{
+        const rows=calls.filter(s=>s.probe===probe)
+        return rows.length===1&&rows[0].timeout===timeout&&rows[0].kind!=='sync'
+      })&&calls.filter(s=>s.probe==='ffmpeg_candidate').every(s=>s.timeout===1200&&s.kind!=='sync')
+    }
+    const ffAttempts=j=>j.spawns.filter(s=>s.probe==='ffmpeg_candidate'||s.probe==='ffmpeg_version').length
+    const ready=j=>[j.asrRow,j.ocrRow].every(r=>r?.ok===true&&r.status?.current?.capability==='available')
+    const failed=j=>[j.asrRow,j.ocrRow].every(r=>r?.ok===false&&r.status?.current?.capability==='unavailable'&&r.status?.current?.reason==='import_failed')
+    c.C184_actualProbeTimeouts=actual(single)&&actual(quad)&&actual(execFail)&&ffAttempts(single)===ffAttempts(quad)
+    c.C184_importResultTruth=ready(single)&&ready(quad)&&failed(execFail)
 
     // ── B 条：4 并发下 yt-dlp 只起 1 次；没有同步 spawn ──
     d.C185_ytdlpSpawnOnce = quad.spawns.filter((s) => s.kind === 'ytdlp').length === 1

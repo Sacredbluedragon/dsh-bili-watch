@@ -22,6 +22,8 @@ import { dirname, join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { initCachePath, videoDir } from '../../lib/cache-path.mjs'
 import { PROVEN_TOOL_TXT_RE } from '../../lib/consts.mjs'
+import { trimForModel as trimHost,projectCompletion } from '../../lib/host-delivery.mjs'
+import { slashRequest } from '../../lib/host-request.mjs'
 import { SLASH_COMMAND_NAMES } from '../../lib/host-commands.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -92,11 +94,13 @@ try {
     TOOL_FILE_SEQ: 0,
     NEXT_STEP_PREFIX: '▶ 下一步：',
   }
-  const stepNames = /function splitNextStep\(/.test(src) ? ['splitNextStep'] : []
-  const { lookup, trimForModel, suggestFlag } = runOriginal(
-    ['lookup', ...stepNames, 'trimForModel', 'suggestFlag'],
-    baseOverrides,
-  )
+  const {persistHostOutput}=runOriginal(['persistHostOutput'],baseOverrides)
+  const lookup=async ({command,bv})=>{
+    const parsed=slashRequest(command+' '+bv)
+    if(!parsed.ok)return parsed
+    return projectCompletion(await baseOverrides.runLook(parsed.request.argv),parsed.request)
+  }
+  const trimForModel=(s,tag,bv,json,opts)=>trimHost(s,tag,bv,json,{full:false,head:null,format:undefined,tuning:{toolTextCap:100,toolHead:50},warnLines:undefined,...opts},persistHostOutput)
 
   // ① 非法命令三组：lookup 早退，不调子进程；按斜杠调用点口径 r.ok !== true 传 noPersist。
   const invalid = []

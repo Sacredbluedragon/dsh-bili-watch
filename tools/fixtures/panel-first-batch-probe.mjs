@@ -3,7 +3,7 @@
 // 覆盖：#19 锁占用/恢复/迟到旧响应/失败保留；PR #20 凭证确认与混合批量；actions 资格消费；
 //       /delete results 逐位置与 remaining 展示；坏凭证残留可清；清后迟到状态不复活。
 import { readFileSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -120,7 +120,7 @@ function textOf(n) {
 
 function makeHost(src, {
   initialStatus = makeStatus(), confirmAnswer = true, noConfirm = false,
-  deleteHandler = null, downloadHandler = null, loginResponse = null, clock = null,
+  deleteHandler = null, downloadHandler = null, configHandler = null, loginResponse = null, clock = null,
 } = {}) {
   let hookIdx = 0
   const hookStore = []
@@ -144,6 +144,7 @@ function makeHost(src, {
       if (i === 0) setSt = set
       return [hookStore[i], set]
     },
+    useReducer(reducer, init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = init; return [hookStore[i], action => { hookStore[i] = reducer(hookStore[i], action) }] },
     useRef(init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = { current: init }; return hookStore[i] },
     useMemo(fn) { hookIdx++; return fn() },
     useCallback(fn) { const i = hookIdx++; callbacks.push(fn); return fn },
@@ -156,10 +157,11 @@ function makeHost(src, {
     __ModuleLoader__: { load: (m) => { registered = m } },
     location: { href: 'http://127.0.0.1:3080/', origin: 'http://127.0.0.1:3080' },
     addEventListener() {}, removeEventListener() {},
+    requestAnimationFrame(fn) { fn(); return 1 }, cancelAnimationFrame() {}, getComputedStyle() { return {getPropertyValue:()=>''} },
   }
   if (!noConfirm) windowStub.confirm = (msg) => { confirmCalls.push(String(msg)); return curConfirm }
   const documentStub = {
-    head: { appendChild() {} },
+    documentElement: {}, head: { appendChild() {} },
     createElement: () => ({ textContent: '', setAttribute() {}, appendChild() {}, remove() {} }),
     querySelector: () => null,
     body: { appendChild() {} },
@@ -178,6 +180,8 @@ function makeHost(src, {
       payload = deleteHandler ? await deleteHandler(body, reqs) : { ok: true, data: { deleted: [], skipped: [] } }
     } else if (path === '/api/bili-watch/download' && downloadHandler) {
       payload = await downloadHandler(body)
+    } else if (path === '/api/bili-watch/config' && configHandler) {
+      payload = await configHandler(body)
     } else if (path === '/api/bili-watch/login/check') {
       const next = loginQueue.shift()
       payload = next ? await next() : (loginResponse || { ok: true, state: 'ok', why: '登录有效' })
@@ -195,11 +199,11 @@ function makeHost(src, {
   const throws = []
   try {
     const fn = new Function(
-      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController',
+      'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'AbortController', 'MutationObserver',
       `${src}\n;return true`,
     )
     fn(windowStub, documentStub, React, stubFetch, clock?.after || globalThis.setTimeout, clock?.clear || globalThis.clearTimeout,
-      (f, ms) => { intervalFn = f; return clock ? clock.every(f, ms) : 1 }, clock?.clear || (() => {}), globalThis.AbortController)
+      (f, ms) => { intervalFn = f; return clock ? clock.every(f, ms) : 1 }, clock?.clear || (() => {}), globalThis.AbortController, class { observe() {} disconnect() {} })
     const mod = registered.factory((n) => { if (n === 'react') return React; throw new Error('req ' + n) })
     mod.apply({
       effect(f) { try { return f() } catch (e) { throws.push('effect:' + e.message); return () => {} } },
@@ -211,7 +215,7 @@ function makeHost(src, {
   function renderOnce() {
     hookIdx = 0
     const buttons = [], inputs = [], notes = [], rows = [], allText = []
-    const pageParts = [], downloadNotices = [], visibleLeaves = []
+    const pageParts = [], downloadNotices = [], visibleLeaves = [], failureBlocks = []
     let tree
     try { tree = panel({}) } catch (e) { throws.push('render:' + e.message); return { buttons, inputs, notes, rows, text: '', pageText: '' } }
     const walk = (n, d, ctx) => {
@@ -227,22 +231,24 @@ function makeHost(src, {
       const myLabel = ('data-bl-dlgrow' in p)
         ? ((n.children || []).map(textOf).join(' ') || '')
         : (ctx.label || '')
-      if (n.type === 'button') buttons.push({ node: n, text: textOf(n).trim(), row: myRow, disabled: !!p.disabled, title: p.title || '' })
-      if (n.type === 'input') inputs.push({ node: n, label: myLabel, checked: !!p.checked, disabled: !!p.disabled })
+      const inHead = ctx.inHead || 'data-bl-head' in p
+      if (n.type === 'button') buttons.push({ inHead, hidden, node: n, text: textOf(n).trim(), row: myRow, disabled: !!p.disabled, title: p.title || '' })
+      if (n.type === 'input') inputs.push({ node: n, label: myLabel, row: myRow, checked: !!p.checked, disabled: !!p.disabled })
       if ('data-bl-note' in p) notes.push(textOf(n))
       if (!hidden && 'data-bl-download-notice' in p) downloadNotices.push(textOf(n))
+      if (!hidden && 'data-bl-fail' in p) failureBlocks.push({id:p['data-bl-fail-id'], text:textOf(n), inRow:!!myRow})
       if ('data-bl-row' in p) rows.push(textOf(n))
       if (typeof n.type === 'function' && n.type !== panel) {
         let sub
         try { sub = n.type(n.props) } catch (e) { throws.push('sub:' + e.message); return }
-        walk(sub, d + 1, { row: myRow, label: myLabel, hidden })
+        walk(sub, d + 1, { row: myRow, label: myLabel, hidden, inHead })
       }
-      for (const c of (n.children || [])) walk(c, d + 1, { row: myRow, label: myLabel, hidden })
+      for (const c of (n.children || [])) walk(c, d + 1, { row: myRow, label: myLabel, hidden, inHead })
     }
     walk({ type: panel, props: {}, children: [tree] }, 0, {})
     const flat = (nodes) => nodes.map((x) => textOf(x)).join('')
     allText.push(flat(notes))
-    return { buttons, inputs, notes, rows, visibleText:visibleLeaves.join(''), downloadNotice: downloadNotices.join(''), text: flat(notes) + flat(rows), pageText: pageParts.join('') }
+    return { buttons, inputs, notes, rows, failureBlocks, visibleText:visibleLeaves.join(''), downloadNotice: downloadNotices.join(''), text: flat(notes) + flat(rows), pageText: pageParts.join('') }
   }
   async function hydrate() {
     hookIdx = 0
@@ -253,13 +259,13 @@ function makeHost(src, {
     await ticks(6)
     renderOnce()
   }
-  async function fire(node) {
+  async function fire(node, event) {
     if (!node) return false
     if (node.props && node.props.disabled) return false
     const fn = typeof node.props?.onClick === 'function' ? node.props.onClick
       : (typeof node.props?.onChange === 'function' ? node.props.onChange : null)
     if (!fn) return false
-    await fn()
+    await fn(event)
     await ticks(3)
     return true
   }
@@ -528,14 +534,24 @@ async function pollCases() {
   {
     const h = makeHost(SRC); await h.hydrate()
     const start = statusPaths(h).length
-    const hold = holdStatus(h), clicked = h.fire(h.button('刷新'))
-    const pending = h.buttonInfo('正在刷新')?.disabled
+    const refresh = text => h.renderOnce().buttons.filter(b => !b.hidden && b.text === text)
+    const buttons = refresh('刷新')
+    const sole = buttons.length === 1 && buttons[0].inHead
+    const hold = holdStatus(h), clicked = h.fire(buttons[0]?.node)
+    const pending = refresh('正在刷新')
+    const busy = pending.length === 1 && pending[0].inHead && pending[0].disabled && !refresh('刷新').length
     hold.send(makeStatus()); await clicked
+    const restored = () => { const nodes=refresh('刷新'); return nodes.length === 1 && nodes[0].inHead && !nodes[0].disabled && !refresh('正在刷新').length }
+    const ok = restored()
     await h.poll()
-    const paths = statusPaths(h).slice(start)
-    const restored = h.buttonInfo('刷新')?.disabled === false
-    check('poll_request_routes', pending && restored && !h.throws.length &&
-      String(paths) === '/api/bili-watch/status?fresh=1,/api/bili-watch/status', { pending, restored, paths, throws: h.throws })
+    h.queueStatus({ok:false, why:'fixture-manual-refresh-failed'})
+    await h.fire(h.button('刷新'))
+    const failed = pageMode(h) === 'failure'
+    await h.poll()
+    const recovered = restored(), paths = statusPaths(h).slice(start)
+    check('poll_request_routes', sole && busy && ok && failed && recovered && !h.throws.length &&
+      String(paths) === '/api/bili-watch/status?fresh=1,/api/bili-watch/status,/api/bili-watch/status?fresh=1,/api/bili-watch/status',
+      { sole, busy, ok, failed, recovered, paths, throws:h.throws })
   }
 
   // 先起旧后台读，再点击刷新或真正触发设置勾选 → POST → 状态回读。在操作返回前后
@@ -624,6 +640,43 @@ async function pollCases() {
       { failed, restored, throws: h.throws })
   }
 }
+// Gate the actual status transport, not the click or React's render. The watchdog
+// only diagnoses a request that never arrives; it cannot release or pass a case.
+function holdNoticeStatus(h, label) {
+  const prefix = '/api/bili-watch/status'
+  let requested, release, sent = false, response
+  const request = new Promise(resolve => { requested = resolve })
+  h.queueStatus(() => {
+    requested(h.reqs.at(-1)?.path)
+    if (sent) return response
+    return new Promise(resolve => { release = resolve })
+  })
+  return {
+    async waitFor(action, suffix = '') {
+      const expected = prefix + suffix
+      let watchdog
+      try {
+        const path = await Promise.race([
+          request,
+          Promise.resolve(action).then(() => null),
+          new Promise((_, reject) => {
+            watchdog = setTimeout(() => reject(new Error(label + ': no request for ' + expected)), 2000)
+          }),
+        ])
+        if (path !== expected) throw new Error(label + ': expected ' + expected + ', got ' + (path || 'completed action'))
+      } finally {
+        clearTimeout(watchdog)
+      }
+    },
+    send(value) {
+      if (sent) throw new Error(label + ': duplicate response release')
+      sent = true
+      response = value
+      release?.(value)
+    },
+  }
+}
+
 async function downloadCases() {
   // 真点一键下载与真实轮询回调；这里只控制传输，不复制组件的状态机。
   const detail = '下载源 HTTP 500'
@@ -658,29 +711,48 @@ async function downloadCases() {
   const notice = () => h.renderOnce().downloadNotice || ''
   const buttonDisabled = () => (h.buttonInfo('一键下载', '转写模型') || h.buttonInfo('下载中…', '转写模型'))?.disabled
   async function show(st) { h.setStatus(st); await h.poll(); await ticks() }
-  function holdPoll() {
-    let release
-    h.queueStatus(() => new Promise((resolve) => { release = resolve }))
+  function holdPoll(label) {
+    const gate = holdNoticeStatus(h, label)
     const pending = h.poll()
-    return async (st) => { release(st); await pending; await ticks() }
+    return {
+      waitFor: () => gate.waitFor(pending),
+      release: async st => { gate.send(st); await pending; await ticks() },
+    }
   }
 
   await h.hydrate()
   const clicked = await click(), started = notice()
-  const busyReply = holdPoll()
-  await show(failed1)
-  const failed = notice(), retryable = buttonDisabled() === false
-  const rowHasDetail = h.renderOnce().rows.some((r) => r.includes('转写模型') && r.includes(detail))
-  check('download_failure_replaces_start', clicked && /正在下载/.test(started)
-    && /本次下载失败/.test(failed) && failed.includes(detail) && /可重试/.test(failed)
-    && !/正在下载|已受理/.test(failed) && rowHasDetail && retryable && !h.throws.length,
-  { clicked, started, failed, rowHasDetail, retryable, throws: h.throws })
+  const busyReply = holdPoll('late run-1 running poll')
+  let failed
+  try {
+    await busyReply.waitFor()
+    // A second ordinary tick shares the held request. The user's refresh button
+    // takes an independent fresh status read while that old reply is still held.
+    h.setStatus(failed1)
+    const fresh = holdNoticeStatus(h, 'manual refresh for run-1 failed')
+    const refreshClick = h.fire(h.button('刷新'))
+    try { await fresh.waitFor(refreshClick, '?fresh=1') } finally { fresh.send(failed1) }
+    if (!await refreshClick) throw new Error('run-1 failed: manual refresh button did not click')
+    failed = notice()
+    const retryable = buttonDisabled() === false
+    const rowHasDetail = h.renderOnce().rows.some((r) => r.includes('转写模型') && r.includes(detail))
+    check('download_failure_replaces_start', clicked && /正在下载/.test(started)
+      && /本次下载失败/.test(failed) && failed.includes(detail) && /可重试/.test(failed)
+      && !/正在下载|已受理/.test(failed) && rowHasDetail && retryable && !h.throws.length,
+    { clicked, started, failed, rowHasDetail, retryable, throws: h.throws, freshPath: '/api/bili-watch/status?fresh=1' })
+  } finally { await busyReply.release(running1) }
 
-  await busyReply(running1)
   const afterOldBusy = notice(), stillRetryable = buttonDisabled() === false
-  const failureReply = holdPoll()
-  const retried = await click(), newBusy = notice()
-  await failureReply(failed1)
+  const failureReply = holdPoll('late run-1 failed poll')
+  let retried, newBusy
+  try {
+    await failureReply.waitFor()
+    const retryRead = holdNoticeStatus(h, 'run-2 status read triggered by retry')
+    const retryClick = click()
+    try { await retryRead.waitFor(retryClick) } finally { retryRead.send(running2) }
+    retried = await retryClick
+    newBusy = notice()
+  } finally { await failureReply.release(failed1) }
   const afterOldFailure = notice(), retryBusy = buttonDisabled() === true
   await show(success2)
   const success = notice(), posts = h.reqs.filter((r) => r.path === '/api/bili-watch/download')
@@ -705,14 +777,19 @@ async function noticeCases() {
       started:target==='ffmpeg'?1:0, results:[target==='ffmpeg'?{target,started:true,runId:'current'}:{target,started:false,why:refused}] }}) })
     await h.hydrate()
     if (batch) await h.fire(h.button('批量下载'))
-    const gate=holdStatus(h)
+    const gate=holdNoticeStatus(h, name + ': status read after download')
     const click=h.fire(batch?h.button('开始下载'):h.button('一键下载','ffmpeg'))
-    await ticks(8)
-    const screen=h.renderOnce(), waiting=screen.downloadNotice
-    const reminder=/退出宿主会中断/.test(screen.visibleText) && /关闭面板不会中断/.test(screen.visibleText)
     const snapshot=(runId,state)=>({ok:true,data:{...st.data, downloadRuns:{ffmpeg:{runId,state,note:fail}},
       downloading:state==='running'?['ffmpeg']:[] }})
-    gate.send(snapshot(end==='old'?'prior':'current',end==='old'?'ok':'running'))
+    let screen
+    try {
+      await gate.waitFor(click)
+      screen=h.renderOnce()
+    } finally {
+      gate.send(snapshot(end==='old'?'prior':'current',end==='old'?'ok':'running'))
+    }
+    const waiting=screen.downloadNotice
+    const reminder=/退出宿主会中断/.test(screen.visibleText) && /关闭面板不会中断/.test(screen.visibleText)
     const clicked=await click
     const ongoing=h.renderOnce().downloadNotice
     if(end!=='old') { h.setStatus(snapshot('current',end)); await h.poll(); await ticks() }
@@ -727,6 +804,51 @@ async function noticeCases() {
       JSON.stringify(posts)===JSON.stringify(batch?[['POST','ffmpeg'],['POST','model']]:[['POST','ffmpeg']]) && !h.throws.length,
       {waiting,reminder,ongoing,done,posts,throws:h.throws})
   }
+}
+
+// C297 (67b66d54): these are the eight original save-error exits. The
+// implementations now share editors; render each route rather than count literals.
+async function saveNoticeCases() {
+  for (const [name, key, value, fault] of [
+    ['rule-rejected','days',8,'http'], ['rule-transport','days',8,'wire'],
+    ['tuning-rejected','maxFrames',501,'http'], ['tuning-transport','maxFrames',501,'wire'],
+    ['auto-clean-rejected','autoClean',false,'http'], ['auto-clean-transport','autoClean',false,'wire'],
+    ['settings-entry-unconfirmed','showInSettings',false,'http'],
+    ['dependency-banner-unconfirmed','hintDismissed',false,'wire'],
+  ]) {
+    const detail='synthetic-save-' + name
+    const h=makeHost(SRC,{configHandler:() => {
+      if (fault==='wire') throw new Error(detail)
+      return {ok:false,why:detail,__status:409}
+    }})
+    await h.hydrate()
+    const inputIn = row => h.renderOnce().inputs.find(i => i.row.startsWith(row))?.node
+    const toggle = input => h.fire(input, {target:{checked:key==='hintDismissed'}})
+    let acted, toggleUnchanged = true
+    if (key==='days' || key==='maxFrames') {
+      const rule = key==='days', label=rule?'自动清理规则':'抽帧张数上限'
+      acted = await h.fire(inputIn(label), {target:{value:String(value)}})
+        && await h.fire(rule?h.button('保存规则'):h.button('保存',label))
+    } else {
+      const select = () => key==='autoClean' ? h.renderOnce().inputs.find(i => i.node.props['data-bl-auto-clean'] !== undefined)?.node
+        : h.input(key==='showInSettings'?'在设置页也显示':'缺依赖时显示顶部横幅')
+      const before = select()?.props.checked
+      acted = await toggle(select())
+      toggleUnchanged = typeof before==='boolean' && select()?.props.checked === before
+    }
+    const text=h.renderOnce().visibleText
+    const posts=h.reqs.filter(x=>x.path==='/api/bili-watch/config')
+    const reason=fault==='http'?'HTTP 409：'+detail:'连不上插件服务（/config）：'+detail
+    const start=text.indexOf('无法保存：')
+    const message=start<0?'':text.slice(start,start+250)
+    check(name,acted && messagesMatch(message,reason) && !/保存失败：|已保存[:：]|，生效值：/.test(text)
+      && toggleUnchanged && posts.length===1 && posts[0].method==='POST'
+      && JSON.stringify(posts[0].body)===JSON.stringify({[key]:value}) && !h.throws.length,
+    {acted,message,reason,toggleUnchanged,posts,throws:h.throws})
+  }
+}
+function messagesMatch(message, reason) {
+  return message.startsWith('无法保存：') && message.includes(reason)
 }
 
 async function run() {
@@ -1027,6 +1149,113 @@ async function run() {
   await timingCase({ name: 'timing_batch_fail', via: 'batch', refresh: 'fail' })
 }
 
-if (process.env.BW_PANEL_NOTICE_ONLY === '1') { await downloadCases(); await noticeCases() } else await run()
-console.log(JSON.stringify({ ok: fails.length === 0, total: Object.keys(cases).length, failed: fails, cases, throws: [] }, null, 2))
-process.exit(fails.length ? 1 : 0)
+// Exercise the delivered script, not cut functions. This adapter has no receipt logic.
+export async function receiptClick(src, reply, batch, runs = []) {
+  const h = makeHost(src, { initialStatus:makeStatus({noCred:true}), downloadHandler:()=>reply })
+  await h.hydrate()
+  if (batch && !await h.fire(h.button('批量下载'))) throw Error('missing batch button')
+  const gate=holdStatus(h)
+  const click=h.fire(batch ? h.button('开始下载') : h.button('一键下载','ffmpeg'))
+  await ticks(8)
+  const notice=()=>h.renderOnce().downloadNotice
+  const trace=[notice()]
+  const status=run=>{const st=makeStatus({noCred:true}); st.data.downloadRuns=run?{ffmpeg:run}:{};return st}
+  gate.send(status(runs[0])); if(!await click) throw Error('missing download handler')
+  trace.push(notice())
+  for(const run of runs.slice(1)){ h.setStatus(status(run));await h.poll();await ticks();trace.push(notice()) }
+  const posts=h.reqs.filter(x=>x.path==='/api/bili-watch/download').map(x=>[x.method,x.body?.target])
+  if(h.throws.length || JSON.stringify(posts)!==JSON.stringify([['POST','ffmpeg']])) throw Error(JSON.stringify({posts,throws:h.throws}))
+  return trace
+}
+
+async function receiptCases() {
+  const result=(...results)=>({ok:true,data:{results}}), run=(state,runId='this')=>({state,runId,note:'fixture reason'})
+  for(const [name,reply,runs,match] of [
+    ['400',{ok:false,why:'HTTP 400',data:{results:[{started:false,why:'插件目录里没有 scripts/fetch-deps.ps1'}]}},[],[/fetch-deps\.ps1/,/fetch-deps\.ps1/]],
+    ['refused',result({started:false,why:'下载进程被宿主带走'}),[],[/被宿主带走/,/被宿主带走/]],
+    ['started',result({started:true,runId:'this',log:'deps/download.log'}),[run('ok')],[/等待/,/复检通过/]],
+    ['legacy-log',{ok:false,data:{log:'deps/download.log'}},[],[/未取得/,/未取得/]],
+    ['sticky',result({started:true,runId:'this'}),[run('failed'),run('ok')],[/等待/,/失败：fixture reason/,/失败：fixture reason/]],
+    ['other',result({started:true,runId:'this'}),[run('ok','other'),run('ok')],[/等待/,/未取得/,/未取得/]],
+  ]) for(const batch of [false,true]) {
+    const trace=await receiptClick(SRC,reply,batch,runs)
+    check((batch?'batch':'single')+'-'+name,trace.length===match.length && match.every((re,i)=>re.test(trace[i])),{trace})
+  }
+}
+
+// Observe the actual visible failure blocks; no extraction of helper source.
+// Real data-bl-fail rows carry their parent dependency's text, whereas allFail is outside any row.
+export async function failureCases(src) {
+  const allRec={ note:'退出码 1（一键装全部）', tail:'RuntimeError: 模拟一键装全部失败的 traceback 末行' }
+  const ffRec={ note:'退出码 1（ffmpeg 单项）', tail:'ffmpeg 单项失败的 traceback 末行：curl exit 22' }
+  const all=(text)=>({id:'all',text:'一键装全部：'+text,inRow:false})
+  const row=(text)=>({id:'ffmpeg',text:'最近一次失败：'+text,inRow:true})
+  const labels=[
+    ['both',allRec,ffRec,[all(allRec.note+'\n'+allRec.tail),row(ffRec.note+'\n'+ffRec.tail)]],
+    ['absent',undefined,undefined,[]],
+    ['null',null,null,[]],
+    // Legacy row renders its heading for an empty object, but no invented detail. Empty allFail renders no heading.
+    ['empty',{}, {},[row('')]],
+    ['note-only',{note:allRec.note},{note:ffRec.note},[all(allRec.note),row(ffRec.note)]],
+    ['tail-only',{tail:allRec.tail},{tail:ffRec.tail},[all(allRec.tail),row(ffRec.tail)]],
+  ]
+  const observations={}
+  for(const [name,allFail,depFail,expected] of labels){
+    const status=makeStatus({noCred:true})
+    status.data.allFail=allFail
+    status.data.deps.find(x=>x.id==='ffmpeg').fail=depFail
+    const h=makeHost(src,{initialStatus:status})
+    if(name==='both'){
+      const observed=h.renderOnce().failureBlocks
+      observations.initial={pass:Array.isArray(observed)&&observed.length===0&&!h.throws.length,detail:{observed,expected:[],throws:[...h.throws]}}
+    }
+    await h.hydrate()
+    const observed=h.renderOnce().failureBlocks
+    const rendered=h.renderOnce().rows.some(text=>text.includes('ffmpeg'))
+    observations[name]={pass:rendered&&JSON.stringify(observed)===JSON.stringify(expected)&&!h.throws.length,
+      detail:{observed,expected,rendered,throws:[...h.throws]}}
+  }
+  return observations
+}
+
+// Old-server payloads: exercise both real UI actions, not an extracted formatter.
+async function legacyDeleteReceipts() {
+  for (const via of ['single','batch']) for (const shape of ['mixed','clean','none','empty']) {
+    const target = shape === 'mixed' ? 'credential' : 'ytdlp'
+    const why = shape === 'mixed' ? '旧位置仍被占用，watch 会继续用它' : '本来就不存在'
+    const data = shape === 'empty' ? {} : {
+      deleted: shape === 'none' ? [] : [target],
+      skipped: shape === 'clean' ? [] : [{id:target, why}],
+    }
+    const h = makeHost(SRC,{deleteHandler:() => ({ok:true,data})})
+    await h.hydrate()
+    if (via === 'batch') {
+      await h.fire(h.button('批量清理'))
+      if (target === 'credential') { await h.fire(h.input('B 站登录凭证')); await h.fire(h.input('yt-dlp')) }
+      await h.fire(h.button('确认删除'))
+    } else await h.fire(target === 'credential' ? h.button('清除凭证') : h.button('删除','yt-dlp'))
+    const req=h.deleteReqs(), msg=h.msgText()
+    const shown = shape === 'mixed' ? msg.includes('已删除') && msg.includes(target) && msg.includes(why)
+      : shape === 'clean' ? msg.includes('已删除') && msg.includes(target) && !msg.includes('跳过')
+      : shape === 'none' ? msg.includes('未删除') && msg.includes(why) : msg.includes('未删除')
+    check(via+':'+shape, shown && !h.throws.length && req.length === 1 && req[0].method === 'POST' &&
+      String(req[0].body?.targets) === target && (target !== 'credential' || req[0].body?.confirmed === true), {msg,req,throws:h.throws})
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.env.BW_PANEL_C31 === '1') await legacyDeleteReceipts()
+  else if (process.env.BW_PANEL_C424 === '1') {
+    for (const [name,entry] of Object.entries(await failureCases(SRC))) check(name,entry.pass,entry.detail)
+  }
+  else if (process.env.BW_PANEL_C35 === '1') await receiptCases()
+  else if (process.env.BW_PANEL_NOTICE_ONLY === '1') { await downloadCases(); await noticeCases() }
+  else if (process.env.BW_PANEL_SAVE_NOTICE_ONLY === '1') await saveNoticeCases()
+  else await run()
+  console.log(JSON.stringify({ ok:fails.length===0, total:Object.keys(cases).length, failed:fails, cases, throws:[] },null,2))
+  if (process.env.BW_PANEL_NOTICE_ONLY === '1' || process.env.BW_PANEL_SAVE_NOTICE_ONLY === '1')
+    process.exitCode = fails.length ? 1 : 0
+  else process.exit(fails.length ? 1 : 0)
+}
+
+export { makeHost, makeStatus, ticks, holdStatus, cases, downloadCases, noticeCases }

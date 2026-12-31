@@ -136,6 +136,7 @@ const server = createServer((req, res) => {
       if (u.searchParams.get('bvid') === 'BV1mock00000') {
         return send({ code: 0, data: { ...VIEW.data, bvid: 'BV1mock00000', duration: 0, pages: [{ ...VIEW.data.pages[0], duration: 0 }] } })
       }
+      if (workerData.secondPage) return send({ code: 0, data: { ...VIEW.data, pages: [...VIEW.data.pages, { cid: 790, page: 2, duration: 125 }] } })
       return send(VIEW)
     case 'api.bilibili.com/x/v2/reply/main':
       return send(REPLIES)

@@ -1,3 +1,6 @@
+import { fmtSearchDuration, searchText } from '../../lib/search.mjs'
+import { frameView } from '../../lib/frame-view.mjs'
+import { frameMembers } from '../../lib/frame-members.mjs'
 /**
  * 1003 三项取证夹具：stdout 只吐一行 PROBE_JSON=。
  *   A 少帧成功（C530）：合成 3 帧 + --grid 3x3 → cells=3、可用图片/实际帧数/manifest cells 三者相符。
@@ -56,20 +59,13 @@ const collectDiagnostics = (root) => {
 
 const out = { few: {}, scale: {}, searchDur: {}, isolation: {}, fatal: null }
 
-/** ── A 少帧成功：vm 切 pickEven 真源码函数 + sheet 拼图段 cells 映射 ── */
-// pickEven 是 look.mjs 模块级函数；切真源码跑（不是另写桩），验 files<=n 返回全部。
+// Test the same production view used to choose both source images and index cells.
 try {
-  const pm = /function pickEven\(files, n\) \{[\s\S]*?\n\}/.exec(src)
-  const ctx = {}
-  vm.createContext(ctx)
-  vm.runInContext((pm ? pm[0] : '') + '\nthis.f = pickEven', ctx)
-  const files3 = ['f1.jpg', 'f2.jpg', 'f3.jpg']
-  const picked = ctx.f(files3, 9)
+  const files3 = ['f-01.jpg', 'f-02.jpg', 'f-03.jpg']
+  const rows = frameView(frameMembers('bv',{bv:'f'}), {files:files3,step:2}, files3).pick(9)
   out.few = {
-    pickFound: !!pm,
-    availableFiles: files3.length,
-    pickedLen: picked.length,
-    cellsLen: picked.map(() => ({})).length,  // cmdSheet 里 cells=picked.map(...)，长度与 picked 同源
+    pickFound: /const picked = r\.pick\(n\)/.test(src),
+    availableFiles: files3.length, pickedLen: rows.length, cellsLen: rows.length,
     belowGrid: files3.length < 9,
   }
 } catch (e) { out.fatal = 'few: ' + String(e && e.message ? e.message : e) }
@@ -127,13 +123,14 @@ try {
 
 /** ── C search 时长四形态：切 fmtSearchDuration 真源码跑 ── */
 try {
-  const fm = /function fmtSearchDuration\(raw\) \{[\s\S]*?\n\}/.exec(src)
-  const ctx = {}
-  vm.createContext(ctx)
-  vm.runInContext((fm ? fm[0] : '') + '\nthis.f = fmtSearchDuration', ctx)
-  const shape = (v) => (ctx.f ? ctx.f(v) : null)
+  const shape = v => fmtSearchDuration(v)
+  // Ensure the actual projection (not merely the helper) carries every legacy shape.
+  const durations = ['2843:14','8724:29','3627:4','0:59','1:99','','abc','12:34:56']
+  const items = durations.map((duration,i)=>({bvid:'ID'+i, duration}))
+  const text = searchText({kind:'results', request:{keyword:'probe',days:0,limit:8,order:''}, matched:items.length, items})
+  const uses = durations.every((v,i)=>text.stdout[1+i*2].includes('  '+shape(v)+'  '))
   out.searchDur = {
-    found: !!fm,
+    found: typeof fmtSearchDuration === 'function',
     normal: shape('2843:14'),
     longMin: shape('8724:29'),
     oneDigitSec: shape('3627:4'),
@@ -142,7 +139,7 @@ try {
     empty: shape(''),
     unknown: shape('abc'),
     colon3: shape('12:34:56'),
-    sourceUsesHelper: src.includes('fmtSearchDuration(it.duration)'),
+    sourceUsesHelper: uses,
     hotUntouched: src.includes("Number(it.duration) > 0") || src.includes('Number(it.duration)>0'),
   }
 } catch (e) { out.fatal = (out.fatal ? out.fatal + ' | ' : '') + 'searchDur: ' + String(e && e.message ? e.message : e) }

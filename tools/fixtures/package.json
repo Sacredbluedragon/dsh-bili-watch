@@ -4,11 +4,14 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "verify:held-storage": "node --test held-storage-contract.test.mjs",
+    "verify:comments": "node comments-journey-probe.mjs",
+    "verify:danmaku": "node --test danmaku-windows.test.mjs && node danmaku-frequency-probe.mjs",
     "check:ts": "node manual-root-build.mjs",
     "build:ts": "node manual-root-build.mjs --write",
     "check:list-doc": "node list-limit-readme.mjs",
     "sync:list-doc": "node list-limit-readme.mjs --write",
-    "verify:ts": "node manual-root-build.mjs && node --test manual-root-contract.test.mjs list-input-contract.test.mjs && node list-limit-readme.mjs"
+    "verify:ts": "node manual-root-build.mjs && node --test manual-root-contract.test.mjs list-input-contract.test.mjs comment-count-contract.test.mjs sheet-grid-contract.test.mjs sheet-save-contract.test.mjs frame-members-contract.test.mjs frames-ledger-contract.test.mjs artifact-evidence-contract.test.mjs cue-text-contract.test.mjs frame-view-contract.test.mjs host-target-contract.test.mjs frame-sampling-contract.test.mjs video-page-contract.test.mjs source-input-cli.test.mjs asr-admission-contract.test.mjs list-export-contract.test.mjs text-evidence-contract.test.mjs recent-search-contract.test.mjs peek-observation-contract.test.mjs text-acquisition-contract.test.mjs frame-source-contract.test.mjs media-acquisition-contract.test.mjs host-diagnostics-contract.test.mjs host-budget-contract.test.mjs host-flow-contract.test.mjs danmaku-windows.test.mjs slash-output-contract.test.mjs tuning-contract.test.mjs config-invocation-contract.test.mjs params-contract.test.mjs search-contract.test.mjs settings-contract.test.mjs bv-text-contract.test.mjs bv-asr-contract.test.mjs bv-speech-execution-contract.test.mjs text-delivery-contract.test.mjs ocr-structured-contract.test.mjs unicode-preview-contract.test.mjs dependency-status-contract.test.mjs dependency-snapshot-contract.test.mjs download-action.test.mjs bv-sub-contract.test.mjs nonbv-cli-contract.test.mjs delete-action-contract.test.mjs bv-ocr-command.test.mjs work-unit-scopes-contract.test.mjs deps-migration-cap.test.mjs media-scene-contract.test.mjs model-plan-contract.test.mjs host-probes-contract.test.mjs cred-contract.test.mjs login-protocol-contract.test.mjs auto-hint-contract.test.mjs host-download.test.mjs cache-facts-contract.test.mjs installer-native-contract.test.mjs && node node_modules/typescript/bin/tsc --noEmit -p tuning-types-tsconfig.json && node node_modules/typescript/bin/tsc --noEmit -p params-types-tsconfig.json && node list-limit-readme.mjs"
   },
   "devDependencies": {
     "typescript": "5.9.3"

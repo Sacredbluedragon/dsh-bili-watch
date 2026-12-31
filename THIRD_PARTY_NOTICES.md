@@ -22,9 +22,9 @@
 ## 二、由 fetch-deps 安装、不随本包分发的组件
 
 以下组件由用户运行 `scripts/fetch-deps.mjs` 时按需下载/安装到 `deps\` 下，**不**打包进 npm 发布物。
-其中三个 pip 包在脚本里锁死版本（已验证可运行）：`faster-whisper==1.2.1`、`av==15.1.0`、
-`rapidocr-onnxruntime==1.2.3`；其余 pip 包为其传递依赖，版本以脚本锁版为准。
-ffmpeg 与 yt-dlp 不锁版本（跟上游走），装完的实际版本记录在 `deps\last-run.json`。
+ASR 与 OCR 的安装命令直接锁定四个 pip 包：`faster-whisper==1.2.1`、`av==15.1.0`、`ctranslate2==4.8.3`、`rapidocr-onnxruntime==1.2.3`。
+下表也列出核对过的传递依赖版本；这不表示安装脚本逐一锁定了它们。
+ffmpeg 与 yt-dlp 不锁版本（跟上游走）；安装器记录二进制版本时写入 `deps\last-bin.json`。
 
 ### ASR 虚拟环境（deps\.venv-asr）
 
@@ -78,4 +78,4 @@ ffmpeg 与 yt-dlp 不锁版本（跟上游走），装完的实际版本记录�
 
 ---
 
-本文件由 dsh-bili-watch 维护；如更新依赖版本，请同步刷新上表与 `scripts/fetch-deps.mjs` 中的锁版号。
+本文件由 dsh-bili-watch 维护；如更新依赖版本，请同步刷新上表与 `lib/installer-recognition.mts` 中直接锁定的 pip 包版本。

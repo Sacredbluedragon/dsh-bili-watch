@@ -1,3 +1,4 @@
+import {downloadVmScope} from './run-download-probe.mjs'
 // issue #23：后端 runDownload 的直接请求资格（macOS 模拟）。
 // 从 index.js 切出 runDownload + downloadConflict，在桩环境里调用：
 //   - darwin 上直接请求 cuda：必须 started=false、不 spawn、不占 DOWNLOADING；
@@ -27,12 +28,10 @@ const sliceFn = (name) => {
 let body, conflictBody, verdictBody, launchWhyBody, targets
 try {
   body = sliceFn('runDownload')
-  conflictBody = sliceFn('downloadConflict')
-  verdictBody = sliceFn('downloadVerdict')
+
+
   // 改前没有此函数；让原始事件处理器照常执行，而不是因抽取不到新函数先失败。
   launchWhyBody = src.includes('function downloadLaunchWhy(') ? sliceFn('downloadLaunchWhy') : ''
-  targets = src.match(/const DOWNLOAD_TARGET_DEPS = \{[\s\S]*?\n\}/)?.[0]
-  if (!targets) throw new Error('找不到 DOWNLOAD_TARGET_DEPS')
 } catch (e) {
   console.error('PROBE-BROKEN: ' + e.message)
   process.exit(2)
@@ -40,9 +39,7 @@ try {
 const stub = `
   const DOWNLOADING = new Map()
   const downloadRuns = new Map()
-  ${conflictBody}
-  ${targets}
-  ${verdictBody}
+  const migrationBusyWhy=()=>''
   ${launchWhyBody}
   const DEPS_LOCK_FILE = '/stub/.fetch-deps.lock'
   const downloadLockBusy = () => null
@@ -51,6 +48,7 @@ const stub = `
   const SCRIPTS = '/stub/scripts'
   const DEPS = '/stub/deps'
   const DOWNLOAD_LOG = '/stub/download.log'
+  const state={snapshot:()=>({dir:'/stub/deps',downloadLog:DOWNLOAD_LOG})}
   const join = (...a) => a.join('/')
   const existsSync = () => true
   const __logLines = []
@@ -130,7 +128,7 @@ const stub = `
       finalFailures: failureNotes.map(({ note }) => note), busy: DOWNLOADING.has('model') }
   }
 `
-const ctx = { process, console, Date, String, Number, Array, Object, JSON, Map, Buffer, EventEmitter, randomUUID, getSystemErrorName, setImmediate, globalThis: null }
+const ctx = { ...downloadVmScope(src), process, console, Date, String, Number, Array, Object, JSON, Map, Buffer, EventEmitter, randomUUID, getSystemErrorName, setImmediate, globalThis: null }
 ctx.globalThis = ctx
 try {
   vm.runInNewContext(stub, ctx, { timeout: 5000 })

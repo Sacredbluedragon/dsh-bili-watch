@@ -49,7 +49,7 @@ function run(name,c,test){
     for(const p of [...(c.emptyDeps ? [] : [deps]),home,temp,join(root,'cwd')]) fs.mkdirSync(p,{recursive:true})
     write(py)
     const fakeUv = c.feedback === 'uv' || c.feedback === 'dll'
-    if(fakeUv) write(join(root,'bin','uv'))
+    if(fakeUv) write(join(root,'bin',(c.platform??'win32')==='win32'?'uv.EXE':'uv'))
     if(c.existing){write(join(deps,'_bili-asr.py'));write(join(deps,'.venv-asr',c.platform === 'darwin' || c.platform === 'linux' ? 'bin/python':'Scripts/python.exe'))}
     if(c.existingAll){write(join(root,'tools','ocr.py'),'# fixture');for(const f of ['ffmpeg','ffprobe','.venv-ocr/bin/python']) write(join(deps,f))}
     if(c.ffExisting){for(const f of ['ffmpeg','ffprobe']) write(join(deps,f))}
@@ -107,6 +107,12 @@ if (suite === 'feedback') {
   })
   feedbackCase('cuda-uv-failure-does-not-probe',{...common,target:'cuda',feedback:'uv'},({stderr,receipt,of})=>{
     assert.equal(of('uv-pip').length,1)
+    assert.deepEqual(of('uv-pip')[0].wheels,wheels)
+    assert.equal(of('prefix').length,1)
+    assert.equal(of('pip-check').length,2,'initial check and failed bootstrap check')
+    assert.equal(of('ensurepip').length,1)
+    assert.equal(of('curl').length,1,'controlled get-pip fallback failure')
+    assert.equal(of('pip').length,0,'no pip install after failed bootstrap')
     assert.equal(of('load').length,0)
     assert.equal(receipt?.status,'failed')
     for(const result of [receipt.note,stderr]) {
@@ -116,6 +122,9 @@ if (suite === 'feedback') {
   })
   feedbackCase('cuda-successful-command-but-dll-failure',{...common,target:'cuda',feedback:'dll'},({stderr,receipt,a,of})=>{
     assert.equal(of('uv-pip').length,1)
+    assert.deepEqual(of('uv-pip')[0].wheels,wheels)
+    assert.equal(of('prefix').length,1);assert.equal(of('pip-check').length,1)
+    assert.equal(of('ensurepip').length+of('curl').length,0)
     assert.equal(of('load').length,1)
     assert.ok(a.events.indexOf(of('load')[0])>a.events.indexOf(of('uv-pip')[0]))
     assert.equal(receipt?.status,'failed')
@@ -131,7 +140,9 @@ if (suite === 'feedback') {
 if (suite === 'cuda') {
   const platform = process.platform === 'darwin' ? 'linux' : process.platform
   run('cuda-three-wheels-and-load',{target:'cuda',platform,existing:true,flags:['--no-proxy']},({a,of})=>{
+    assert.equal(of('prefix').length,1);assert.equal(of('pip-check').length,1)
     assert.equal(of('pip').length,1);assert.deepEqual(of('pip')[0].wheels,wheels,'CUDA pip argv must contain all three wheels')
+    assert.ok(a.events.indexOf(of('prefix')[0])<a.events.indexOf(of('pip-check')[0])&&a.events.indexOf(of('pip-check')[0])<a.events.indexOf(of('pip')[0]),'managed prefix and pip check precede install')
     assert.equal(of('load').length,1);assert.ok(a.events.indexOf(of('load')[0])>a.events.indexOf(of('pip')[0]),'load after install')
   })
   run('cuda-missing-asr',{target:'cuda',platform,rc:1,flags:['--no-proxy']},({out,of})=>{
@@ -161,6 +172,7 @@ if (suite === 'darwin') {
   for(const existing of [false,true]) run('all-'+(existing?'existing':'empty'),{...mac,target:'all',existing,existingAll:existing,emptyDeps:!existing},({out,of,deps})=>{
     if(existing){
       assert.ok(out.includes(join(deps,'ffmpeg')+' -version'),'FFmpeg managed-file check missing')
+      assert.deepEqual(of('prefix').map(e=>e.venv),['.venv-asr','.venv-ocr'],'existing managed ASR/OCR prefix probes')
       assert.deepEqual(of('import').map(e=>e.venv),['.venv-asr','.venv-ocr'],'existing ASR/OCR imports')
     } else {
       assert.match(out,/brew install ffmpeg/,'FFmpeg plan missing')

@@ -1,3 +1,4 @@
+import { toolParameters } from '../../lib/tool-schema.mjs'
 /**
  * C383/C384/C385 取证：工具层 schema / execute 透传 / 三档截断。
  *   纪律同 c341-five-probes：被测的是**原样源码**（真抠函数体在桩环境真跑、真起 CLI），
@@ -9,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
+import { trimForModel as trimHost } from '../../lib/host-delivery.mjs'
 import { toolArgvs } from './host-entry-probe.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -20,9 +22,10 @@ const BV = 'BV1c38200001'
 const src = readFileSync(IDX, 'utf8')
 
 // ── F：schema description / CLI 警告 / accepts ───────────────────────────
-const schemaText = src.slice(src.indexOf('    parameters: {'), src.indexOf('    output: {'))
-const descOf = (key) => (new RegExp(`${key}:\\s*\\{[\\s\\S]*?description:\\s*'([^']*)'`).exec(schemaText) || [])[1] || ''
-const numInSchema = /\bnum:\s*\{/.test(schemaText)
+if(!/parameters:\s*toolParameters\(\)/.test(src))throw Error('actual registration no longer calls toolParameters')
+const schema=toolParameters()
+const descOf=key=>schema[key]?.description||''
+const numInSchema='num' in schema
 const paramsSrc = readFileSync(join(ROOT, 'lib', 'params.mjs'), 'utf8')
 const acceptsM = /comments:\s*\{[\s\S]*?accepts:\s*\[([^\]]*)\]/.exec(paramsSrc)
 const accepts = acceptsM ? acceptsM[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '')) : []
@@ -76,7 +79,7 @@ function runOriginal(names, overrides, prelude = '') {
 }
 const tierDir = join(tmp, 'tiers')
 mkdirSync(tierDir, { recursive: true })
-const { trimForModel } = runOriginal(['trimForModel'], {
+const { persistHostOutput } = runOriginal(['persistHostOutput'], {
   videoDir: () => tierDir,
   join, writeFileSync,
   readTuning: () => ({ toolTextCap: 100, toolHead: 50 }),
@@ -85,12 +88,33 @@ const { trimForModel } = runOriginal(['trimForModel'], {
   cutCp: (s, n) => String(s).slice(0, n),
   TOOL_FILE_SEQ: 0,
 })
+const trimForModel=(s,tag,bv,json,opts)=>trimHost(s,tag,bv,json,{full:false,head:null,format:undefined,tuning:{toolTextCap:100,toolHead:50},warnLines:undefined,...opts},persistHostOutput)
 const short = String(trimForModel('A'.repeat(50), 'out', BV, false, {}))
 const textLong = String(trimForModel('B'.repeat(500), 'out', BV, false, {}))
 const jsonLong = String(trimForModel('{"k":"' + 'C'.repeat(500) + '"}', 'out', BV, true, {}))
 const fullLong = String(trimForModel('D'.repeat(500), 'out', BV, false, { full: true }))
 const files = readdirSync(tierDir)
-const capLine = /const cap = full \? 20000 : toolTextCap\(\)/.test(src)
+// capLine 保留原来“不得为 comments 单开 cap”的结构判据，但现在 normal 分支必须优先使用操作快照。
+// 再用原函数、冲突的动态 fallback 与真实输入边界验证；noPersist 避免新增写盘，旧四个文件断言保持不动。
+const capShape = /^\s*const cap = full \? 20000 : opts\.tuning\.toolTextCap;?\s*$/m.test(readFileSync(join(ROOT,'lib','host-delivery.mjs'),'utf8'))
+const snap = Object.freeze({ toolTextCap: 600, toolHead: 80 })
+const tagChecks = Object.fromEntries(['out', 'comments', 'text', 'hot'].map(tag => {
+  const run = (n, more = {}) => trimForModel('S'.repeat(n), tag, BV, false,
+    { noPersist: true, tuning: snap, ...more })
+  const exceeds = run(601)
+  const explicit = run(601, { head: 15 })
+  const fullOver = run(20001, { full: true, head: 80 })
+  return [tag, {
+    exactCap: run(600) === 'S'.repeat(600),
+    overCap: exceeds.startsWith('S'.repeat(80)) && !exceeds.startsWith('S'.repeat(81))
+      && exceeds.length <= 600 && /只回了前 80 字/.test(exceeds),
+    explicitHead: explicit.startsWith('S'.repeat(15)) && !explicit.startsWith('S'.repeat(16))
+      && /只回了前 15 字/.test(explicit),
+    fullBoundary: run(20000, { full: true }) === 'S'.repeat(20000)
+      && fullOver.length < 20000 && /只回了前 80 字/.test(fullOver),
+  }]
+}))
+const capLine = capShape && Object.values(tagChecks).every(c => Object.values(c).every(Boolean))
 const helpAt = lookSrc.indexOf('const HELP = `')
 const helpText = helpAt < 0 ? '' : lookSrc.slice(helpAt, helpAt + 9000)
 const hasFullLine = /comments <BV或链接> \[条数\] \[--full\]/.test(helpText)
@@ -103,5 +127,5 @@ process.stdout.write(JSON.stringify({
   params: { accepts, hasFull: accepts.includes('full') },
   warnText,
   help: { hasFullLine, twoLayer },
-  tiers: { short, textLong, jsonLong, fullLong, files, capLine },
+  tiers: { short, textLong, jsonLong, fullLong, files, capLine, capShape, tagChecks },
 }))

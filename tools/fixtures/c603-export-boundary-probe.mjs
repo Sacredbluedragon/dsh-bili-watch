@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname, resolve, sep, posix } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { initCachePath, cacheDir } from '../../lib/cache-path.mjs'
 import { SPECIAL_ROOT_NAME } from '../../lib/special-root.mjs'
 import { findFfmpeg } from '../../lib/media.mjs'
 import { startMockBili } from './bili-mock.mjs'
@@ -79,6 +80,9 @@ try {
   const deps = join(tmp, 'deps')
   const isolatedHome = join(tmp, 'isolated-home')
   mkdirSync(cache, { recursive: true })
+  // The fixture owns this newly created root; claim it before seeding any synthetic contents.
+  initCachePath(cache)
+  assert.equal(resolve(cacheDir()), resolve(cache))
   mkdirSync(deps, { recursive: true })
   mkdirSync(isolatedHome, { recursive: true })
 

@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
-import vm from 'node:vm'
+import { bvSheet } from '../../lib/bv-sheet.mjs'
+import { sheetFixture } from './bv-sheet-fixture.mjs'
 import { sheetPlan, parseGrid } from '../../lib/sheet-plan.mjs'
 import { manifestPathOf } from '../../lib/sheet-manifest.mjs'
 // C231：cmdSheet 干跑段里的落点 helper 是模块级自由变量，vm 切片跑不到定义；
@@ -53,7 +54,14 @@ const runCli = (args) => {
 }
 // 短路被摘掉时**不真跑 CLI**：那会绕过 dry-run 去 grabFrames 发网络请求（风控 412）。
 // 跳过要如实标出来，由桩版消费链报「真抽帧了」，判据的行为断言放在最前面。
-const shortCircuitPresent = src.includes('  if (opts.dryRun) {')
+const body = readFileSync(join(root,'lib/bv-sheet.mjs'),'utf8')
+const logs = []
+let grabCalls = 0, chainError = '', direct
+try {
+  direct=await bvSheet('BV19dJQ6sE9F',{dryRun:true,dur:'123',grid:'4x4',p:1},sheetFixture(logs,{grab:async()=>{grabCalls++;throw Error('短路失效：真的去抽帧了')}}))
+} catch(e){chainError=String(e.message||e)}
+const placementOk=direct?.kind==='dryRun'&&grabCalls===0
+const shortCircuitPresent=placementOk
 const cliSkipped = !shortCircuitPresent
 const withDur = cliSkipped ? { rc: null, out: 'skipped：短路被摘，避免联网' } : runCli(['--dry-run', '--dur', '123', '--grid', '4x4'])
 const noDur = cliSkipped ? { rc: null, out: 'skipped：短路被摘，避免联网' } : runCli(['--dry-run'])
@@ -69,45 +77,6 @@ const injected = snapshot(cacheRoot)
 const injectionCaught = pathsOf(injected).filter((p) => !beforePaths.has(p)).includes('sheets/__c224_injection.jpg')
 const outJpg = join(cacheRoot, 'sheets', 'BV19dJQ6sE9F-p1-4x4.jpg')
 const outManifest = join(cacheRoot, 'sheets', 'BV19dJQ6sE9F-p1-4x4.manifest.json')
-
-// 原样切出 cmdSheet 开头到 grabFrames 调用（含），在 vm 里跑一次 dryRun=true。
-// 锚点一律从 bodyStart 起找：短路被摘时 dryAt 会是 -1，若拿它当起点会命中别处的
-// grabFrames，切出空串，桩版什么都没跑（grabCalls 恒 0）—— 判据就成了纸老虎。
-const startMark = 'async function cmdSheet(bv, opts = {}) {'
-const start = src.indexOf(startMark)
-const bodyStart = start + startMark.length
-const dryAt = src.indexOf('  if (opts.dryRun) {', bodyStart)
-const grabAt = src.indexOf('  const r = await grabFrames(', bodyStart)
-const placementOk = dryAt > bodyStart && grabAt > dryAt
-const grabLineEnd = src.indexOf('\n', grabAt)
-const body = src.slice(bodyStart, grabLineEnd)
-const logs = []
-let grabCalls = 0
-const sandbox = {
-  String, Number, Math, Array, Object, JSON, console: { log: (...a) => logs.push(a.join(' ')), error: () => {} },
-  process: { exitCode: 0 },
-  opts: { dryRun: true, dur: '123', grid: '4x4', p: 1, at: '' },
-  bv: 'BV19dJQ6sE9F',
-  join: (...a) => a.join('/'),
-  cacheDir: () => '<TMP>',
-  artifactOut: (filename, explicitOut) => String(pictureOutPath({ cfg: {}, env: {}, cacheDir: '<TMP>', filename, explicitOut })).replace(/\\/g, '/'),
-  // 1712 批次C：cmdSheet dry-run 段新增的纯落点桩（本夹具只验三零/短路，不验落点值）。
-  sheetDir: () => '<TMP>/<BV>/sheets',
-  bvDirOf: () => '<TMP>/<BV>',
-  sheetTmpDir: () => '<TMP>/<BV>/_tmp/sheet-4x4',
-  substripTmpDir: () => '<TMP>/<BV>/_tmp/substrip',
-  unitTmpRoot: () => '<TMP>/<BV>/_tmp',
-  budgetWarnLine: (t, b) => budgetWarnLine(t, b),
-  tokenEstimateLine: (t) => tokenEstimateLine(t),
-  warn: () => {},
-  atTagOf: (s) => String(s),
-  sheetPlan, parseGrid, manifestPathOf,
-  grabFrames: async () => { grabCalls++; throw new Error('短路失效：真的去抽帧了') },
-}
-let chainError = ''
-try {
-  await vm.runInNewContext(`(async () => {${body}\n})()`, sandbox, { timeout: 3000 })
-} catch (e) { chainError = String(e.message || e) }
 
 // 纯函数两种输入
 const plan = sheetPlan({ bv: 'BV19dJQ6sE9F', grid: '4x4', dur: 123, out: '<TMP>/out.jpg' })

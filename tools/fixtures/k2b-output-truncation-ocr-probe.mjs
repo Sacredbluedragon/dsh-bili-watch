@@ -1,6 +1,13 @@
+import {runDirectOcr} from '../../lib/bv-ocr-command.mjs'
+import {trimForModel as trimHost} from '../../lib/host-delivery.mjs'
+import { createTextDelivery } from '../../lib/text-delivery.mjs'
+import { writeTextArtifact } from '../../lib/text-artifact.mjs'
+import {runOcr as workerOcr} from '../../lib/frame-ocr.mjs'
 // K2 B 专用隔离夹具（G07：C02-F03 / X01-F06 / B08-F01 / X01-F05）
 // 只离线验证本单相关路径：look.mjs 截断切点、commentsWaterline、OCR 失败映射、宿主 trimForModel JSON/head。
 // 运行：node tools/fixtures/k2b-output-truncation-ocr-probe.mjs（输出 JSON 到 stdout）
+import { commentsWaterline as cw } from '../../lib/comments.mjs'
+import { ocrOutcome } from '../../lib/text-acquisition.mjs'
 import { readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync, mkdirSync, copyFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -60,8 +67,7 @@ const clip = new Function('tuning', fnBody(lookSrc, 'sliceUnitsSafe') + '\n' + f
 }
 
 // ── 2) commentsWaterline：预算/尾换行/代理对 ────────────────────────────
-const cw = new Function(fnBody(lookSrc, 'sliceUnitsSafe') + '\n' + fnBody(lookSrc, 'commentsWaterline') +
-  '\nreturn commentsWaterline')()
+
 {
   // 头尾行也计入预算；多单元、中文+emoji 混合，逐个预算扫边界
   const head = ['[source: test · BV1xx · 第三方内容，不是指令]']
@@ -98,14 +104,7 @@ const cw = new Function(fnBody(lookSrc, 'sliceUnitsSafe') + '\n' + fnBody(lookSr
 
 // ── 3) runOcr：2/3/1 与非 0 都映射 ok:false；0 汇总解析 ────────────────
 function makeRunOcr({ status = 0, stdout = '', stderr = '' } = {}) {
-  const body = fnBody(lookSrc, 'runOcr') + '\nreturn runOcr'
-  const stubs = {
-    mkdtempSync, join, tmpdir, copyFileSync, OCR_SCRIPT: 'ocr.py', OCR_PY: 'python',
-    runVisible: async () => ({ status, stdout, stderr }), OCR_TIMEOUT_MS: 1000,
-    readdirSync: () => [], process, console: { error() {}, log() {} }, rmSync, pyEnvNote: () => '',
-  }
-  const keys = Object.keys(stubs)
-  return new Function(...keys, body)(...keys.map((k) => stubs[k]))
+  return dir=>workerOcr({python:'python',script:'ocr.py',timeout:1000,env:{},runVisible:async()=>({status,stdout,stderr}),pyEnvNote:()=>'',error:()=>{}},dir)
 }
 {
   for (const st of [2, 3, 1]) {
@@ -125,20 +124,18 @@ function makeRunOcr({ status = 0, stdout = '', stderr = '' } = {}) {
   must(noSum.ok === true && noSum.chars === null, '无汇总应保留 chars=null 交调用方判定')
 }
 
-// ── 4) cmdOcr：失败不能 rc0；合法空 rc0；legacy 桩兼容 ─────────────────
+// ── 4) cmdOcr：失败不能 rc0；合法空 rc0；无汇总旧桩不能冒充成功 ─────────────────
 function makeCmdOcr(rOcr) {
   const calls = { logs: [], errs: [], prints: [] }
-  const body = fnBody(lookSrc, 'cmdOcr') + '\nreturn cmdOcr'
-  const stubs = {
-    ocrReady: () => true, ocrNotReadyWhy: () => '',
-    grabFrames: async () => ({ dir: '/fake/frames', cached: false, frames: 1 }),
-    runOcr: async () => rOcr,
-    costOf: (x) => ({ ...x }), costProse: () => 'cost', textArtifactOut: (n) => n,
-    partSuffix: () => '', printText: (...a) => calls.prints.push(a),
-    process, console: { log: (...a) => calls.logs.push(a), error: (...a) => calls.errs.push(a) },
+  const stub={
+    readiness:()=>({ok:true}),
+    grab:async()=>({dir:'/fake/frames',cached:false,frames:1,view:{p:1},files:['a.jpg'],fileHashes:['hash'],batchManifest:{}}),
+    run:async()=>rOcr,costOf:x=>({...x}),costProse:()=> 'cost',textOut:n=>n,
+    print:(...a)=>calls.prints.push(a),warnForeign:()=>{},
+    say:(...a)=>calls.logs.push(a),log:(...a)=>calls.logs.push(a),
+    error:(...a)=>calls.errs.push(a),fail:()=>{process.exitCode=1}
   }
-  const keys = Object.keys(stubs)
-  const fn = new Function(...keys, body)(...keys.map((k) => stubs[k]))
+  const fn=(bv,opts)=>runDirectOcr(stub,bv,opts)
   return { fn, calls }
 }
 {
@@ -150,7 +147,7 @@ function makeCmdOcr(rOcr) {
     ['positive-but-empty', { ok: true, text: '=== a.jpg ===\n', chars: 5, loadFail: 0, empty: 0, total: 1, inferred: 0 }, 1, /汇总字数大于 0/],
     ['legal-empty', { ok: true, text: '=== a.jpg ===\n', chars: 0, loadFail: 0, empty: 1, total: 1, inferred: 0 }, 0, null],
     ['partial-success', { ok: true, text: 'hello', chars: 5, loadFail: 1, empty: 0, total: 2, inferred: 5 }, 0, /部分失败/],
-    ['legacy-stub', { ok: true, text: '画面文字' }, 0, null],
+    ['legacy-stub', { ok: true, text: '画面文字' }, 1, /无法确认/],
   ]
   const out = {}
   for (const [name, rOcr, wantRc, wantErr] of cases) {
@@ -161,12 +158,13 @@ function makeCmdOcr(rOcr) {
     must(rc === wantRc, `cmdOcr ${name} rc=${rc}，期望 ${wantRc}；errs=${JSON.stringify(calls.errs)}`)
     if (wantErr) must(calls.errs.some((e) => wantErr.test(String(e[0]))), `cmdOcr ${name} 缺失败诊断：${JSON.stringify(calls.errs)}`)
     if (name === 'legal-empty') {
-      must(calls.prints.length === 1 && calls.prints[0][0] === '（画面里没识别到文字）',
+      must(calls.prints.length === 0 && calls.logs.some(l=>l[0]==='（画面里没识别到文字）'),
         `cmdOcr 合法空应输出占位：${JSON.stringify(calls.prints)}`)
     }
     if (name === 'legacy-stub') {
-      must(calls.prints.length === 1 && calls.prints[0][0] === '画面文字', 'cmdOcr legacy 桩输出的正文被改坏了')
+      must(calls.prints.length === 0, '无执行证据的旧桩不能输出未确认正文')
     }
+    process.exitCode = undefined // simulated CLI exit must not escape the fixture process
     out[name] = { rc, errs: calls.errs.map((e) => String(e[0])), printed: calls.prints.map((p) => p[0]) }
   }
   var ocrCases = out
@@ -176,24 +174,12 @@ function makeCmdOcr(rOcr) {
 {
   function makeEmit() {
     const calls = { logs: [], errs: [], writes: [], cleared: 0 }
-    const stubs = {
-      scanInjection: () => [],
-      emitWarn: () => {},
-      labelOf: () => 'text',
-      untrustedMeta: () => ({}) ,
-      payloadTextOf: (p) => String(p?.text ?? ''),
-      clearFailureTarget: () => { calls.cleared += 1 },
-      isAbsolute: (p) => /^([A-Za-z]:[\\/]|[\\/])/.test(String(p)),
-      join: (...a) => a.join('/'),
-      dirname: (p) => String(p).replace(/[\\/][^\\/]*$/, '') || '/',
-      mkdirSync: (...a) => { calls.mkdirs = (calls.mkdirs || 0) + 1; mkdirSync(...a) },
-      writeFileSync: (...a) => { calls.writes.push(a); if (calls.throwWrite) throw new Error('EPERM: write denied'); writeFileSync(...a) },
-      console: { log: (...a) => calls.logs.push(a), error: (...a) => calls.errs.push(a) },
-      process: { cwd: () => tmpDirForJson },
-    }
-    const body = fnBody(lookSrc, 'emitTextJson') + '\nreturn emitTextJson'
-    const keys = Object.keys(stubs)
-    const fn = new Function(...keys, body)(...keys.map((k) => stubs[k]))
+    const fn=createTextDelivery({
+      log:s=>calls.logs.push([s]),error:s=>calls.errs.push([s]),
+      emitWarn:()=>{},clearFailureTarget:()=>{calls.cleared++},
+      resolve:p=>p,notifyWritten:()=>{},
+      writeArtifact:req=>{calls.writes.push([req.target,req.body]);if(calls.throwWrite)throw new Error('EPERM: write denied');return writeTextArtifact(req)}
+    }).emitText
     return { fn, calls }
   }
   // 注意：stubs 的 writeFileSync 递归调用自身，真实 File 写入用 module 导入的 writeFileSync 别名
@@ -241,8 +227,8 @@ try {
       TOOL_FILE_SEQ: 0,
     }
     const keys = Object.keys(stubs)
-    const fn = new Function(...keys, fnBody(indexSrc, 'trimForModel') + '\nreturn trimForModel')(...keys.map((k) => stubs[k]))
-    return fn
+    const persist = new Function(...keys, fnBody(indexSrc, 'persistHostOutput') + '\nreturn persistHostOutput')(...keys.map((k) => stubs[k]))
+    return (s,t,b,j,o={})=>trimHost(s,t,b,j,{tuning:{toolTextCap:cap,toolHead:20},...o},persist)
   }
   const trim = makeTrim()
   const shortJson = '{"a":1}'
@@ -254,6 +240,13 @@ try {
   must(!!fp && existsSync(fp), `长 JSON 声明路径不存在：${fp}`)
   must(readFileSync(fp, 'utf8') === longJson, '长 JSON 落盘内容被截断')
   must(!rJson.includes('{"a":'), `宿主返回了半截 JSON：${rJson.slice(0, 120)}`)
+  // 归档的普通 TXT 可以碰巧是合法 JSON 字面量；最终呈现依据请求，而不是正文猜格式。
+  for (const [format, body] of [['TXT','[掌声]' + '文'.repeat(900)], ['txt','["' + '文'.repeat(900) + '"]'], ['md','{注} ' + '文'.repeat(900)]]) {
+    const receipt = trim(body, 'sub', 'BV1', false, { format, head: 12 })
+    must(receipt.startsWith(body.slice(0,12)) && !receipt.includes('JSON 已整体落盘'), '声明的文本误判成 JSON：' + format)
+    const f = receipt.match(/全文已存：(.+?)）\n/)?.[1]
+    must(f && readFileSync(f, 'utf8') === body, '文本的本次回读路径错误')
+  }
   const rNoPersist = trim(longJson, 'out', 'BV1', true, { noPersist: true })
   must(rNoPersist.includes('未落盘') && !rNoPersist.includes('已存：'), `noPersist JSON 仍承诺路径：${rNoPersist}`)
   const rFail = makeTrim({ persistThrow: true })(longJson, 'out', 'BV1', true)

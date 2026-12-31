@@ -95,6 +95,14 @@ const CASES = [
 ]
 
 /** 用一份源码 + 一份 status 跑一次完整注册与渲染，全程不注入 client.js 内部符号 */
+function observeBindings(src) {
+  // Add only a result channel to the outer IIFE. Never inject missing bindings or change their scopes.
+  const ret = `\n;return { ${INTERACT_FNS.join(', ')} }`
+  if (!/\n\(\(\) => \{\r?\n/.test(src)) return src + ret
+  const wrapped = src.replace(/^\(\(\) => \{$/m,'return (() => {')
+  if (wrapped===src || !/\n\}\)\(\);\s*$/.test(wrapped)) throw Error('unsupported panel outer scope')
+  return wrapped.replace(/\n\}\)\(\);\s*$/,() => ret+'\n})();')
+}
 function runCase(src, status, label) {
   let hookIdx = 0
   const hookStore = []
@@ -106,6 +114,20 @@ function runCase(src, status, label) {
       const set = (v) => { hookStore[i] = typeof v === 'function' ? v(hookStore[i]) : v }
       if (i === 0) setSt = set
       return [hookStore[i], set]
+    },
+    // Reducer hooks occupy one persistent slot, with stable dispatch identity.
+    // Like the fixture's useState, updates are synchronous; renderOnce/render
+    // explicitly drives the next render. The product's reducer owns the state.
+    useReducer(reducer, initialArg, init) {
+      const i = hookIdx++
+      if (!(i in hookStore)) {
+        const slot = { value: typeof init === 'function' ? init(initialArg) : initialArg, reducer }
+        slot.dispatch = (action) => { slot.value = slot.reducer(slot.value, action) }
+        hookStore[i] = slot
+      }
+      const slot = hookStore[i]
+      slot.reducer = reducer
+      return [slot.value, slot.dispatch]
     },
     useRef(init) { const i = hookIdx++; if (!(i in hookStore)) hookStore[i] = { current: init }; return hookStore[i] },
     useMemo(fn) { hookIdx++; return fn() },
@@ -142,7 +164,7 @@ function runCase(src, status, label) {
   try {
     const fn = new Function(
       'window', 'document', 'React', 'fetch', 'setTimeout', 'clearTimeout', 'AbortController',
-      `${src}\n;return { ${INTERACT_FNS.join(', ')} }`,
+      observeBindings(src),
     )
     exported = fn(windowStub, documentStub, React, stubFetch, globalThis.setTimeout, globalThis.clearTimeout, globalThis.AbortController)
     if (!registered || typeof registered.factory !== 'function') throw new Error('MODULE_LOADER.load 没拿到 factory')
@@ -249,7 +271,7 @@ const poisonRun = runCase(poisoned, baseStatus(), 'poison')
 const interactPoisons = {}
 for (const name of INTERACT_FNS) {
   const marker = `${POISON_TAG}${name}`
-  const anchor = new RegExp(`^(function ${name}\\([^)]*\\) \\{)`, 'm')
+  const anchor = new RegExp(`^([ \\t]*function ${name}\\([^)]*\\) \\{)`, 'm')
   const injected = anchor.test(SRC)
   const mutated = SRC.replace(anchor, `$1\n  void ${marker}()`)
   const run = runCase(mutated, baseStatus(), `poison:${name}`)

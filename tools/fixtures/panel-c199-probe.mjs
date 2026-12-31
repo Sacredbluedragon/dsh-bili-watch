@@ -9,19 +9,11 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..', '..')
 const src = readFileSync(join(ROOT, 'client.js'), 'utf8')
 const idx = readFileSync(join(ROOT, 'index.js'), 'utf8')
+const depSource=readFileSync(join(ROOT,'lib/dependency-panel.mts'),'utf8')
+const statusSource=readFileSync(join(ROOT,'lib/host-panel-status.mjs'),'utf8')
 
-const fnOf = (s, name) => {
-  const re = new RegExp(`(?:^|\\n)[ \\t]*function[ \\t]+${name}[ \\t]*\\(`, 'g')
-  let hit = null
-  for (let m; (m = re.exec(s));) hit = m
-  if (!hit) throw new Error(`找不到 function ${name}`)
-  const i = hit.index + hit[0].indexOf('function')
-  const j = s.indexOf('\n}', i)
-  if (j < 0) throw new Error(`${name} 没有行首闭合括号`)
-  return s.slice(i, j + 2)
-}
-
-const good = new Function(`return (${fnOf(src, 'lockNote')})`)()
+import { panelBundleExports } from './panel-bundle-exports.mjs'
+const {lockNote:good}=panelBundleExports(src,['lockNote'])
 const legacy = new Function(`return (function lockNote(st) { return '' })`)()
 
 const one = { downloading: ['ffmpeg'], download: {} }
@@ -38,7 +30,7 @@ console.log(JSON.stringify({
   noDownloadObj: good({ downloading: ['model'] }),
   legacyTwo: legacy(two),
   srcUsesFn: src.includes('lockNote(st) ? h('),
-  srcNoteAttr: src.includes("lockNote(st) ? h('div', { 'data-bl-note': '' }"),
+  srcNoteAttr: /lockNote\(st\) \? h\(["']div["'], \{ ["']data-bl-note["']: ["']["'] \}/.test(src),
 
   // ① 跨进程锁样本：面板要能看见「谁占着」
   cross: good({ lock: { pid: 4242, target: 'deps-migration', startedAt: AT } }),
@@ -51,17 +43,19 @@ console.log(JSON.stringify({
   crossNull: good({ lock: null, downloading: ['ffmpeg'] }),
 
   // ③ 同源静态：前端优先读 st.lock；后端 /status 复用 downloadLockBusy()（不另写一套判定）
-  srcClientReadsLock: /st\s*&&\s*st\.lock/.test(src) && /另一个进程正在装依赖/.test(src),
-  srcStatusLockField: /lock:\s*\(\(\)\s*=>/.test(idx),
+  srcClientReadsLock: /(?:st\s*&&\s*st\.lock|st\?\.lock)/.test(src) && /另一个进程正在装依赖/.test(src),
+  srcStatusLockField: /lock:lock\?\{pid:lock\.pid\?\?null,target:lock\.target\?\?'',startedAt:lock\.startedAt\?\?0\}:null/.test(depSource) &&
+    /\.\.\.dependencies/.test(statusSource),
   srcStatusUsesBusy: (() => {
-    const at = idx.indexOf("url.pathname === '/api/bili-watch/status'")
-    if (at < 0) return false
-    const seg = idx.slice(at, at + 6000)
-    return seg.includes('downloadLockBusy()') && seg.includes('lock:')
+    const at=idx.indexOf('const statusPorts='),end=idx.indexOf('return mountPanelRoute({',at)
+    if(at<0||end<at)return false
+    const seg=idx.slice(at,end)
+    return seg.includes('busyRead=downloadLockBusy()')&&seg.includes('panelDependencies(fresh,()=>credentialRead,()=>busyRead)')&&
+      /await p\.dependencies\(fresh\)/.test(statusSource)&&/status:async \(\{url,send\}\)=>send\(200,await panelStatus\(statusPorts,/.test(idx)
   })(),
   // 两处判定同源：downloadLockBusy 的函数体里只有 depsLockVerdict 这一条三态判定
   srcBusySameVerdict: (() => {
-    const at = idx.indexOf('function downloadLockBusy()')
+    const at = idx.indexOf('function downloadLockBusy(')
     if (at < 0) return false
     const seg = idx.slice(at, at + 700)
     const shared = readFileSync(new URL('../../lib/deps-lock.mjs', import.meta.url), 'utf8')

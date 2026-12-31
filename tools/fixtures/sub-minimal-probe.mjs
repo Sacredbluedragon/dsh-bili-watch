@@ -180,9 +180,9 @@ try {
 
   // ===== B-6：search 消费者盘点——静态 grep + 真跑 search 输出形态 =====
   const lookSrc = readFileSync(LOOK, 'utf8')
-  const cmdSearchBody = lookSrc.slice(lookSrc.indexOf('async function cmdSearch'), lookSrc.indexOf('async function cmdSearch') + 2500)
+  const cmdSearchBody = readFileSync(new URL('../../lib/search.mjs', import.meta.url), 'utf8')
   R.B6 = {
-    cmdSearch: 'tools/look.mjs:2063',
+    cmdSearch: 'lib/search.mjs',
     searchUsesPrintText: /printText\s*\(/.test(cmdSearchBody),
     searchUsesFmtSec: /fmtSec\s*\(/.test(cmdSearchBody),
     searchUsesFmtSearchDuration: /fmtSearchDuration\s*\(/.test(cmdSearchBody),

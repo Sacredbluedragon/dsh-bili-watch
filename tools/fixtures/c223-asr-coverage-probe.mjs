@@ -5,43 +5,44 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import vm from 'node:vm'
+import { acquireText } from '../../lib/text-acquisition.mjs'
 import { asrCoverageNotice } from '../../lib/asr-coverage.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const src = readFileSync(join(root, 'tools', 'look.mjs'), 'utf8')
 const idx = readFileSync(join(root, 'index.js'), 'utf8')
 
-const RATE = '      const rate = v.dur > 0 ? a.chars / v.dur : 0'
-const BRANCH = '      if (rate >= 2 && !(a.verify && a.verify.suspect)) {'
-const rateAt = src.indexOf(RATE)
-const branchAt = src.indexOf(BRANCH, rateAt)
-const snippet = rateAt >= 0 && branchAt > rateAt ? src.slice(rateAt, branchAt) : ''
-// anchorOk 只管「切到了那段源码」，不管里面还有没有 track —— 否则删掉 track 时会
-// 红在夹具前提上，把「AI 看不到 ⚠」这个真实现象遮住（C216 同型坑）。
-const anchorOk = snippet.length > 0 && snippet.includes('asrCoverageNotice')
-
-const run = (name, chars, dur) => {
-  const captured = []
-  const sandbox = {
-    a: { chars }, v: { dur },
-    track: (...args) => captured.push(args.map((x) => String(x)).join(' ')),
-    asrCoverageNotice, Math, Number,
-  }
-  vm.runInNewContext(snippet, sandbox, { timeout: 2000 })
+// Execute the production observation callback and the real scheduler: deleting the observation or
+// placing it after a successful early return must now break this fixture.
+const snippet = src.match(/\b(observeSpeech\(a\) \{[\s\S]*?^    \}),/m)?.[1] ?? ''
+const anchorOk = !!snippet
+const run = async (name, chars, dur) => {
+  const captured = [], order = []
+  const observer = vm.runInNewContext('({' + snippet + '})', {
+    v:{dur}, track:x=>captured.push(x), asrCoverageNotice
+  })
+  await acquireText({
+    authorized:false, caption:async()=>({ok:false,text:''}), missCaption(){},
+    prepareSpeech:()=>({fast:false,legacy:false,ready:true,duration:dur,limits:{asrMemMB:0,asrMaxSec:300}, freeMB:2048}),
+    speechPlan(){}, speech:async()=>({ok:true,chars}),
+    observeSpeech(a){order.push('observe');observer.observeSpeech(a)},
+    deliverSpeech(){order.push('accepted')}, missSpeech(){order.push('rejected')},
+    screen:async()=>null, noText(){},
+  })
   return {
-    name, chars, dur, trackLines: captured,
+    name, chars, dur, order, trackLines: captured,
     hasWarn: captured.some((s) => s.includes('⚠')),
     hasReason: captured.some((s) => s.includes('覆盖不足')),
   }
 }
 
-const cases = [run('low', 30, 60), run('high', 300, 60), run('zeroDur', 30, 0)]
+const cases = await Promise.all([run('low', 30, 60), run('high', 300, 60), run('zeroDur', 30, 0)])
 
 console.log(JSON.stringify({
   anchorOk,
   callCount: (src.match(/asrCoverageNotice\(/g) || []).length,
   importOk: src.includes("import { asrCoverageNotice } from '../lib/asr-coverage.mjs'"),
-  placementOk: (() => { const cmd = src.indexOf('async function cmdText('); const a = src.indexOf('await transcribe(', cmd); return cmd >= 0 && a > cmd && rateAt > a && branchAt > rateAt })(),
+  placementOk: cases.every(c => c.order.join('/') === 'observe/' + (c.name === 'high' ? 'accepted' : 'rejected')),
   quietOk: /push\('--quiet'\)/.test(idx),
   filterOk: /filter\(\(l\) => l\.includes\('⚠'\)\)/.test(idx),
   snippet,
